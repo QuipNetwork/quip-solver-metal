@@ -403,7 +403,7 @@ fn a_zero_sweep_job_runs_one_rung() {
 }
 
 /// A default job runs as the kernel's geometric curve over the Otsuka beta
-/// range, not as one command buffer per one-sweep rung.
+/// range with the Otsuka knee, not as one command buffer per one-sweep rung.
 #[test]
 fn a_default_job_runs_the_otsuka_curve() {
     let params = SampleParams {
@@ -418,6 +418,27 @@ fn a_default_job_runs_the_otsuka_curve() {
         (f64::from(cluster.beta_min), f64::from(cluster.beta_max)),
         quip_solver_metal::cluster::sampler::OTSUKA_BETA_RANGE
     );
+    assert_eq!(
+        (cluster.beta_knee, cluster.knee_frac),
+        (
+            quip_solver_metal::cluster::sampler::OTSUKA_KNEE_BETA,
+            quip_solver_metal::cluster::sampler::OTSUKA_KNEE_FRAC
+        )
+    );
+}
+
+/// A job that names its beta range keeps the plain curve, without the knee.
+#[test]
+fn a_named_beta_range_runs_without_the_knee() {
+    let params = SampleParams {
+        num_sweeps: 4096,
+        num_reads: 2,
+        beta_range: Some((1.0, 40.0)),
+        ..Default::default()
+    };
+    let cluster = cluster_params(&graph(), &params).unwrap();
+    assert!(cluster.ladder.is_none());
+    assert_eq!((cluster.beta_knee, cluster.knee_frac), (0.0, 0.0));
 }
 
 #[test]

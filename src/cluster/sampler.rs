@@ -409,13 +409,28 @@ pub const OTSUKA_WEIGHTS: Weights = Weights {
 /// full weights (same measurement as [`OTSUKA_WEIGHTS`]).
 pub const OTSUKA_BETA_RANGE: (f64, f64) = (1.0, 40.0);
 
+/// Knee of the default curve: [`OTSUKA_KNEE_FRAC`] of the sweeps run from
+/// the hot end to this beta, and the rest run on to the cold end.
+///
+/// From beta about 5 the satisfied pair bonds join the tile loops into one
+/// cluster of 85 to 89 percent of the nodes, so later cluster moves flip
+/// almost nothing. Measured 2026-11-14 on Apple M4 Max, 4 twisted-ice-dimer
+/// qblock replays at 40 reads and 65,536 sweeps: the mean best moved from
+/// -5,057.8k without the knee to -5,062.3k, lower on every block.
+pub const OTSUKA_KNEE_BETA: f32 = 5.0;
+
+/// Fraction of the default curve that runs below [`OTSUKA_KNEE_BETA`].
+pub const OTSUKA_KNEE_FRAC: f32 = 0.8;
+
 /// The cluster schedule of a job, as the CUDA cluster sampler builds it
 /// (`ClusterWork::new`): the job's beta ladder from
 /// `sampler::build_beta_schedule` (over [`OTSUKA_BETA_RANGE`] when the job
 /// names no range), with `sweeps_per_beta` capped at a
 /// positive `num_sweeps`, one anneal per read, and the job seed. The other
-/// fields are the [`ClusterParams`] defaults that CUDA runs with: 2 rounds,
-/// a single-spin sweep after each cluster sweep, and no knee.
+/// fields are the [`ClusterParams`] defaults that CUDA runs with: 2 rounds
+/// and a single-spin sweep after each cluster sweep. A job that names no
+/// beta range runs the default range as a curve with the
+/// [`OTSUKA_KNEE_BETA`] knee; a named range keeps the plain curve.
 ///
 /// # Errors
 /// The reason, for a sweep count past `i32`, a read count outside
@@ -469,12 +484,19 @@ pub fn cluster_params(
         && ladder.sweeps_per_beta == 1
         && ladder.betas.len() > 1;
     if curve {
+        let beta_min = ladder.betas[0];
+        let beta_max = ladder.betas[ladder.betas.len() - 1];
+        let knee = params.beta_range.is_none()
+            && beta_min < OTSUKA_KNEE_BETA
+            && OTSUKA_KNEE_BETA < beta_max;
         return Ok(ClusterParams {
             sweeps,
             anneals: params.num_reads,
             seed: params.seed,
-            beta_min: ladder.betas[0],
-            beta_max: ladder.betas[ladder.betas.len() - 1],
+            beta_min,
+            beta_max,
+            beta_knee: if knee { OTSUKA_KNEE_BETA } else { 0.0 },
+            knee_frac: if knee { OTSUKA_KNEE_FRAC } else { 0.0 },
             ladder: None,
             ..ClusterParams::default()
         });

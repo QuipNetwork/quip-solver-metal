@@ -716,8 +716,8 @@ fn harness_instances() -> Vec<(String, Instance)> {
 /// the qblocks in the replay file that `OTSUKA_QBLOCKS` names.
 /// `OTSUKA_SWEEPS` and `OTSUKA_READS` override the arms, `OTSUKA_WEIGHTS`
 /// (`tile,pair`) the bond weights, `OTSUKA_BETA` (`hot,cold`) the beta
-/// range, and `OTSUKA_ROUNDS` and `OTSUKA_SINGLE` the job's `rounds` and
-/// `single_every`.
+/// range, `OTSUKA_KNEE` (`beta,fraction`) the schedule knee, and
+/// `OTSUKA_ROUNDS` and `OTSUKA_SINGLE` the job's `rounds` and `single_every`.
 #[test]
 #[ignore = "measurement: minutes of GPU time"]
 #[expect(clippy::print_stderr, reason = "report the measured energies")]
@@ -792,6 +792,12 @@ fn dimer1200_energy_by_sweeps() {
                 }
                 if let Ok(v) = std::env::var("OTSUKA_SINGLE") {
                     q.single_every = v.parse().unwrap();
+                }
+                if let Ok(v) = std::env::var("OTSUKA_KNEE") {
+                    let (beta, frac) = v.split_once(',').unwrap();
+                    q.beta_knee = beta.trim().parse().unwrap();
+                    q.knee_frac = frac.trim().parse().unwrap();
+                    eprintln!("  knee: beta {} at fraction {}", q.beta_knee, q.knee_frac);
                 }
                 eprintln!("  rounds {} single_every {}", q.rounds, q.single_every);
                 match q.ladder.as_ref() {
