@@ -289,8 +289,14 @@ pub struct ClusterDevice {
     device: Device,
     queue: metal::CommandQueue,
     pipeline: ComputePipelineState,
+    /// `cluster_anneal_tg`: spins and parents in threadgroup memory, for
+    /// graphs of at most [`CLUSTER_TG_NODES`] nodes.
+    pipeline_tg: Option<ComputePipelineState>,
     limits: DeviceLimits,
 }
+
+/// The node bound of `cluster_anneal_tg`, `TG_NODES` in kernels/cluster.metal.
+pub const CLUSTER_TG_NODES: usize = 4608;
 
 impl std::fmt::Debug for ClusterDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -307,13 +313,22 @@ impl ClusterDevice {
     }
 
     /// Open device `device_index` in `Device::all()` order and compile the
-    /// cluster kernel. Memory budget comes from the host's unified memory;
+    /// cluster kernels. Memory budget comes from the host's unified memory;
     /// the single-buffer limit comes from the opened device.
     ///
     /// # Errors
     /// [`MetalError::NoDevice`], a compile or pipeline error, or a parameter
     /// error when the pipeline admits fewer than 512 threads.
     pub fn open(device_index: usize) -> Result<Self, ClusterDeviceError> {
+        Self::open_with(device_index, true)
+    }
+
+    /// [`Self::open`], with `threadgroup` false keeping every graph on the
+    /// device-memory kernel (for comparing the two kernels).
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with(device_index: usize, threadgroup: bool) -> Result<Self, ClusterDeviceError> {
         let device = Device::all()
             .into_iter()
             .nth(device_index)
@@ -326,12 +341,25 @@ impl ClusterDevice {
                 "the cluster pipeline admits fewer than 512 threads",
             ));
         }
+        // A device that cannot run the threadgroup kernel at 512 threads keeps
+        // the device-memory kernel for every graph.
+        let pipeline_tg = if threadgroup {
+            compile_precise_pipeline(&device, SOURCE, "cluster_anneal_tg")
+                .ok()
+                .filter(|p| {
+                    usize::try_from(p.max_total_threads_per_threadgroup())
+                        .is_ok_and(|max| max >= CLUSTER_THREADS)
+                })
+        } else {
+            None
+        };
         let queue = device.new_command_queue();
         let limits = crate::sampler::device_limits(&device);
         Ok(Self {
             device,
             queue,
             pipeline,
+            pipeline_tg,
             limits,
         })
     }
@@ -588,7 +616,12 @@ impl ClusterDevice {
     ) -> Result<f64, ClusterDeviceError> {
         let cmd = self.queue.new_command_buffer();
         let encoder = cmd.new_compute_command_encoder();
-        encoder.set_compute_pipeline_state(&self.pipeline);
+        let small = usize::try_from(args.n).is_ok_and(|n| n <= CLUSTER_TG_NODES);
+        let pipeline = match &self.pipeline_tg {
+            Some(tg) if small => tg,
+            _ => &self.pipeline,
+        };
+        encoder.set_compute_pipeline_state(pipeline);
         for (index, buffer) in buffers.uploads.iter().enumerate() {
             encoder.set_buffer(index as u64, Some(buffer), 0);
         }

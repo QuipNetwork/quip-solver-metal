@@ -142,10 +142,16 @@ fn sweeps_match_the_host_reference_before_final_descent() {
 // has thousands of tiles that share nodes, spread over all 512 threads. Each
 // `(sweeps, single_every, rounds, seed)` keeps every reference decision more
 // than 1e-5 from its threshold; most other seeds trip the reference's
-// near-tie guard, which is not a mismatch.
+// near-tie guard, which is not a mismatch. 4577 nodes fit the threadgroup
+// kernel, so the device-memory kernel runs too.
 #[test]
 fn sweeps_match_the_host_reference_at_4577_nodes() {
-    let device = device();
+    for device in [device(), ClusterDevice::open_with(0, false).unwrap()] {
+        sweeps_match_at_4577_nodes(&device);
+    }
+}
+
+fn sweeps_match_at_4577_nodes(device: &ClusterDevice) {
     let p = advantage2(4);
     for (sweeps, single_every, rounds, seed) in [
         (1, 0, 2, 2),

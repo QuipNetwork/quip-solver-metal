@@ -8,9 +8,13 @@
 //
 // Metal mapping:
 // - One threadgroup of CLUSTER_THREADS threads runs each anneal.
-// - `parent`, `acc`, and the spins live in device buffers, one region of
-//   `n` entries per anneal, so the node count is not bound by the 32 KB of
-//   threadgroup memory. Barriers order device memory (`mem_device`).
+// - `cluster_anneal` keeps `parent`, `acc`, and the spins in device buffers,
+//   one region of `n` entries per anneal, so the node count is not bound by
+//   the 32 KB of threadgroup memory. Barriers order device memory.
+// - `cluster_anneal_tg` runs the same body with the spins and `parent` in
+//   threadgroup memory (n <= TG_NODES, 23 KB), loading the spins at entry and
+//   storing them at exit; only `acc` stays in device memory. It is about 2x
+//   faster per sweep on Apple M4 Max and gives the same spins and RNG.
 // - `atomicCAS` is `atomic_compare_exchange_weak_explicit` in a retry loop;
 //   `atomicAdd(&p[x], 0)` is `atomic_load_explicit`.
 // - The generator is the two-word 32-bit xorshift (Marsaglia 2003, triple
@@ -24,6 +28,8 @@
 using namespace metal;
 
 #define CLUSTER_THREADS 512
+// Node bound of `cluster_anneal_tg`, `CLUSTER_TG_NODES` in src/cluster/device.rs.
+#define TG_NODES 4608
 
 // The layout of `ClusterArgs` in src/cluster/device.rs.
 struct Params {
@@ -56,7 +62,8 @@ inline uint mix32(uint x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
 }
 
-inline int find_root(device atomic_int* p, int x) {
+template <typename P>
+inline int find_root(P p, int x) {
     while (true) {
         int y = atomic_load_explicit(&p[x], memory_order_relaxed);
         if (y == x) return x;
@@ -64,7 +71,8 @@ inline int find_root(device atomic_int* p, int x) {
     }
 }
 
-inline void unite(device atomic_int* p, int a, int b) {
+template <typename P>
+inline void unite(P p, int a, int b) {
     while (true) {
         a = find_root(p, a);
         b = find_root(p, b);
@@ -93,8 +101,9 @@ inline bool selected(int root, uint salt, int rounds, int round) {
 
 // One colored single-spin sweep. Nodes of one color are not adjacent, so
 // their moves commute. `changed` is set when a greedy move flips a spin.
+template <typename S, mem_flags SF>
 inline void metropolis(constant Params& q, device const int* color_off, device const int* h,
-                       device const int* all_deg, device const int* all_ell, device char* s,
+                       device const int* all_deg, device const int* all_ell, S s,
                        float beta, thread Rng& rng, bool greedy, device atomic_int* changed,
                        uint tid) {
     for (int c = 0; c < q.colors; ++c) {
@@ -117,42 +126,21 @@ inline void metropolis(constant Params& q, device const int* color_off, device c
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(SF);
     }
 }
 
-kernel void cluster_anneal(
-    device const int4* tiles      [[buffer(0)]],
-    device const char4* gauges    [[buffer(1)]],
-    device const int2* pairs      [[buffer(2)]],
-    device const int* weak_deg    [[buffer(3)]],
-    device const int* weak_ell    [[buffer(4)]],
-    device const int* all_deg     [[buffer(5)]],
-    device const int* all_ell     [[buffer(6)]],
-    device const int* color_off   [[buffer(7)]],
-    device const int* h           [[buffer(8)]],
-    device const int* tile_w      [[buffer(9)]],
-    device const int* link_w      [[buffer(10)]],
-    constant Params& q            [[buffer(11)]],
-    constant Window& win          [[buffer(12)]],
-    device char* gspins           [[buffer(13)]],
-    device uint2* grng            [[buffer(14)]],
-    device atomic_int* gparent    [[buffer(15)]],
-    device atomic_int* gacc       [[buffer(16)]],
-    device atomic_int* changed    [[buffer(17)]],
-    uint anneal                   [[threadgroup_position_in_grid]],
-    uint tid                      [[thread_position_in_threadgroup]]) {
+template <typename S, typename P, mem_flags SF, mem_flags AF>
+inline void anneal_body(
+    device const int4* tiles, device const char4* gauges, device const int2* pairs,
+    device const int* weak_deg, device const int* weak_ell, device const int* all_deg,
+    device const int* all_ell, device const int* color_off, device const int* h,
+    device const int* tile_w, device const int* link_w, constant Params& q,
+    constant Window& win, S s, P parent, device atomic_int* acc,
+    device atomic_int* changed, thread Rng& rng, uint anneal, uint tid) {
     int n = q.n;
-    // The host bounds anneals * n and anneals * CLUSTER_THREADS to uint.
-    uint region = anneal * uint(n);
-    device char* s = gspins + region;
-    device atomic_int* parent = gparent + region;
-    device atomic_int* acc = gacc + region;
-    uint slot = anneal * CLUSTER_THREADS + tid;
-    Rng rng = {grng[slot].x, grng[slot].y};
-
     if (win.final_pass) {
-        metropolis(q, color_off, h, all_deg, all_ell, s, 0.0f, rng, true, changed, tid);
+        metropolis<S, SF>(q, color_off, h, all_deg, all_ell, s, 0.0f, rng, true, changed, tid);
     } else {
         for (int sweep = win.sweep0; sweep < win.sweep0 + win.nsweeps; ++sweep) {
             float beta = beta_at(q, sweep);
@@ -166,7 +154,7 @@ kernel void cluster_anneal(
             for (int i = int(tid); i < n; i += CLUSTER_THREADS) {
                 atomic_store_explicit(&parent[i], i, memory_order_relaxed);
             }
-            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(SF);
             for (int t = int(tid); t < q.tiles; t += CLUSTER_THREADS) {
                 int4 nd = tiles[t];
                 char4 ga = gauges[t];
@@ -215,17 +203,17 @@ kernel void cluster_anneal(
                 bool satisfied = lw > 0 ? s[pr.x] == s[pr.y] : s[pr.x] != s[pr.y];
                 if (satisfied && urand(rng) < bond) unite(parent, pr.x, pr.y);
             }
-            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(SF);
             for (int i = int(tid); i < n; i += CLUSTER_THREADS) {
                 atomic_store_explicit(&parent[i], find_root(parent, i), memory_order_relaxed);
             }
-            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(SF);
             uint salt = mix32(uint(sweep) * 0x9e3779b9u + anneal * 0x85ebca6bu);
             for (int round = 0; round < q.rounds; ++round) {
                 for (int i = int(tid); i < n; i += CLUSTER_THREADS) {
                     atomic_store_explicit(&acc[i], 0, memory_order_relaxed);
                 }
-                threadgroup_barrier(mem_flags::mem_device);
+                threadgroup_barrier(AF);
                 for (int u = int(tid); u < n; u += CLUSTER_THREADS) {
                     int lu = atomic_load_explicit(&parent[u], memory_order_relaxed);
                     if (!selected(lu, salt, q.rounds, round)) continue;
@@ -239,7 +227,7 @@ kernel void cluster_anneal(
                     }
                     if (a) atomic_fetch_add_explicit(&acc[lu], int(s[u]) * a, memory_order_relaxed);
                 }
-                threadgroup_barrier(mem_flags::mem_device);
+                threadgroup_barrier(AF);
                 // Decide on roots; acc[root] = 1 marks a flip.
                 for (int r = int(tid); r < n; r += CLUSTER_THREADS) {
                     if (atomic_load_explicit(&parent[r], memory_order_relaxed) != r) continue;
@@ -248,7 +236,7 @@ kernel void cluster_anneal(
                     int flip = (urand(rng) < 1.0f / (1.0f + exp(beta * delta * 0.001f))) ? 1 : 0;
                     atomic_store_explicit(&acc[r], flip, memory_order_relaxed);
                 }
-                threadgroup_barrier(mem_flags::mem_device);
+                threadgroup_barrier(AF);
                 for (int u = int(tid); u < n; u += CLUSTER_THREADS) {
                     int lu = atomic_load_explicit(&parent[u], memory_order_relaxed);
                     if (selected(lu, salt, q.rounds, round)
@@ -256,12 +244,88 @@ kernel void cluster_anneal(
                         s[u] = -s[u];
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_device);
+                threadgroup_barrier(AF);
             }
             if (q.single_every > 0 && (sweep + 1) % q.single_every == 0) {
-                metropolis(q, color_off, h, all_deg, all_ell, s, beta, rng, false, changed, tid);
+                metropolis<S, SF>(q, color_off, h, all_deg, all_ell, s, beta, rng, false, changed, tid);
             }
         }
     }
+}
+
+kernel void cluster_anneal(
+    device const int4* tiles      [[buffer(0)]],
+    device const char4* gauges    [[buffer(1)]],
+    device const int2* pairs      [[buffer(2)]],
+    device const int* weak_deg    [[buffer(3)]],
+    device const int* weak_ell    [[buffer(4)]],
+    device const int* all_deg     [[buffer(5)]],
+    device const int* all_ell     [[buffer(6)]],
+    device const int* color_off   [[buffer(7)]],
+    device const int* h           [[buffer(8)]],
+    device const int* tile_w      [[buffer(9)]],
+    device const int* link_w      [[buffer(10)]],
+    constant Params& q            [[buffer(11)]],
+    constant Window& win          [[buffer(12)]],
+    device char* gspins           [[buffer(13)]],
+    device uint2* grng            [[buffer(14)]],
+    device atomic_int* gparent    [[buffer(15)]],
+    device atomic_int* gacc       [[buffer(16)]],
+    device atomic_int* changed    [[buffer(17)]],
+    uint anneal                   [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_position_in_threadgroup]]) {
+    int n = q.n;
+    // The host bounds anneals * n and anneals * CLUSTER_THREADS to uint.
+    uint region = anneal * uint(n);
+    device char* s = gspins + region;
+    device atomic_int* parent = gparent + region;
+    device atomic_int* acc = gacc + region;
+    uint slot = anneal * CLUSTER_THREADS + tid;
+    Rng rng = {grng[slot].x, grng[slot].y};
+    anneal_body<device char*, device atomic_int*, mem_flags::mem_device, mem_flags::mem_device>(
+        tiles, gauges, pairs, weak_deg, weak_ell, all_deg, all_ell, color_off, h, tile_w,
+        link_w, q, win, s, parent, acc, changed, rng, anneal, tid);
+    grng[slot] = uint2(rng.x, rng.y);
+}
+
+kernel void cluster_anneal_tg(
+    device const int4* tiles      [[buffer(0)]],
+    device const char4* gauges    [[buffer(1)]],
+    device const int2* pairs      [[buffer(2)]],
+    device const int* weak_deg    [[buffer(3)]],
+    device const int* weak_ell    [[buffer(4)]],
+    device const int* all_deg     [[buffer(5)]],
+    device const int* all_ell     [[buffer(6)]],
+    device const int* color_off   [[buffer(7)]],
+    device const int* h           [[buffer(8)]],
+    device const int* tile_w      [[buffer(9)]],
+    device const int* link_w      [[buffer(10)]],
+    constant Params& q            [[buffer(11)]],
+    constant Window& win          [[buffer(12)]],
+    device char* gspins           [[buffer(13)]],
+    device uint2* grng            [[buffer(14)]],
+    device atomic_int* gparent    [[buffer(15)]],
+    device atomic_int* gacc       [[buffer(16)]],
+    device atomic_int* changed    [[buffer(17)]],
+    uint anneal                   [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_position_in_threadgroup]]) {
+    int n = q.n;
+    // Spins and union-find parents live in threadgroup memory; `acc` stays in
+    // the device buffer. The host runs this kernel only when n <= TG_NODES.
+    threadgroup char s[TG_NODES];
+    threadgroup atomic_int parent[TG_NODES];
+    uint region = anneal * uint(n);
+    device char* gs = gspins + region;
+    device atomic_int* acc = gacc + region;
+    uint slot = anneal * CLUSTER_THREADS + tid;
+    Rng rng = {grng[slot].x, grng[slot].y};
+    for (int i = int(tid); i < n; i += CLUSTER_THREADS) s[i] = gs[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    anneal_body<threadgroup char*, threadgroup atomic_int*, mem_flags::mem_threadgroup,
+                mem_flags::mem_device | mem_flags::mem_threadgroup>(
+        tiles, gauges, pairs, weak_deg, weak_ell, all_deg, all_ell, color_off, h, tile_w,
+        link_w, q, win, s, parent, acc, changed, rng, anneal, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(tid); i < n; i += CLUSTER_THREADS) gs[i] = s[i];
     grng[slot] = uint2(rng.x, rng.y);
 }
