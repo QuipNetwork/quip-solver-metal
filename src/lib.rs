@@ -108,6 +108,32 @@ const METAL_ADAPT: quip_solver_core::adapt::AdaptBounds = quip_solver_core::adap
     reads_solution_floor_factor: 0,
 };
 
+/// Otsuka cluster adapt envelope.
+///
+/// The dimer1200 family's difficulty model reads 0, so jobs run at the
+/// minimum: 64 reads at 24576 sweeps, about 17 s on Apple M4 Max with the
+/// beta curve in long command buffers (16384 sweeps took 11.6 s).
+/// Measured 2026-11-14 (dimer1200, weights 250/250, beta 1 to 40, mean best
+/// of three nonces): 4096 sweeps -5,009k, 16384 -5,029k, 65536 -5,042k
+/// (too long for a round). The shared `METAL_ADAPT` gave 256 sweeps, about
+/// -4,877k. On the chain's w45/p1350 recipe, replaying 12 winning qblocks
+/// gave best energies of -5,044k to -5,056k at 24576 sweeps, against
+/// winners at -5,080k to -5,085k.
+const METAL_OTSUKA_ADAPT: quip_solver_core::adapt::AdaptBounds =
+    quip_solver_core::adapt::AdaptBounds {
+        min_sweeps: 24_576,
+        max_sweeps: 32_768,
+        min_reads: 64,
+        max_reads: 64,
+        reads_solution_min_factor: 0,
+        reads_solution_max_factor: 0,
+        reads_solution_floor_factor: 0,
+    };
+const _: () = assert!(
+    sampler::MAX_SWEEPS >= METAL_OTSUKA_ADAPT.max_sweeps as usize,
+    "sampler::MAX_SWEEPS must admit METAL_OTSUKA_ADAPT.max_sweeps"
+);
+
 /// Multi-spin adapt envelope.
 ///
 /// Reads are pinned to 64: two 32-lane words per problem. Sweeps run from
@@ -370,7 +396,13 @@ pub fn metal_otsuka_identity(
         cluster::sampler::MAX_DEGREE,
     );
     let nodes = capacity::advertised_nodes_for(Kernel::Sa, limits, edges, cap)?;
-    let mut id = identity_with(Kernel::Sa, METAL_ADAPT, METAL_OTSUKA_LIMITS, nodes, edges)?;
+    let mut id = identity_with(
+        Kernel::Sa,
+        METAL_OTSUKA_ADAPT,
+        METAL_OTSUKA_LIMITS,
+        nodes,
+        edges,
+    )?;
     id.algorithm = quip_solver_core::quip_proto::v1::Algorithm::Otsuka;
     Ok(id)
 }

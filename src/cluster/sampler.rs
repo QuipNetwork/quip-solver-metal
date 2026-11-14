@@ -20,8 +20,8 @@ use quip_solver_core::families::{Declaration, FamilyClaim, FamilyContext};
 use quip_solver_core::ising_generators::ice::TWISTED_DIMER_V1;
 use quip_solver_core::quip_protocol::scoring::energy_milli;
 use quip_solver_core::{
-    CancelToken, IsingGraph, OpenError, SampleError, SampleParams, Sampler, SamplerResult,
-    StreamJob, StreamOutcome, StreamResult, WarmStart, WarmStreamJob,
+    BetaSchedule, CancelToken, IsingGraph, OpenError, SampleError, SampleParams, Sampler,
+    SamplerResult, StreamJob, StreamOutcome, StreamResult, WarmStart, WarmStreamJob,
 };
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -332,7 +332,7 @@ impl<D: ClusterBackend, S: Sampler + ClusterGovernor> OtsukaSampler<D, S> {
         {
             return Err(SampleError::Capacity);
         }
-        PreparedGraph::from_family(family, Weights::FULL, &self.limits, params.num_reads).map_err(
+        PreparedGraph::from_family(family, OTSUKA_WEIGHTS, &self.limits, params.num_reads).map_err(
             |e| {
                 tracing::warn!(error = %e, "cluster admission refused");
                 SampleError::Capacity
@@ -393,9 +393,26 @@ impl<D: ClusterBackend, S: Sampler + ClusterGovernor> OtsukaSampler<D, S> {
     }
 }
 
+/// Bond-draw weights for family jobs: tile and pair bonds at 250 milli.
+///
+/// Measured 2026-11-14 on Apple M4 Max, dimer1200 on `zephyr-z12t4-live`,
+/// 64 reads at 4096 sweeps, beta 1 to 40, mean best of three nonces:
+/// 250/250 reached -5,008.9k against -4,990.6k for full weights.
+pub const OTSUKA_WEIGHTS: Weights = Weights {
+    tile_milli: 250,
+    pair_milli: 250,
+};
+
+/// Beta range of a job that does not name one. The default Ising range
+/// (about 0.044 to 105 on dimer1200) spends most sweeps far too hot or
+/// frozen; 1 to 40 reached -4,990.6k against -4,975.7k at 4096 sweeps with
+/// full weights (same measurement as [`OTSUKA_WEIGHTS`]).
+pub const OTSUKA_BETA_RANGE: (f64, f64) = (1.0, 40.0);
+
 /// The cluster schedule of a job, as the CUDA cluster sampler builds it
 /// (`ClusterWork::new`): the job's beta ladder from
-/// `sampler::build_beta_schedule`, with `sweeps_per_beta` capped at a
+/// `sampler::build_beta_schedule` (over [`OTSUKA_BETA_RANGE`] when the job
+/// names no range), with `sweeps_per_beta` capped at a
 /// positive `num_sweeps`, one anneal per read, and the job seed. The other
 /// fields are the [`ClusterParams`] defaults that CUDA runs with: 2 rounds,
 /// a single-spin sweep after each cluster sweep, and no knee.
@@ -430,7 +447,7 @@ pub fn cluster_params(
         graph,
         params.num_sweeps,
         per_beta,
-        params.beta_range,
+        params.beta_range.or(Some(OTSUKA_BETA_RANGE)),
         params.schedule,
     );
     let ladder = BetaLadder {
@@ -443,6 +460,24 @@ pub fn cluster_params(
         .ok_or("invalid read count or beta ladder")?;
     if ladder.betas.iter().any(|b| !b.is_finite() || *b <= 0.0) {
         return Err("invalid read count or beta ladder");
+    }
+    // A geometric ladder with one sweep per rung is the kernel's own
+    // `beta_at` curve from the first beta to the last. Running it as that
+    // curve lets one command buffer span many sweeps; as a ladder, every
+    // sweep is its own command buffer and host wait.
+    let curve = params.schedule == BetaSchedule::Geometric
+        && ladder.sweeps_per_beta == 1
+        && ladder.betas.len() > 1;
+    if curve {
+        return Ok(ClusterParams {
+            sweeps,
+            anneals: params.num_reads,
+            seed: params.seed,
+            beta_min: ladder.betas[0],
+            beta_max: ladder.betas[ladder.betas.len() - 1],
+            ladder: None,
+            ..ClusterParams::default()
+        });
     }
     Ok(ClusterParams {
         sweeps,
