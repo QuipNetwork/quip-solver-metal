@@ -110,21 +110,20 @@ const METAL_ADAPT: quip_solver_core::adapt::AdaptBounds = quip_solver_core::adap
 
 /// Otsuka cluster adapt envelope.
 ///
-/// The dimer1200 family's difficulty model reads 0, so jobs run at the
-/// minimum: 64 reads at 24576 sweeps, about 17 s on Apple M4 Max with the
-/// beta curve in long command buffers (16384 sweeps took 11.6 s).
-/// Measured 2026-11-14 (dimer1200, weights 250/250, beta 1 to 40, mean best
-/// of three nonces): 4096 sweeps -5,009k, 16384 -5,029k, 65536 -5,042k
-/// (too long for a round). The shared `METAL_ADAPT` gave 256 sweeps, about
-/// -4,877k. On the chain's w45/p1350 recipe, replaying 12 winning qblocks
-/// gave best energies of -5,044k to -5,056k at 24576 sweeps, against
-/// winners at -5,080k to -5,085k.
+/// The twisted-ice-dimer difficulty model reads 0, so jobs run at the
+/// minimum: 40 reads (one per GPU core on Apple M4 Max) at 65536 sweeps,
+/// about 26 s on the threadgroup kernel. Fewer reads with more sweeps wins at
+/// equal GPU time: replaying winning qblocks 338 and 337 on the chain's
+/// w45/p1350 recipe (weights 250/250, beta 1 to 40) gave -5,044k / -5,044k
+/// at 64 reads x 24576 sweeps, -5,054k / -5,054k at 32 x 49152, and
+/// -5,063k / -5,057k at 40 x 65536. Winners were -5,082k / -5,085k. The
+/// shared `METAL_ADAPT` gave 256 sweeps, about -4,920k per round.
 const METAL_OTSUKA_ADAPT: quip_solver_core::adapt::AdaptBounds =
     quip_solver_core::adapt::AdaptBounds {
-        min_sweeps: 24_576,
-        max_sweeps: 32_768,
-        min_reads: 64,
-        max_reads: 64,
+        min_sweeps: 65_536,
+        max_sweeps: 65_536,
+        min_reads: 40,
+        max_reads: 40,
         reads_solution_min_factor: 0,
         reads_solution_max_factor: 0,
         reads_solution_floor_factor: 0,
