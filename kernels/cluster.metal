@@ -71,6 +71,15 @@ inline int find_root(P p, int x) {
     }
 }
 
+// A plain read of `p[i]`, for phases in which no thread writes `p`: the
+// barriers before and after the phase order every write.
+inline int load_plain(device atomic_int* p, int i) {
+    return reinterpret_cast<device const int*>(p)[i];
+}
+inline int load_plain(threadgroup atomic_int* p, int i) {
+    return reinterpret_cast<threadgroup const int*>(p)[i];
+}
+
 template <typename P>
 inline void unite(P p, int a, int b) {
     while (true) {
@@ -215,13 +224,13 @@ inline void anneal_body(
                 }
                 threadgroup_barrier(AF);
                 for (int u = int(tid); u < n; u += CLUSTER_THREADS) {
-                    int lu = atomic_load_explicit(&parent[u], memory_order_relaxed);
+                    int lu = load_plain(parent, u);
                     if (!selected(lu, salt, q.rounds, round)) continue;
                     int a = h[u];
                     for (int e = 0, d = weak_deg[u]; e < d; ++e) {
                         uint w = uint(weak_ell[uint(e) * uint(n) + uint(u)]);
                         int v = int(w >> 16);
-                        if (atomic_load_explicit(&parent[v], memory_order_relaxed) != lu) {
+                        if (load_plain(parent, v) != lu) {
                             a += int(short(w & 0xffffu)) * int(s[v]);
                         }
                     }
@@ -230,7 +239,7 @@ inline void anneal_body(
                 threadgroup_barrier(AF);
                 // Decide on roots; acc[root] = 1 marks a flip.
                 for (int r = int(tid); r < n; r += CLUSTER_THREADS) {
-                    if (atomic_load_explicit(&parent[r], memory_order_relaxed) != r) continue;
+                    if (load_plain(parent, r) != r) continue;
                     if (!selected(r, salt, q.rounds, round)) continue;
                     float delta = -2.0f * float(atomic_load_explicit(&acc[r], memory_order_relaxed));
                     int flip = (urand(rng) < 1.0f / (1.0f + exp(beta * delta * 0.001f))) ? 1 : 0;
@@ -238,7 +247,7 @@ inline void anneal_body(
                 }
                 threadgroup_barrier(AF);
                 for (int u = int(tid); u < n; u += CLUSTER_THREADS) {
-                    int lu = atomic_load_explicit(&parent[u], memory_order_relaxed);
+                    int lu = load_plain(parent, u);
                     if (selected(lu, salt, q.rounds, round)
                         && atomic_load_explicit(&acc[lu], memory_order_relaxed) == 1) {
                         s[u] = -s[u];
