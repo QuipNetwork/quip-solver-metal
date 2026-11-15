@@ -718,6 +718,7 @@ fn harness_instances() -> Vec<(String, Instance)> {
 /// (`tile,pair`) the bond weights, `OTSUKA_BETA` (`hot,cold`) the beta
 /// range, `OTSUKA_KNEE` (`beta,fraction`) the schedule knee, and
 /// `OTSUKA_ROUNDS` and `OTSUKA_SINGLE` the job's `rounds` and `single_every`.
+/// `OTSUKA_DUMP` names a directory for the best spins of each job.
 #[test]
 #[ignore = "measurement: minutes of GPU time"]
 #[expect(clippy::print_stderr, reason = "report the measured energies")]
@@ -830,6 +831,14 @@ fn dimer1200_energy_by_sweeps() {
                     .iter()
                     .min_by_key(|s| p.energy(s).unwrap())
                     .unwrap();
+                if let Ok(dir) = std::env::var("OTSUKA_DUMP") {
+                    let text: Vec<String> = best.iter().map(ToString::to_string).collect();
+                    std::fs::write(
+                        format!("{dir}/nonce{nonce_byte}_{sweeps}.s"),
+                        text.join(" "),
+                    )
+                    .unwrap();
+                }
                 let (mut strong, mut weak) = (0_i64, 0_i64);
                 for (&(u, v), &j) in instance.edges().iter().zip(instance.j()) {
                     let term =
