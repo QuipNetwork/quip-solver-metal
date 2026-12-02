@@ -119,23 +119,21 @@ impl ThresholdRows {
     #[must_use]
     pub(crate) fn expand(&self, nodes: usize, lanes: usize, rung: usize, sweep: usize) -> Vec<u8> {
         let mut expanded = vec![0; nodes * lanes];
-        let offsets: [usize; GROUPS] = std::array::from_fn(|group| {
-            let key = self.seed
+        let sweep_key = SplitMix64(
+            self.seed
                 ^ OFFSET_STREAM_DOMAIN
-                ^ (group as u64).wrapping_mul(GOLDEN_GAMMA)
-                ^ (rung as u64).rotate_left(21)
-                ^ (sweep as u64).rotate_left(42);
-            (SplitMix64(key).next_u64() as usize) & (ROW_LEN - 1)
-        });
+                ^ (rung as u64).wrapping_mul(GOLDEN_GAMMA)
+                ^ (sweep as u64).rotate_left(21),
+        )
+        .next_u64();
         for node in 0..nodes {
-            for (group, &offset) in offsets
-                .iter()
-                .enumerate()
-                .take(lanes.div_ceil(READS_PER_GROUP))
-            {
-                let threshold = self.rows[group][(node + offset) & (ROW_LEN - 1)];
-                let start = node * lanes + group * READS_PER_GROUP;
-                expanded[start..(start + READS_PER_GROUP).min((node + 1) * lanes)].fill(threshold);
+            let node_key = SplitMix64(sweep_key ^ (node as u64)).next_u64();
+            let dst = &mut expanded[node * lanes..(node + 1) * lanes];
+            for (read, slot) in dst.iter_mut().enumerate() {
+                let group = (read / READS_PER_GROUP) & (GROUPS - 1);
+                let idx =
+                    (SplitMix64(node_key ^ (read as u64)).next_u64() as usize) & (ROW_LEN - 1);
+                *slot = self.rows[group][idx];
             }
         }
         expanded
@@ -301,7 +299,23 @@ mod tests {
     }
 
     #[test]
-    fn expansion_shares_groups_wraps_rows_and_reuses_rung_values() {
+    fn expand_draws_independently_within_each_group() {
+        let mut thresholds = ThresholdRows::new(19);
+        thresholds.begin_rung(0.05);
+        let expanded = thresholds.expand(16, MAX_LANES, 3, 5);
+        for group in 0..GROUPS {
+            let distinct: std::collections::HashSet<u8> = (0..READS_PER_GROUP)
+                .map(|read| expanded[group * READS_PER_GROUP + read])
+                .collect();
+            assert!(
+                distinct.len() >= 2,
+                "group {group} shared one threshold across all {READS_PER_GROUP} reads"
+            );
+        }
+    }
+
+    #[test]
+    fn expansion_draws_per_read_and_reuses_rung_values() {
         let mut thresholds = ThresholdRows::new(19);
         thresholds.begin_rung(0.05);
         let first = thresholds.expand(8_193, MAX_LANES, 3, 5);
@@ -309,14 +323,8 @@ mod tests {
 
         assert_eq!(first, rerun);
         assert_eq!(first.len(), 8_193 * 128);
-        for node in [0, 1, 8_191, 8_192] {
-            let row = &first[node * 128..(node + 1) * 128];
-            for group in 0..4 {
-                let group_values = &row[group * 32..(group + 1) * 32];
-                assert!(group_values.iter().all(|&value| value == group_values[0]));
-            }
-        }
-        assert_eq!(&first[..128], &first[8_192 * 128..8_193 * 128]);
+        // Node 8,192 does not alias node 0 even though ROW_LEN is 8,192.
+        assert_ne!(&first[..128], &first[8_192 * 128..8_193 * 128]);
         assert!((0..8_193).any(|node| { first[node * 128] != first[node * 128 + READS_PER_GROUP] }));
     }
 

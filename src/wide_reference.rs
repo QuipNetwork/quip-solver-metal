@@ -3,7 +3,8 @@
 
 //! Integer host model of the wide SA, Gibbs, and weighted MSA kernels.
 //!
-//! Kernel rules mirrored here (`r = rng & (NEGLOG_LEN - 1)`):
+//! Kernel rules mirrored here (`r = rng & (NEGLOG_LEN - 1)` for SA/Gibbs,
+//! `r = lane_hash(draw, lane) & (NEGLOG_LEN - 1)` for weighted MSA):
 //! - Metropolis: accept when `de <= 0 || (de <= cut && i64::from(de) * beta_fixed < table[r])`.
 //! - Heat-bath: set `+1` when `f < -cut`, set `-1` when `f > cut`, and otherwise
 //!   set `+1` when `2 * i64::from(f) * beta_fixed < -table[r]`.
@@ -30,6 +31,11 @@ fn splitmix32(z: &mut u32) -> u32 {
     r = (r ^ (r >> 16)).wrapping_mul(0x85eb_ca6b);
     r = (r ^ (r >> 13)).wrapping_mul(0xc2b2_ae35);
     r ^ (r >> 16)
+}
+
+fn lane_hash(draw: u32, lane: u32) -> u32 {
+    let mut z = draw ^ lane;
+    splitmix32(&mut z)
 }
 
 struct Xoshiro([u32; 4]);
@@ -318,8 +324,7 @@ pub(crate) fn reference_msa(
                             if var == skip {
                                 continue;
                             }
-                            let draw = rng.next() as usize & (NEGLOG_LEN - 1);
-                            let bound = table[draw];
+                            let draw = rng.next();
                             let bi = state[var];
                             let mut flip = 0_u32;
                             for lane in 0..32_u32 {
@@ -334,9 +339,12 @@ pub(crate) fn reference_msa(
                                 }
                                 let de = if (bi >> lane) & 1 == 1 { 2 * f } else { -2 * f };
                                 // Metropolis rule: accept when de <= 0 || (de <= cut && i64::from(de) * beta_fixed < table[r]),
-                                // with r = rng & (NEGLOG_LEN - 1). cut keeps de * beta_fixed inside i64.
+                                // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut keeps de * beta_fixed inside i64.
                                 let ok = de <= 0
-                                    || (i64::from(de) <= cut && i64::from(de) * beta_fixed < bound);
+                                    || (i64::from(de) <= cut && {
+                                        let r = (lane_hash(draw, lane) as usize) & (NEGLOG_LEN - 1);
+                                        i64::from(de) * beta_fixed < table[r]
+                                    });
                                 flip |= u32::from(ok) << lane;
                             }
                             state[var] = bi ^ flip;

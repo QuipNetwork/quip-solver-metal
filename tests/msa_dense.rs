@@ -11,6 +11,7 @@
 //! cargo test --release --test msa_dense -- --ignored --nocapture
 //! ```
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -143,6 +144,135 @@ fn spins(reads: &[SamplerResult]) -> Vec<Vec<i8>> {
     reads.iter().map(|r| r.spins.clone()).collect()
 }
 
+/// Initial 32-lane spin words of nodes 0 and 1 for word 0, matching the MSA
+/// kernels' `kernel_seed` + `seed_rng` + `xoshiro128starstar` initialization.
+fn initial_pair_spins(seed: u64) -> Vec<(i8, i8)> {
+    fn kernel_seed(seed: u64) -> u32 {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 32) as u32
+    }
+    fn splitmix32(z: &mut u32) -> u32 {
+        *z = z.wrapping_add(0x9e37_79b9);
+        let mut r = *z;
+        r = (r ^ (r >> 16)).wrapping_mul(0x85eb_ca6b);
+        r = (r ^ (r >> 13)).wrapping_mul(0xc2b2_ae35);
+        r ^ (r >> 16)
+    }
+    fn first_word(seed: u32) -> u32 {
+        let mut z = seed;
+        let _s0 = splitmix32(&mut z);
+        let s1 = splitmix32(&mut z);
+        let _s2 = splitmix32(&mut z);
+        let _s3 = splitmix32(&mut z);
+        s1.wrapping_mul(5).rotate_left(7).wrapping_mul(9)
+    }
+    let base = kernel_seed(seed);
+    let word_seed = if base == 0 { 1 } else { base };
+    let w0 = first_word(word_seed);
+    let w1 = first_word(word_seed ^ 2_246_822_519);
+    (0..32_u32)
+        .map(|lane| {
+            let s0 = if (w0 >> lane) & 1 == 1 { -1 } else { 1 };
+            let s1 = if (w1 >> lane) & 1 == 1 { -1 } else { 1 };
+            (s0, s1)
+        })
+        .collect()
+}
+
+/// Group the 32 lanes by their initial spin pair and return the largest
+/// number of distinct `(flipped_0, flipped_1)` accept patterns seen within
+/// any one initial-state group. Shared per-word draws force every lane with
+/// the same initial spin pair to see the same delta-E and same draw at each
+/// colour step, yielding exactly 1 pattern per group.
+fn max_accept_patterns_per_initial_state(seed: u64, reads: &[SamplerResult]) -> usize {
+    let init = initial_pair_spins(seed);
+    assert_eq!(reads.len(), init.len());
+    let mut groups: BTreeMap<(i8, i8), BTreeSet<(bool, bool)>> = BTreeMap::new();
+    for (&(s0_init, s1_init), read) in init.iter().zip(reads) {
+        let pattern = (read.spins[0] != s0_init, read.spins[1] != s1_init);
+        groups
+            .entry((s0_init, s1_init))
+            .or_default()
+            .insert(pattern);
+    }
+    groups.values().map(BTreeSet::len).max().unwrap_or(0)
+}
+
+#[test]
+fn dense_int_lanes_draw_independently() {
+    let dev = MetalDevice::open(0).unwrap();
+    // 2-node antiferromagnet with J = 3000 milli plus a 1 milli field so
+    // gcd = 1 and 3000 > 127, routing to `msa_matrix_int` rather than `i8`.
+    let graph = IsingGraph::new(vec![0.001, 0.0], vec![3.0], vec![(0, 1)]);
+    let seed = 42;
+    let p = SampleParams {
+        num_reads: 32,
+        num_sweeps: 1,
+        sweeps_per_beta: 1,
+        beta_range: Some((0.1, 0.1)),
+        seed,
+        ..SampleParams::default()
+    };
+    let out = run(&dev, &graph, &p, dense(Tuning::default()));
+    assert_eq!(out.storage, Storage::Dense);
+    let patterns = max_accept_patterns_per_initial_state(seed, &out.reads);
+    assert!(
+        patterns >= 2,
+        "msa_matrix_int lanes shared one acceptance draw (distinct patterns = {patterns})"
+    );
+}
+
+#[test]
+fn dense_unit_lanes_draw_independently() {
+    let dev = MetalDevice::open(0).unwrap();
+    let graph = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 1)]);
+    let seed = 42;
+    let p = SampleParams {
+        num_reads: 32,
+        num_sweeps: 1,
+        sweeps_per_beta: 1,
+        beta_range: Some((0.35, 0.35)),
+        seed,
+        ..SampleParams::default()
+    };
+    let out = run(&dev, &graph, &p, dense(Tuning::default()));
+    assert_eq!(out.storage, Storage::Dense);
+    let patterns = max_accept_patterns_per_initial_state(seed, &out.reads);
+    assert!(
+        patterns >= 2,
+        "msa_matrix_bits_unit lanes shared one acceptance draw (distinct patterns = {patterns})"
+    );
+}
+
+#[test]
+fn weighted_sparse_lanes_draw_independently() {
+    let dev = MetalDevice::open(0).unwrap();
+    let graph = IsingGraph::new(vec![0.001, 0.0], vec![3.0], vec![(0, 1)]);
+    let seed = 42;
+    let p = SampleParams {
+        num_reads: 32,
+        num_sweeps: 1,
+        sweeps_per_beta: 1,
+        beta_range: Some((0.1, 0.1)),
+        seed,
+        ..SampleParams::default()
+    };
+    let sparse = Tuning {
+        force_sparse: true,
+        ..Tuning::default()
+    };
+    let out = run(&dev, &graph, &p, sparse);
+    assert_eq!(out.storage, Storage::Threadgroup);
+    let patterns = max_accept_patterns_per_initial_state(seed, &out.reads);
+    assert!(
+        patterns >= 2,
+        "msa_weighted lanes shared one acceptance draw (distinct patterns = {patterns})"
+    );
+}
+
 /// A planning rate so high that the anneal is one command buffer.
 const ONE_CHUNK: f64 = 1e18;
 
@@ -171,9 +301,12 @@ fn a_complete_model_reaches_its_ground_state_at_each_precision() {
 }
 
 /// The dense kernel keeps the sparse kernels' update order, RNG streams, and
-/// acceptance arithmetic, so a model both paths hold returns the same reads,
-/// bit for bit, at every precision. Spilled spin words and sweep windows
-/// change nothing either.
+/// acceptance arithmetic on weighted and float paths, so a model both paths
+/// hold returns the same reads, bit for bit. Dense unit (`msa_matrix_bits_unit`)
+/// draws acceptance per lane while sparse unit (`msa_anneal`) shares one draw
+/// per word, so unit models agree in distribution
+/// (`dense_and_sparse_unit_agree_in_distribution`). Spilled spin words and
+/// sweep windows change nothing at any precision.
 #[test]
 fn the_dense_path_matches_the_sparse_path() {
     let dev = MetalDevice::open(0).unwrap();
@@ -189,18 +322,21 @@ fn the_dense_path_matches_the_sparse_path() {
         let dense_run = run(&dev, &graph, &p, dense(whole));
         assert_eq!(dense_run.storage, Storage::Dense, "{precision:?}");
         assert_eq!(dense_run.plan.len(), 1, "{precision:?}");
-        assert_eq!(
-            spins(&dense_run.reads),
-            spins(&sparse.reads),
-            "{precision:?}"
-        );
-        assert_eq!(dense_run.reads, sparse.reads, "{precision:?} energies");
+        let expected = if precision == Precision::Binary {
+            // Dense unit draws per lane; sparse unit shares one draw per word.
+            &dense_run.reads
+        } else {
+            assert_eq!(
+                spins(&dense_run.reads),
+                spins(&sparse.reads),
+                "{precision:?}"
+            );
+            assert_eq!(dense_run.reads, sparse.reads, "{precision:?} energies");
+            &sparse.reads
+        };
         // The anneal moved: the reads are not all one state.
         assert!(
-            sparse
-                .reads
-                .iter()
-                .any(|r| r.spins != sparse.reads[0].spins),
+            expected.iter().any(|r| r.spins != expected[0].spins),
             "{precision:?}"
         );
         for (cap, rate) in [
@@ -218,22 +354,22 @@ fn the_dense_path_matches_the_sparse_path() {
             let other = run(&dev, &graph, &p, tuning);
             assert_eq!(
                 other.reads,
-                sparse.reads,
+                *expected,
                 "{precision:?}: K cap {cap:?}, {} chunks",
                 other.plan.len()
             );
         }
     }
     // A unit model past the unit kernel takes the bit matrix with the milli
-    // threshold rows, and Int8 past one row chunk compares dense `int8_t`
-    // with the sparse `int` storage of dense rows. 3,000 nodes at degree 4
-    // put about 1,000 nodes in a colour class, so the class wraps the 1,024
-    // RNG streams.
+    // wide acceptance table (`msa_matrix_bits` vs `msa_weighted_dense`), and
+    // Int8 past one row chunk compares dense `int8_t` with the sparse `int`
+    // storage of dense rows. 3,000 nodes at degree 4 put about 1,000 nodes in
+    // a colour class, so the class wraps the 1,024 RNG streams.
     let mut shapes = vec![
         (circulant(200, 30, Precision::Binary), p.clone()),
         (circulant(200, 30, Precision::Int8), p),
     ];
-    for precision in PRECISIONS {
+    for precision in [Precision::Int8, Precision::Int32, Precision::Float32] {
         shapes.push((circulant(3_000, 4, precision), params(64, 16, 4, 7)));
     }
     // Fields that round differently in another order of addition.
@@ -259,6 +395,51 @@ fn the_dense_path_matches_the_sparse_path() {
             "{label}"
         );
     }
+}
+
+/// Dense unit (`msa_matrix_bits_unit`) draws acceptance per lane while sparse
+/// unit (`msa_anneal`) shares one draw per word, so they do not match bit for
+/// bit; on a 64-node unit ring at 1,024 sweeps, their mean energy over 256
+/// reads agrees within 2%.
+#[test]
+fn dense_and_sparse_unit_agree_in_distribution() {
+    let dev = MetalDevice::open(0).unwrap();
+    let n = 64;
+    let edges: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
+    let graph = IsingGraph::new(vec![0.0; n], vec![1.0; n], edges);
+    let p = params(256, 1_024, 1, 2026);
+    let sparse_run = run(
+        &dev,
+        &graph,
+        &p,
+        Tuning {
+            force_sparse: true,
+            ..Tuning::default()
+        },
+    );
+    assert_eq!(sparse_run.storage, Storage::Threadgroup);
+    let dense_run = run(&dev, &graph, &p, dense(Tuning::default()));
+    assert_eq!(dense_run.storage, Storage::Dense);
+
+    assert_ne!(
+        spins(&dense_run.reads),
+        spins(&sparse_run.reads),
+        "dense unit should diverge bit-for-bit from sparse unit"
+    );
+    let mean_energy = |reads: &[SamplerResult]| -> f64 {
+        reads.iter().map(|r| r.energy_milli as f64).sum::<f64>() / reads.len() as f64
+    };
+    let sparse_mean = mean_energy(&sparse_run.reads);
+    let dense_mean = mean_energy(&dense_run.reads);
+    assert!(
+        sparse_mean < -60_000.0 && dense_mean < -60_000.0,
+        "unit ring failed to anneal: dense mean {dense_mean:.1}, sparse mean {sparse_mean:.1}"
+    );
+    let rel_diff = (dense_mean - sparse_mean).abs() / sparse_mean.abs().max(1.0);
+    assert!(
+        rel_diff <= 0.02,
+        "dense mean {dense_mean:.1} vs sparse mean {sparse_mean:.1} (rel diff {rel_diff:.4} > 0.02)"
+    );
 }
 
 /// `params` on a cold fixed schedule, so a field of 0 and a field of 1 flip

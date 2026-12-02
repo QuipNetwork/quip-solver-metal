@@ -530,19 +530,24 @@ inline uint flip_mask(
     return (limit >= d) ? 0xFFFFFFFFu : le_constant(planes, limit);
 }
 
-#ifdef QUIP_FLOAT
-// The float lane's uniform for `lane`: a splitmix32 finaliser of the word
-// update's draw and the lane, so the 32 lanes draw independently (CUDA
-// 66d4b30: shared draws let real-valued replicas collapse into one minimum)
-// while the RNG stream advances once per word update. 23 bits keep
-// `k + 0.5f` exact, so u lies in (0, 1) (CUDA 02b5ac7).
-inline float lane_uniform(uint draw, int lane) {
+// Per-lane hash of a word update's draw: a splitmix32 finaliser of
+// `(draw, lane)`, so the 32 lanes draw independently (CUDA 66d4b30: shared
+// draws let replicas collapse into one minimum) while the RNG stream
+// advances once per word update.
+inline uint lane_hash(uint draw, int lane) {
     uint z = (draw ^ uint(lane)) + 0x9e3779b9u;
     z = (z ^ (z >> 16)) * 0x85ebca6bu;
     z = (z ^ (z >> 13)) * 0xc2b2ae35u;
-    z ^= z >> 16;
-    return (float(z >> 9) + 0.5f) * 1.1920929e-7f;
+    return z ^ (z >> 16);
 }
+
+// The float lane's uniform for `lane`. 23 bits keep `k + 0.5f` exact, so u
+// lies in (0, 1) (CUDA 02b5ac7).
+inline float lane_uniform(uint draw, int lane) {
+    return (float(lane_hash(draw, lane) >> 9) + 0.5f) * 1.1920929e-7f;
+}
+
+#ifdef QUIP_FLOAT
 
 // The float lane: each lane's local field sums `h` and then the CSR row in
 // order, in `float`. With `uphill = -s * field` for spin s, a lane flips
@@ -600,8 +605,7 @@ inline uint weighted_accept_dense(
     thread RngState& rng
 ) {
     uint bi = state.get(var);
-    uint draw = xoshiro128starstar(rng) & uint(NEGLOG_LEN - 1);
-    long bound = couplings.wide_accept[draw];
+    uint draw = xoshiro128starstar(rng);
     ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
     long beta_fixed = couplings.wide_accept[rung_off];
     int cut = int(couplings.wide_accept[rung_off + 1ul]);
@@ -611,19 +615,21 @@ inline uint weighted_accept_dense(
     uint accept = 0u;
     for (int lane = 0; lane < MSA_LANES; ++lane) {
         int de = ((bi >> uint(lane)) & 1u) ? 2 * field[lane] : -2 * field[lane];
-        // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]).
-        // cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+        // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
+        // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
+        // long(de) * beta_fixed <= table[0] << i64::MAX
         // (Metal has no 64-bit multiply overflow trap).
-        bool ok = de <= 0 || (de <= cut && long(de) * beta_fixed < bound);
+        bool ok = de <= 0 || (de <= cut && long(de) * beta_fixed <
+            couplings.wide_accept[lane_hash(draw, lane) & uint(NEGLOG_LEN - 1)]);
         accept |= uint(ok) << uint(lane);
     }
     return accept;
 }
 
 // The weighted overload sums each lane's local field in milli and flips where
-// `de = -2 s field` passes the fixed-point Metropolis test against one `-ln(u)`
-// table draw shared by the word's 32 lanes as the unit draw is. The host bounds
-// each field by WIDE_MAX_FIELD_MILLI, so `2 * field` stays inside `int`.
+// `de = -2 s field` passes the fixed-point Metropolis test against a per-lane
+// `-ln(u)` table draw (`lane_hash(draw, lane)`). The host bounds each field by
+// WIDE_MAX_FIELD_MILLI, so `2 * field` stays inside `int`.
 template <typename Spins>
 inline uint flip_mask(
     WeightedCouplings couplings,
@@ -654,8 +660,7 @@ inline uint flip_mask(
     }
     uint bi = state.get(var);
 
-    uint draw = xoshiro128starstar(rng) & uint(NEGLOG_LEN - 1);
-    long bound = couplings.wide_accept[draw];
+    uint draw = xoshiro128starstar(rng);
     ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
     long beta_fixed = couplings.wide_accept[rung_off];
     int cut = int(couplings.wide_accept[rung_off + 1ul]);
@@ -669,10 +674,12 @@ inline uint flip_mask(
             field += ((sw[q] >> uint(lane)) & 1u) ? -jj[q] : jj[q];
         }
         int de = ((bi >> uint(lane)) & 1u) ? 2 * field : -2 * field;
-        // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]).
-        // cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+        // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
+        // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
+        // long(de) * beta_fixed <= table[0] << i64::MAX
         // (Metal has no 64-bit multiply overflow trap).
-        bool ok = de <= 0 || (de <= cut && long(de) * beta_fixed < bound);
+        bool ok = de <= 0 || (de <= cut && long(de) * beta_fixed <
+            couplings.wide_accept[lane_hash(draw, lane) & uint(NEGLOG_LEN - 1)]);
         accept |= uint(ok) << uint(lane);
     }
     return accept;

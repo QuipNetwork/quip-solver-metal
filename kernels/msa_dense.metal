@@ -21,8 +21,7 @@
 // The diagonal is zero: the host routes a model with a self-loop or a
 // repeated coupler to CSR storage.
 //
-// Update order and RNG streams equal the sparse kernels' (`msa_body`), so a
-// model both paths hold returns the same reads:
+// Update order and RNG streams equal the sparse kernels' (`msa_body`):
 // - One threadgroup per (problem, word), the sparse grid. Its 32 threads are
 //   one SIMD group and lane r is replica r of the word.
 // - The sparse kernel splits each colour class over `V` threads, the node at
@@ -38,9 +37,11 @@
 //   nothing, so the Float32 sum takes the CSR walk's order of additions.
 //   `the_dense_path_matches_the_sparse_path` (tests/msa_dense.rs) pins it
 //   with a model whose fields round differently in another order.
-// - The acceptance rule is the one the sparse kernel applies to the model:
-//   the unit kernel's geometric draw (QUIP_MSA_MATRIX_UNIT), or the threshold
-//   rows of the weighted lane, or the float lane's per-lane uniform.
+// - Every dense tier draws acceptance per lane via `lane_hash(draw, lane)`.
+//   Weighted and float tiers therefore stay bit-identical to the sparse
+//   weighted and float kernels, while dense unit (`QUIP_MSA_MATRIX_UNIT`)
+//   draws an independent geometric threshold per lane instead of sharing one
+//   across the 32 lanes.
 // Spin words [0, shared_spins) live in threadgroup memory and the rest in
 // `persistent_state`, as `SplitSpins` keeps them. The host scores every read.
 
@@ -256,21 +257,23 @@ kernel void msa_matrix_anneal(
                         d += int(popcount(nz));
                     }
 #ifdef QUIP_MSA_MATRIX_UNIT
-                    // The unit kernel's rule: flip where L <= (d + M) / 2.
+                    // The unit kernel's rule: flip where L <= (d + M) / 2,
+                    // with an independent geometric draw per lane.
                     // Only a model of degree at most MSA_UNIT_MAX_DEG takes
                     // this build, so d <= 21 and the draw's cap of
                     // MSA_MAX_FIELD never binds, as in the unit kernel.
-                    int m = geometric_draw(draw, two_beta);
+                    int m = geometric_draw(lane_hash(draw, int(lane)), two_beta);
                     int limit = (d + m) >> 1;
                     accept = limit >= d || satisfied <= limit;
 #else
                     // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
-                    // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+                    // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
+                    // long(de) * beta_fixed <= table[0] << i64::MAX
                     // (Metal has no 64-bit multiply overflow trap).
                     // s_i * field is d - 2L units, so de = -2 s_i field = 2000 (2L - d).
-                    long bound = wide_accept[draw & uint(NEGLOG_LEN - 1)];
                     int de = 2000 * (2 * satisfied - d);
-                    accept = de <= 0 || (de <= cut && long(de) * beta_fixed < bound);
+                    accept = de <= 0 || (de <= cut && long(de) * beta_fixed <
+                        wide_accept[lane_hash(draw, int(lane)) & uint(NEGLOG_LEN - 1)]);
 #endif
 #else
 #ifdef QUIP_WIDE_I8
@@ -307,11 +310,12 @@ kernel void msa_matrix_anneal(
                     }
 #else
                     // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
-                    // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+                    // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
+                    // long(de) * beta_fixed <= table[0] << i64::MAX
                     // (Metal has no 64-bit multiply overflow trap).
-                    long bound = wide_accept[draw & uint(NEGLOG_LEN - 1)];
                     int de = mine ? 2 * field : -2 * field;
-                    accept = de <= 0 || (de <= cut && long(de) * beta_fixed < bound);
+                    accept = de <= 0 || (de <= cut && long(de) * beta_fixed <
+                        wide_accept[lane_hash(draw, int(lane)) & uint(NEGLOG_LEN - 1)]);
 #endif
 #endif
                     uint mask = simd_or(uint(accept) << lane);
