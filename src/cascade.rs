@@ -1460,6 +1460,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: None,
             seed: 42,
+            ..Default::default()
         }
     }
     fn job(id: u64, sweeps: usize) -> StreamJob {
@@ -1837,11 +1838,11 @@ mod tests {
         assert!(!settings.chain_gated(false, &measured));
         let fewer = SampleParams {
             num_reads: 32,
-            ..measured
+            ..measured.clone()
         };
         let slower = SampleParams {
             sweeps_per_beta: 2,
-            ..measured
+            ..measured.clone()
         };
         let ranged = SampleParams {
             beta_range: Some((0.1, 4.0)),

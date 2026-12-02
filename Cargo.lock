@@ -680,9 +680,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "ising-generators"
-version = "0.0.15"
+version = "0.0.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c47d3427ebb21766756b89faf79ed47ce540d946439b161db6dce1e197cc600"
+checksum = "2997d98d61331b741b1e1e19792c093a5b31c106b449b301ac4f2e1175b5144f"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -952,9 +952,9 @@ checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quip-proto"
-version = "0.0.15"
+version = "0.0.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4ea6c7e37c7caa67b13efc691311cda52fc0d8d927776226aa25052fd361b5f"
+checksum = "f1654ca26343653f6bd91d76a0af95b0e2893330f9ef02cbab3b1775e131ab72"
 dependencies = [
  "prost",
  "tonic",
@@ -962,9 +962,9 @@ dependencies = [
 
 [[package]]
 name = "quip-protocol"
-version = "0.0.15"
+version = "0.0.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e61b9571851ee3d89f17dc1d45086e4960d5c957f0460220b9d4e05983c67002"
+checksum = "96e039be26873ad65c90fd3b2a407aa8c9d4e2a1c990a50641c56cd764c004e8"
 dependencies = [
  "ising-generators",
  "quip-proto",
@@ -987,9 +987,9 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-conformance"
-version = "0.0.15"
+version = "0.0.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5790141062605840f69d82c7db5bbf32d222327d62d2e3c74f5a979904c1654d"
+checksum = "1da9e14efe52ce2716166423e34467fc13efd9062ed39bc74e312e8f5a76cd9f"
 dependencies = [
  "hyper-util",
  "ising-generators",
@@ -1006,9 +1006,9 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-core"
-version = "0.0.15"
+version = "0.0.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea6cab7d24f7cd8704f76f9f4c6565d10a8b16970abd9df1bac2a831f30172db"
+checksum = "833f3bda3673633f4125299cda881adb89f87bc9dcf8903aa2516ba1236d54e2"
 dependencies = [
  "base64",
  "clap",

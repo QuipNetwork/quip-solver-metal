@@ -790,6 +790,14 @@ fn best_energy(reads: &[SamplerResult]) -> i64 {
 }
 
 impl quip_solver_core::Sampler for MetalSampler {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        Some(sampler::beta_ladder(graph, params))
+    }
+
     fn sample_lease(
         &self,
         lease: &quip_solver_core::Lease,
@@ -1080,6 +1088,14 @@ pub struct TaggedSampler<A: KernelTag> {
 }
 
 impl<A: KernelTag> quip_solver_core::Sampler for TaggedSampler<A> {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        self.inner.beta_ladder(graph, params)
+    }
+
     fn generates_locally() -> bool {
         A::KERNEL == Kernel::Msa
     }
@@ -1676,5 +1692,60 @@ mod tests {
         );
         assert_eq!(ceiling, CLI_CEILING);
         assert_eq!(yielding, CLI_YIELDING);
+    }
+
+    #[test]
+    fn beta_ladder_matches_the_schedule_that_runs() {
+        use super::{GibbsTag, Kernel, MsaTag, SaTag, TaggedSampler};
+        use quip_solver_core::{BetaSchedule, Sampler};
+
+        let graph =
+            super::IsingGraph::new(vec![1.0, 0.0, -1.0], vec![1.0, -1.0], vec![(0, 1), (1, 2)]);
+        let sa = TaggedSampler::<SaTag> {
+            inner: crate::combined::CombinedSampler::new(Kernel::Sa, 0, 100, false),
+            _kernel: std::marker::PhantomData,
+        };
+        let gibbs = TaggedSampler::<GibbsTag> {
+            inner: crate::combined::CombinedSampler::new(Kernel::Gibbs, 0, 100, false),
+            _kernel: std::marker::PhantomData,
+        };
+        let msa = TaggedSampler::<MsaTag> {
+            inner: crate::combined::CombinedSampler::new(Kernel::Msa, 0, 100, false),
+            _kernel: std::marker::PhantomData,
+        };
+
+        for schedule in [BetaSchedule::Geometric, BetaSchedule::Linear] {
+            let params = super::SampleParams {
+                num_reads: 32,
+                num_sweeps: 64,
+                sweeps_per_beta: 4,
+                beta_range: None,
+                schedule,
+                ..Default::default()
+            };
+            let (expected_f32, _) = crate::sampler::build_beta_schedule(
+                &graph,
+                params.num_sweeps,
+                params.sweeps_per_beta,
+                params.beta_range,
+                params.schedule,
+            );
+            let expected = quip_solver_core::BetaLadder::from_params(&graph, &params);
+            assert_eq!(expected.betas.len(), 16);
+
+            for (name, ladder) in [
+                ("sa", sa.beta_ladder(&graph, &params)),
+                ("gibbs", gibbs.beta_ladder(&graph, &params)),
+                ("msa", msa.beta_ladder(&graph, &params)),
+            ] {
+                let ladder =
+                    ladder.unwrap_or_else(|| panic!("{name} ({schedule:?}) returned None"));
+                assert_eq!(ladder.kind, schedule, "{name}");
+                assert_eq!(ladder.betas.len(), 16, "{name} ({schedule:?})");
+                assert_eq!(ladder.betas, expected.betas, "{name} ({schedule:?})");
+                let narrowed: Vec<f32> = ladder.betas.iter().map(|&b| b as f32).collect();
+                assert_eq!(narrowed, expected_f32, "{name} ({schedule:?})");
+            }
+        }
     }
 }

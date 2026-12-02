@@ -1210,6 +1210,16 @@ pub(crate) fn build_beta_schedule(
     (sched, sweeps_per)
 }
 
+/// The beta ladder this backend runs for `(graph, params)`, in model `f64`
+/// units (matching [`build_beta_schedule`] before its `f32` narrowing for GPU
+/// upload, and matching CUDA's `streaming::beta_ladder`).
+pub(crate) fn beta_ladder(
+    graph: &IsingGraph,
+    params: &SampleParams,
+) -> quip_solver_core::BetaLadder {
+    quip_solver_core::BetaLadder::from_params(graph, params)
+}
+
 /// The kernels' `uint` seed argument, mixed from all 64 bits of a host seed.
 ///
 /// The kernel RNG state is 32-bit, so the seed must be narrowed. Keeping the
@@ -5906,6 +5916,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.1, 1.0)),
             seed: 7,
+            ..Default::default()
         };
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
             let batch = encode_batch_inner(
@@ -5937,6 +5948,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.1, 1.0)),
             seed: 7,
+            ..Default::default()
         };
         let plan: Vec<_> = (0..128).map(|start| (start, 1)).collect();
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
@@ -5964,6 +5976,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.1, 1.0)),
             seed: 7,
+            ..Default::default()
         };
         let mut batch = encode_batch(&device, &[&graph], &params, Kernel::Msa, 2).unwrap();
         let mut checks = 0;
@@ -6044,6 +6057,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.1, 4.0)),
             seed: 7,
+            ..Default::default()
         };
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
             let mut whole = encode_batch_inner(
@@ -6137,6 +6151,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.1, 0.5)),
             seed,
+            ..Default::default()
         };
         let mut batch = encode_batch(dev, &[&graph], &params, kernel, 1).unwrap();
         while batch.commit_next(|| false) {
@@ -6204,6 +6219,7 @@ mod tests {
             // Keep thermal variation so distinct words need not converge.
             beta_range: Some((0.1, 0.5)),
             seed: 3,
+            ..Default::default()
         };
         let mut batch = encode_batch(&device, &[&a, &b], &params, Kernel::Msa, 1).unwrap();
         while batch.commit_next(|| false) {

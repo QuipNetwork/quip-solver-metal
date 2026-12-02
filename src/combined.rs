@@ -143,6 +143,14 @@ impl CombinedSampler {
 }
 
 impl Sampler for CombinedSampler {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        Some(crate::sampler::beta_ladder(graph, params))
+    }
+
     fn sample_lease(
         &self,
         lease: &quip_solver_core::Lease,
@@ -802,6 +810,7 @@ mod tests {
                 schedule: quip_solver_core::BetaSchedule::Geometric,
                 beta_range: None,
                 seed: 7,
+                ..Default::default()
             },
             watermark: Some(id as u64 + 1),
         }

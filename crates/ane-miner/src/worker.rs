@@ -67,6 +67,7 @@ impl RawJob {
                 beta_range: self.beta_range,
                 schedule: self.schedule,
                 seed: self.seed,
+                ..Default::default()
             },
         )
     }
@@ -264,6 +265,7 @@ mod tests {
             beta_range: Some((0.25, 4.0)),
             schedule: quip_solver_core::BetaSchedule::Linear,
             seed: 99,
+            ..Default::default()
         };
         let (graph_copy, params_copy) = RawJob::from_parts(&graph, &params).into_parts();
         assert_eq!(params_copy.schedule, quip_solver_core::BetaSchedule::Linear);

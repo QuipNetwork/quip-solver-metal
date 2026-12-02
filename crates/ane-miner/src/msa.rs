@@ -375,6 +375,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.25, 4.0)),
             seed: 0,
+            ..Default::default()
         };
         assert!(validate_params(&valid).is_ok());
 

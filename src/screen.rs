@@ -868,6 +868,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: None,
             seed: 1,
+            ..Default::default()
         };
         let (schedule, _, _) = crate::cascade::segment_schedule(&graph, &params, &[]);
         let device = MetalDevice::open(0).expect("Metal device 0");

@@ -818,6 +818,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: None,
             seed: 0,
+            ..Default::default()
         }
     }
 

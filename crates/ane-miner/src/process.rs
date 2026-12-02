@@ -1050,6 +1050,7 @@ mod tests {
             beta_range: None,
             seed: 123,
             schedule: quip_solver_core::BetaSchedule::Geometric,
+            ..Default::default()
         };
         let worker = WorkerProcess::spawn(
             &worker_binary(),

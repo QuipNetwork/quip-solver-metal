@@ -328,6 +328,7 @@ async fn a_plain_job_during_a_lease_returns_all_its_reads() {
         }),
         provenance: None,
         generator: None,
+        iqm: None,
     }))
     .await;
     s.until("plain job result", LONG, |log| {

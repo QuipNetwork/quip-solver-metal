@@ -122,6 +122,14 @@ impl ClusterGovernor for MetalSa {
 }
 
 impl Sampler for MetalSa {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        self.0.beta_ladder(graph, params)
+    }
+
     fn sample(
         &self,
         graph: &IsingGraph,
@@ -486,6 +494,14 @@ fn sample_error(error: ClusterDeviceError) -> SampleError {
 }
 
 impl<D: ClusterBackend, S: Sampler + ClusterGovernor> Sampler for OtsukaSampler<D, S> {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        self.sa.beta_ladder(graph, params)
+    }
+
     fn sample(
         &self,
         graph: &IsingGraph,

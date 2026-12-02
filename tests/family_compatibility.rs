@@ -485,6 +485,7 @@ fn explicit_job(
         }),
         provenance: None,
         generator: None,
+        iqm: None,
     }
 }
 

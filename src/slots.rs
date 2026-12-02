@@ -2269,6 +2269,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: None,
             seed: 1,
+            ..Default::default()
         };
         let (schedule, checkpoints, fresh_from) =
             crate::cascade::segment_schedule(&jobs[0].2, &params, &stages);

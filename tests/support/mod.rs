@@ -271,7 +271,7 @@ impl Session {
             miner_msg::Msg::Reject(reject) => self.log.rejects.push(reject),
             miner_msg::Msg::Status(status) => self.log.jobs_done = Some(status.jobs_done),
             miner_msg::Msg::Fatal(fatal) => self.log.fatal = Some(fatal),
-            miner_msg::Msg::Capabilities(_) => {}
+            miner_msg::Msg::Capabilities(_) | miner_msg::Msg::CalibrateDone(_) => {}
         }
     }
 }
@@ -339,6 +339,7 @@ pub(crate) fn lease(
         generation,
         deadline_ms: 0,
         ising: None,
+        iqm: None,
         provenance: None,
         generator: Some(IsingProblemGenerator {
             algorithm: GeneratorAlgorithm::Blake3Chacha8V1 as i32,

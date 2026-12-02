@@ -709,6 +709,7 @@ impl SaltTopology {
                             schedule: quip_solver_core::BetaSchedule::Geometric,
                             beta_range: Some(range),
                             seed: 1,
+                            ..Default::default()
                         };
                         crate::cascade::segment_schedule(&graph, &params, &[]).0
                     })
