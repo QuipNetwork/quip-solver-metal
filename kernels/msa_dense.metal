@@ -122,7 +122,7 @@ kernel void msa_matrix_anneal(
     device uint* persistent_state [[buffer(23)]],          // [num_threadgroups * N] spin words
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * V * 4]
 #if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_UNIT)
-    device const int* wide_rows [[buffer(25)]],            // [num_betas * WIDE_ROW] milli thresholds
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] -ln(u) table and (beta_fixed, cut) per rung
 #endif
 #ifdef QUIP_WIDE_I8
     constant int& coef_scale [[buffer(26)]],
@@ -196,7 +196,9 @@ kernel void msa_matrix_anneal(
         float beta = beta_schedule[beta_idx];
         float two_beta = 2.0f * beta;
 #if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_UNIT)
-        device const int* rung_rows = &wide_rows[uint(beta_idx) * uint(WIDE_ROW)];
+        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #endif
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
             // The sparse kernel's node left out (`msa_body`): a hash of the
@@ -262,11 +264,13 @@ kernel void msa_matrix_anneal(
                     int limit = (d + m) >> 1;
                     accept = limit >= d || satisfied <= limit;
 #else
-                    // The weighted lane's rule on milli fields: s_i * field
-                    // is d - 2L units, so de = -2 s_i field = 2000 (2L - d).
-                    int threshold = rung_rows[draw & uint(WIDE_ROW - 1)];
+                    // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
+                    // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+                    // (Metal has no 64-bit multiply overflow trap).
+                    // s_i * field is d - 2L units, so de = -2 s_i field = 2000 (2L - d).
+                    long bound = wide_accept[draw & uint(NEGLOG_LEN - 1)];
                     int de = 2000 * (2 * satisfied - d);
-                    accept = de <= threshold;
+                    accept = de <= 0 || (de <= cut && long(de) * beta_fixed < bound);
 #endif
 #else
 #ifdef QUIP_WIDE_I8
@@ -302,11 +306,12 @@ kernel void msa_matrix_anneal(
                         accept = two_beta * uphill < -log(lane_uniform(draw, int(lane)));
                     }
 #else
-                    // The weighted lane's rule: de <= one threshold drawn
-                    // from the rung's row.
-                    int threshold = rung_rows[draw & uint(WIDE_ROW - 1)];
+                    // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
+                    // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+                    // (Metal has no 64-bit multiply overflow trap).
+                    long bound = wide_accept[draw & uint(NEGLOG_LEN - 1)];
                     int de = mine ? 2 * field : -2 * field;
-                    accept = de <= threshold;
+                    accept = de <= 0 || (de <= cut && long(de) * beta_fixed < bound);
 #endif
 #endif
                     uint mask = simd_or(uint(accept) << lane);

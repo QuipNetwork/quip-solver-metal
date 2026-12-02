@@ -1487,7 +1487,7 @@ fn pooled_from_slice<T: Copy>(
 }
 
 /// The buffer slot of the `int8_t` storage scale: the next free slot after
-/// each kernel's threshold rows (`kernels/sa.metal`, `gibbs.metal`, `msa.metal`).
+/// each kernel's wide acceptance buffer (`kernels/sa.metal`, `gibbs.metal`, `msa.metal`).
 fn coef_scale_slot(kernel: Kernel) -> u64 {
     match kernel {
         Kernel::Sa => 23,
@@ -1515,7 +1515,7 @@ pub(crate) struct EncodedBatch {
     out: DispatchBuffers,
     dims: BatchDims,
     kstate: KernelEncode,
-    wide_rows: Option<(u64, metal::Buffer)>,
+    wide_accept: Option<(u64, metal::Buffer)>,
     /// Buffer slot and milli value of one stored unit, for `int8_t` storage.
     coef_scale: Option<(u64, i32)>,
     colors: Vec<metal::Buffer>,
@@ -1611,8 +1611,8 @@ impl EncodedBatch {
                 }
             }
         }
-        if let Some((index, rows)) = &self.wide_rows {
-            encoder.set_buffer(*index, Some(rows), 0);
+        if let Some((index, accept)) = &self.wide_accept {
+            encoder.set_buffer(*index, Some(accept), 0);
         }
         if let Some((index, scale)) = self.coef_scale {
             set_bytes_i32(encoder, index, scale);
@@ -3033,19 +3033,14 @@ fn encode_batch_storage(
             check_float_schedule(graph, &beta)?;
         }
     }
-    let wide_rows = if wide {
-        if !crate::wide_tables::wide_table_fits(beta.len()) {
-            return Err(SampleError::TooLarge(format!(
-                "{} beta rungs exceed the wide threshold table cap",
-                beta.len()
-            )));
-        }
-        let (index, rows) = match kernel {
-            Kernel::Sa => (22, crate::wide_tables::metropolis_rows(&beta, params.seed)),
-            Kernel::Gibbs => (25, crate::wide_tables::heat_bath_rows(&beta, params.seed)),
-            Kernel::Msa => (25, crate::wide_tables::metropolis_rows(&beta, params.seed)),
+    let wide_accept = if wide {
+        let (index, rule) = match kernel {
+            Kernel::Sa => (22, crate::wide_tables::AcceptRule::Metropolis),
+            Kernel::Gibbs => (25, crate::wide_tables::AcceptRule::HeatBath),
+            Kernel::Msa => (25, crate::wide_tables::AcceptRule::Metropolis),
         };
-        Some((index, checked_buffer(device.new_buffer_from_slice(&rows))?))
+        let table = crate::wide_tables::wide_accept_buffer(&beta, 1, rule);
+        Some((index, checked_buffer(device.new_buffer_from_slice(&table))?))
     } else {
         None
     };
@@ -3455,7 +3450,7 @@ fn encode_batch_storage(
         out,
         dims,
         kstate,
-        wide_rows,
+        wide_accept,
         coef_scale: i8_scale.map(|scale| (coef_scale_slot(kernel), scale)),
         colors,
         num_colors,
@@ -4315,7 +4310,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_schedule_past_the_table_cap_is_refused() {
+    fn a_wide_schedule_past_8192_rungs_encodes() {
         if crate::metal_device::MetalDevice::device_count() == 0 {
             return;
         }
@@ -4327,10 +4322,8 @@ mod tests {
             sweeps_per_beta: 1,
             ..Default::default()
         };
-        let err = encode_batch(&dev, &[&graph], &params, Kernel::Sa, 1)
-            .err()
-            .unwrap();
-        assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
+        let batch = encode_batch(&dev, &[&graph], &params, Kernel::Sa, 1).unwrap();
+        assert_eq!(batch.dims.num_betas, 8193);
     }
 
     #[test]

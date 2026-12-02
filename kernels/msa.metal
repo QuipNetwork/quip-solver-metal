@@ -30,9 +30,10 @@ using namespace metal;
 // {-1, 0, 1}) of degree at most MSA_UNIT_MAX_DEG; a denser unit model takes
 // the weighted entry.
 // `msa_anneal_weighted` reads milli `int` coefficients and accepts each flip
-// against a host-built integer threshold row (`wide_tables::metropolis_rows`),
-// so it holds any model whose local fields fit `WIDE_MAX_FIELD_MILLI`; the
-// host scores its energies. A row of at most MSA_ROW_CHUNK neighbours takes
+// against a host-built fixed -ln(u) table and per-rung fixed-point beta
+// (`wide_tables::wide_accept_buffer`), so it holds any model whose local fields
+// fit `WIDE_MAX_FIELD_MILLI`; the host scores its energies. A row of at most
+// MSA_ROW_CHUNK neighbours takes
 // the one-chunk code. In the QUIP_MSA_DENSE build, which the host selects for
 // a model with a denser row, such a row takes `weighted_accept_dense`, which
 // walks it with `weighted_lane_fields` (after quip-solver-cuda 1ac73d5).
@@ -71,9 +72,9 @@ using namespace metal;
 #define MSA_SPARSE_MAX_DEG 62
 // Neighbours the weighted row walk prefetches per chunk.
 #define MSA_ROW_CHUNK      MSA_UNIT_MAX_DEG
-// Threshold entries per rung for the weighted entry. Must equal
-// `wide_tables::WIDE_ROW`.
-#define WIDE_ROW       2048
+// Fixed -ln(u) table length for the weighted entry. Must equal
+// `wide_tables::NEGLOG_LEN`.
+#define NEGLOG_LEN     65536
 
 typedef unsigned int uint;
 typedef unsigned char uchar;
@@ -258,16 +259,17 @@ typedef float weighted_coef_t;
 typedef float weighted_field_t;
 #else
 // One model per word with milli `int` couplings and fields, plus the
-// batch's Metropolis threshold rows: one row of WIDE_ROW milli thresholds
-// per rung, accepting an uphill change `de` when `de <= entry`.
+// batch's fixed -ln(u) acceptance table (NEGLOG_LEN entries) followed by
+// (beta_fixed, cut) per rung. Metropolis accepts when
+// de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]).
 #ifdef QUIP_WIDE_I8
 // The QUIP_WIDE_I8 build holds `h` and `J` as `int8_t` and multiplies by the
 // model's integer `scale` (buffer 26) on every read, so the fields and the
-// threshold test stay in milli `int` and the reads equal the plain build's.
+// acceptance test stay in milli `int` and the reads equal the plain build's.
 struct WeightedCouplings {
     device const int8_t* j;
     device const int8_t* h;
-    device const int* rows;
+    device const long* wide_accept;
     int scale;
     inline int field(int var) const { return int(h[var]) * scale; }
     inline int coupling(int p) const { return int(j[p]) * scale; }
@@ -278,7 +280,7 @@ typedef int weighted_field_t;
 struct WeightedCouplings {
     device const int* j;
     device const int* h;
-    device const int* rows;
+    device const long* wide_accept;
     inline int field(int var) const { return h[var]; }
     inline int coupling(int p) const { return j[p]; }
 };
@@ -598,23 +600,29 @@ inline uint weighted_accept_dense(
     thread RngState& rng
 ) {
     uint bi = state.get(var);
-    uint draw = xoshiro128starstar(rng) & uint(WIDE_ROW - 1);
-    int threshold = couplings.rows[uint(beta_idx) * uint(WIDE_ROW) + draw];
+    uint draw = xoshiro128starstar(rng) & uint(NEGLOG_LEN - 1);
+    long bound = couplings.wide_accept[draw];
+    ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+    long beta_fixed = couplings.wide_accept[rung_off];
+    int cut = int(couplings.wide_accept[rung_off + 1ul]);
 
     int field[MSA_LANES];
     weighted_lane_fields(field, couplings, my_csr_col_ind, state, var, pstart, pend);
     uint accept = 0u;
     for (int lane = 0; lane < MSA_LANES; ++lane) {
         int de = ((bi >> uint(lane)) & 1u) ? 2 * field[lane] : -2 * field[lane];
-        accept |= uint(de <= threshold) << uint(lane);
+        // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]).
+        // cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+        // (Metal has no 64-bit multiply overflow trap).
+        bool ok = de <= 0 || (de <= cut && long(de) * beta_fixed < bound);
+        accept |= uint(ok) << uint(lane);
     }
     return accept;
 }
 
 // The weighted overload sums each lane's local field in milli and flips where
-// the energy change `de = -2 s field` is at most one threshold drawn from the
-// rung's row, shared by the word's 32 lanes as the unit draw is. Every entry
-// is non-negative, so a downhill or level move always flips. The host bounds
+// `de = -2 s field` passes the fixed-point Metropolis test against one `-ln(u)`
+// table draw shared by the word's 32 lanes as the unit draw is. The host bounds
 // each field by WIDE_MAX_FIELD_MILLI, so `2 * field` stays inside `int`.
 template <typename Spins>
 inline uint flip_mask(
@@ -646,8 +654,11 @@ inline uint flip_mask(
     }
     uint bi = state.get(var);
 
-    uint draw = xoshiro128starstar(rng) & uint(WIDE_ROW - 1);
-    int threshold = couplings.rows[uint(beta_idx) * uint(WIDE_ROW) + draw];
+    uint draw = xoshiro128starstar(rng) & uint(NEGLOG_LEN - 1);
+    long bound = couplings.wide_accept[draw];
+    ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+    long beta_fixed = couplings.wide_accept[rung_off];
+    int cut = int(couplings.wide_accept[rung_off + 1ul]);
 
     uint accept = 0u;
     for (int lane = 0; lane < MSA_LANES; ++lane) {
@@ -658,7 +669,11 @@ inline uint flip_mask(
             field += ((sw[q] >> uint(lane)) & 1u) ? -jj[q] : jj[q];
         }
         int de = ((bi >> uint(lane)) & 1u) ? 2 * field : -2 * field;
-        accept |= uint(de <= threshold) << uint(lane);
+        // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]).
+        // cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+        // (Metal has no 64-bit multiply overflow trap).
+        bool ok = de <= 0 || (de <= cut && long(de) * beta_fixed < bound);
+        accept |= uint(ok) << uint(lane);
     }
     return accept;
 }
@@ -933,7 +948,7 @@ kernel void msa_anneal(
 
 #ifndef QUIP_MSA_DIAGNOSTICS
 // `msa_anneal` for weighted models: buffers 2 and 15 hold milli `int`
-// coefficients and buffer 25 the Metropolis rows, [num_betas * WIDE_ROW].
+// coefficients and buffer 25 the fixed -ln(u) table plus (beta_fixed, cut) per rung.
 // The QUIP_FLOAT build reads `float` coefficients and binds no buffer 25.
 // Energies are left to the host.
 kernel void msa_anneal_weighted(
@@ -971,7 +986,7 @@ kernel void msa_anneal_weighted(
     device uint* persistent_state [[buffer(23)]],
     device uint* persistent_rng [[buffer(24)]],
 #ifndef QUIP_FLOAT
-    device const int* wide_rows [[buffer(25)]],
+    device const long* wide_accept [[buffer(25)]],
 #endif
 #ifdef QUIP_WIDE_I8
     constant int& coef_scale [[buffer(26)]],
@@ -1002,10 +1017,10 @@ kernel void msa_anneal_weighted(
                                 &csr_h_vals[problem_id * uint(N)]};
 #elif defined(QUIP_WIDE_I8)
     WeightedCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
-                                &csr_h_vals[problem_id * uint(N)], wide_rows, coef_scale};
+                                &csr_h_vals[problem_id * uint(N)], wide_accept, coef_scale};
 #else
     WeightedCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
-                                &csr_h_vals[problem_id * uint(N)], wide_rows};
+                                &csr_h_vals[problem_id * uint(N)], wide_accept};
 #endif
     // A window [sweep_start, sweep_end) of every rung in [beta_start,
     // beta_end): the host sends either whole rungs or one rung's window.

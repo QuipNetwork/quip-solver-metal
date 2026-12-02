@@ -112,7 +112,7 @@ const MSA_DENSE_SRC: &str = include_str!("../kernels/msa_dense.metal");
 const MSA_MATRIX_BITS_DEFINE: &str = "#define QUIP_MSA_MATRIX_BITS 1\n";
 
 /// Prepended to the bit-matrix variant that accepts with the unit kernel's
-/// geometric draw instead of the weighted lane's threshold rows.
+/// geometric draw instead of the weighted lane's fixed-point acceptance table.
 const MSA_MATRIX_UNIT_DEFINE: &str = "#define QUIP_MSA_MATRIX_UNIT 1\n";
 
 /// The dense-matrix kernel source after the `defines` of its variant.
@@ -198,10 +198,10 @@ pub struct MetalDevice {
     /// Same buffer layout as `gibbs_parallel` with `words` at slot 19.
     pub(crate) msa: ComputePipelineState,
     /// `msa` for weighted models: milli `int` coefficients and host-built
-    /// Metropolis threshold rows at slot 25.
+    /// fixed-point Metropolis acceptance table at slot 25.
     pub(crate) msa_weighted: ComputePipelineState,
     /// `msa_weighted` for Float32 models: `float` coefficients and a
-    /// per-lane `float` Metropolis test, no threshold rows.
+    /// per-lane `float` Metropolis test, no acceptance table.
     pub(crate) msa_float: ComputePipelineState,
     /// `msa_weighted` with `int8_t` coefficients times one integer scale.
     pub(crate) msa_weighted_i8: ComputePipelineState,
@@ -221,7 +221,7 @@ pub struct MetalDevice {
     /// geometric draw.
     pub(crate) msa_matrix_bits_unit: ComputePipelineState,
     /// Dense-matrix multi-spin for a unit model the weighted lane would run:
-    /// a bit matrix and the milli threshold rows.
+    /// a bit matrix and the fixed-point acceptance table.
     pub(crate) msa_matrix_bits: ComputePipelineState,
     /// Dense-matrix multi-spin with an `int8_t` matrix times one scale.
     pub(crate) msa_matrix_i8: ComputePipelineState,
@@ -619,11 +619,11 @@ mod tests {
     }
 
     #[test]
-    fn wide_row_matches_metal_sources() {
-        assert_eq!(crate::wide_tables::WIDE_ROW, 2048);
-        assert!(SA_SRC.contains("#define WIDE_ROW 2048"));
-        assert!(GIBBS_SRC.contains("#define WIDE_ROW 2048"));
-        assert!(MSA_SRC.contains("#define WIDE_ROW       2048"));
+    fn neglog_len_matches_metal_sources() {
+        assert_eq!(crate::wide_tables::NEGLOG_LEN, 65536);
+        assert!(SA_SRC.contains("#define NEGLOG_LEN 65536"));
+        assert!(GIBBS_SRC.contains("#define NEGLOG_LEN 65536"));
+        assert!(MSA_SRC.contains("#define NEGLOG_LEN     65536"));
     }
 
     #[test]

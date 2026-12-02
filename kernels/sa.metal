@@ -15,7 +15,8 @@ typedef unsigned int uint;
 
 // Coefficient and delta types. The wide build prepends `#define QUIP_WIDE 1`:
 // `int` milli coefficients, an `int` delta, and integer acceptance against a
-// host-built threshold row, so no floating point decides a flip. The float
+// fixed -ln(u) table and per-rung fixed-point beta, so no floating point
+// decides a flip. The float
 // build prepends `#define QUIP_FLOAT 1`: `float` coefficients and delta, and
 // the same `float` Metropolis test as the int8 build. Only the local int8
 // build keeps a device energy; the host scores every SA read.
@@ -23,7 +24,7 @@ typedef unsigned int uint;
 typedef int coef_t;
 typedef int delta_t;
 typedef int field_t;
-#define WIDE_ROW 2048
+#define NEGLOG_LEN 65536
 #elif defined(QUIP_FLOAT)
 typedef float coef_t;
 typedef float delta_t;
@@ -199,7 +200,7 @@ kernel void pure_simulated_annealing(
     device int* persistent_energy [[buffer(21)]],          // [num_threads] persisted current_energy
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(22)]],            // [num_betas * WIDE_ROW] Metropolis thresholds
+    device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_betas] -ln(u) table and (beta_fixed, cut) per rung
 #endif
 #ifdef QUIP_WIDE_I8
     constant int& coef_scale [[buffer(23)]],               // milli value of one stored unit
@@ -328,7 +329,9 @@ kernel void pure_simulated_annealing(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* row = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
         float beta = beta_schedule[beta_idx];
 
@@ -355,10 +358,13 @@ kernel void pure_simulated_annealing(
                 delta_t de = delta_energy[uint(var) * stride];
 
 #ifdef QUIP_WIDE
+                // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
+                // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+                // (Metal has no 64-bit multiply overflow trap).
                 bool flip_spin = de <= 0;
-                if (!flip_spin) {
+                if (!flip_spin && de <= cut) {
                     uint rand_val = xorshift32(rng_state);
-                    flip_spin = de <= row[rand_val & (WIDE_ROW - 1)];
+                    flip_spin = long(de) * beta_fixed < wide_accept[rand_val & uint(NEGLOG_LEN - 1)];
                 }
 #else
                 // Skip if delta energy too large (D-Wave optimization)

@@ -112,7 +112,7 @@ kernel void block_gibbs_matrix(
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * group_size * 4]
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(25)]],            // [num_betas * WIDE_ROW] heat-bath thresholds
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] logit(u) table and (beta_fixed, cut) per rung
 #endif
 #ifdef QUIP_WIDE_I8
     constant int& coef_scale [[buffer(26)]],               // milli value of one stored unit
@@ -178,7 +178,9 @@ kernel void block_gibbs_matrix(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* rung = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
         float beta = beta_schedule[beta_idx];
 #endif
@@ -196,7 +198,7 @@ kernel void block_gibbs_matrix(
 
                     int8_t new_spin;
 #ifdef QUIP_WIDE
-                    new_spin = gibbs_sample_wide(h_eff, rung, rng_state);
+                    new_spin = gibbs_sample_wide(h_eff, beta_fixed, cut, wide_accept, rng_state);
 #else
 #ifdef QUIP_FLOAT
                     float prob_plus = 1.0f / (1.0f + exp((2.0f * h_eff) * beta));

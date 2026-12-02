@@ -19,7 +19,7 @@ typedef unsigned int uint;
 #if defined(QUIP_WIDE)
 typedef int coef_t;
 typedef int field_t;
-#define WIDE_ROW 2048
+#define NEGLOG_LEN 65536
 #elif defined(QUIP_FLOAT)
 // Real-valued models: float coefficients, float field, float heat-bath.
 // The host scores float samples from the original f64 graph.
@@ -258,12 +258,27 @@ inline int8_t metropolis_update(
 }
 
 #ifdef QUIP_WIDE
-// Heat-bath from an integer field: `+1` exactly when `h_eff <= row[r]`.
+// Heat-bath rule: set +1 when f < -cut, set -1 when f > cut, and otherwise
+// set +1 when 2 * long(f) * beta_fixed < -table[r] with r = rng & (NEGLOG_LEN - 1).
+// |f| <= cut guarantees |2 * long(f) * beta_fixed| <= |table[0]| << i64::MAX
+// (Metal has no 64-bit multiply overflow trap).
 // The host binds update_mode 0 (heat-bath) for every Gibbs dispatch, so the
 // wide build has no Metropolis arm.
-inline int8_t gibbs_sample_wide(int h_eff, device const int* row, thread RngState &rng_state) {
+inline int8_t gibbs_sample_wide(
+    int h_eff,
+    long beta_fixed,
+    int cut,
+    device const long* table,
+    thread RngState &rng_state
+) {
+    if (h_eff < -cut) {
+        return 1;
+    }
+    if (h_eff > cut) {
+        return -1;
+    }
     uint rand_val = xoshiro128starstar(rng_state);
-    return (h_eff <= row[rand_val & (WIDE_ROW - 1)]) ? 1 : -1;
+    return (2L * long(h_eff) * beta_fixed < -table[rand_val & uint(NEGLOG_LEN - 1)]) ? 1 : -1;
 }
 #endif
 
@@ -318,7 +333,7 @@ kernel void block_gibbs_sampler(
     device uint* persistent_rng [[buffer(24)]],            // [num_threads * 4] xoshiro128** state
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(25)]],            // [num_betas * WIDE_ROW] heat-bath thresholds
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] logit(u) table and (beta_fixed, cut) per rung
 #endif
 #ifdef QUIP_WIDE_I8
     constant int& coef_scale [[buffer(26)]],               // milli value of one stored unit
@@ -398,7 +413,9 @@ kernel void block_gibbs_sampler(
     int chunk_end = min(beta_start + beta_count, num_beta_values);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* row = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
         float beta = beta_schedule[beta_idx];
 #endif
@@ -424,7 +441,7 @@ kernel void block_gibbs_sampler(
                     // Update spin based on mode
                     int8_t new_spin;
 #ifdef QUIP_WIDE
-                    new_spin = gibbs_sample_wide(h_eff, row, rng_state);
+                    new_spin = gibbs_sample_wide(h_eff, beta_fixed, cut, wide_accept, rng_state);
 #else
                     if (update_mode == 0) {
                         // Gibbs: Sample from conditional distribution
@@ -651,7 +668,7 @@ kernel void block_gibbs_parallel(
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * group_size * 4]
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(25)]],            // [num_betas * WIDE_ROW] heat-bath thresholds
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] logit(u) table and (beta_fixed, cut) per rung
 #endif
 #ifdef QUIP_WIDE_I8
     constant int& coef_scale [[buffer(26)]],               // milli value of one stored unit
@@ -757,7 +774,9 @@ kernel void block_gibbs_parallel(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* row = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
         float beta = beta_schedule[beta_idx];
 #endif
@@ -789,7 +808,7 @@ kernel void block_gibbs_parallel(
                     // Update spin based on mode
                     int8_t new_spin;
 #ifdef QUIP_WIDE
-                    new_spin = gibbs_sample_wide(h_eff, row, rng_state);
+                    new_spin = gibbs_sample_wide(h_eff, beta_fixed, cut, wide_accept, rng_state);
 #else
                     if (update_mode == 0) {
                         // Gibbs sampling

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 QUIP Protocol Contributors
 
-//! Integer host model of the wide SA and both Gibbs kernels.
+//! Integer host model of the wide SA, Gibbs, and weighted MSA kernels.
+//!
+//! Kernel rules mirrored here (`r = rng & (NEGLOG_LEN - 1)`):
+//! - Metropolis: accept when `de <= 0 || (de <= cut && i64::from(de) * beta_fixed < table[r])`.
+//! - Heat-bath: set `+1` when `f < -cut`, set `-1` when `f > cut`, and otherwise
+//!   set `+1` when `2 * i64::from(f) * beta_fixed < -table[r]`.
 
 use quip_solver_core::{IsingGraph, SampleParams};
 
 use crate::metal_device::MetalDevice;
 use crate::sampler::{build_beta_schedule, sample_ising, Kernel};
 use crate::topology::{fill_h_j_wide, SelfFeedingTopology};
-use crate::wide_tables::{heat_bath_rows, metropolis_rows, WIDE_ROW};
+use crate::wide_tables::{wide_accept_buffer, AcceptRule, NEGLOG_LEN};
 
 fn xorshift32(state: &mut u32) -> u32 {
     let mut x = *state;
@@ -78,6 +83,33 @@ fn field(c: &Csr, var: usize, spins: &[i32]) -> i32 {
     (a..b).fold(c.h[var], |acc, p| acc + c.j[p] * spins[c.col[p] as usize])
 }
 
+// Heat-bath rule: set +1 when f < -cut, set -1 when f > cut, and otherwise
+// set +1 when 2 * i64::from(f) * beta_fixed < -table[r] with r = rng & (NEGLOG_LEN - 1).
+// |f| <= cut guarantees |2 * f * beta_fixed| <= |table[0]| << i64::MAX.
+fn heat_bath_spin(f: i32, beta_fixed: i64, cut: i64, table: &[i64], rng: &mut Xoshiro) -> i32 {
+    if i64::from(f) < -cut {
+        1
+    } else if i64::from(f) > cut {
+        -1
+    } else {
+        let r = rng.next() as usize & (NEGLOG_LEN - 1);
+        if 2 * i64::from(f) * beta_fixed < -table[r] {
+            1
+        } else {
+            -1
+        }
+    }
+}
+
+fn msa_sit_out_node(word_seed: u32, beta_idx: u32, sweep: u32, n: usize) -> usize {
+    if n < 2 {
+        return usize::MAX;
+    }
+    let mut z = word_seed ^ beta_idx.wrapping_mul(0x9e37_79b9) ^ sweep.wrapping_mul(0x85eb_ca6b);
+    let h = splitmix32(&mut z);
+    ((u64::from(h) * n as u64) >> 32) as usize
+}
+
 pub(crate) fn reference_sa(graph: &IsingGraph, params: &SampleParams) -> Vec<Vec<i8>> {
     let (_, c) = csr(graph);
     let n = graph.h.len();
@@ -88,7 +120,8 @@ pub(crate) fn reference_sa(graph: &IsingGraph, params: &SampleParams) -> Vec<Vec
         params.beta_range,
         params.schedule,
     );
-    let rows = metropolis_rows(&betas, params.seed);
+    let accept = wide_accept_buffer(&betas, 1, AcceptRule::Metropolis);
+    let (table, rungs) = accept.split_at(NEGLOG_LEN);
     let base = crate::sampler::kernel_seed(params.seed);
     (0..params.num_reads as u32)
         .map(|thread_id| {
@@ -100,8 +133,8 @@ pub(crate) fn reference_sa(graph: &IsingGraph, params: &SampleParams) -> Vec<Vec
                 .map(|_| if xorshift32(&mut rng) & 1 == 1 { -1 } else { 1 })
                 .collect();
             let mut de: Vec<i32> = (0..n).map(|v| -2 * s[v] * field(&c, v, &s)).collect();
-            let mut sweeps_left = rows.as_chunks::<WIDE_ROW>().0.len() * sweeps_per;
-            for row in rows.as_chunks::<WIDE_ROW>().0 {
+            let mut sweeps_left = betas.len() * sweeps_per;
+            for &[beta_fixed, cut] in rungs.as_chunks::<2>().0 {
                 for _ in 0..sweeps_per {
                     // One draw per sweep picks the node that sits it out;
                     // the last sweep and a model of one node leave none out.
@@ -117,8 +150,13 @@ pub(crate) fn reference_sa(graph: &IsingGraph, params: &SampleParams) -> Vec<Vec
                             continue;
                         }
                         let d = de[var];
-                        let flip =
-                            d <= 0 || d <= row[(xorshift32(&mut rng) as usize) & (WIDE_ROW - 1)];
+                        // Metropolis rule: accept when de <= 0 || (de <= cut && i64::from(de) * beta_fixed < table[r]),
+                        // with r = rng & (NEGLOG_LEN - 1). cut keeps d * beta_fixed inside i64.
+                        let flip = d <= 0
+                            || (i64::from(d) <= cut && {
+                                let r = (xorshift32(&mut rng) as usize) & (NEGLOG_LEN - 1);
+                                i64::from(d) * beta_fixed < table[r]
+                            });
                         if flip {
                             let m = 4 * s[var];
                             for p in c.row[var] as usize..c.row[var + 1] as usize {
@@ -151,7 +189,8 @@ pub(crate) fn reference_gibbs_parallel(
         params.beta_range,
         params.schedule,
     );
-    let rows = heat_bath_rows(&betas, params.seed);
+    let accept = wide_accept_buffer(&betas, 1, AcceptRule::HeatBath);
+    let (table, rungs) = accept.split_at(NEGLOG_LEN);
     let base = crate::sampler::kernel_seed(params.seed);
     let base = if base == 0 { 1 } else { base };
     (0..params.num_reads as u32)
@@ -170,7 +209,7 @@ pub(crate) fn reference_gibbs_parallel(
                     s[var] = if rng.next() & 1 == 1 { -1 } else { 1 };
                 }
             }
-            for row in rows.as_chunks::<WIDE_ROW>().0 {
+            for &[beta_fixed, cut] in rungs.as_chunks::<2>().0 {
                 for _ in 0..sweeps_per {
                     for color in 0..colors.num_colors as usize {
                         let start = colors.starts[color] as usize;
@@ -179,8 +218,7 @@ pub(crate) fn reference_gibbs_parallel(
                             for i in (t..count).step_by(group) {
                                 let var = colors.nodes[start + i] as usize;
                                 let f = field(&c, var, &s);
-                                let r = rng.next() as usize & (WIDE_ROW - 1);
-                                s[var] = if f <= row[r] { 1 } else { -1 };
+                                s[var] = heat_bath_spin(f, beta_fixed, cut, table, rng);
                             }
                         }
                     }
@@ -202,7 +240,8 @@ fn reference_gibbs_sequential(graph: &IsingGraph, params: &SampleParams) -> Vec<
         params.beta_range,
         params.schedule,
     );
-    let rows = heat_bath_rows(&betas, params.seed);
+    let accept = wide_accept_buffer(&betas, 1, AcceptRule::HeatBath);
+    let (table, rungs) = accept.split_at(NEGLOG_LEN);
     let base = crate::sampler::kernel_seed(params.seed);
     let base = if base == 0 { 1 } else { base };
     (0..params.num_reads as u32)
@@ -211,7 +250,7 @@ fn reference_gibbs_sequential(graph: &IsingGraph, params: &SampleParams) -> Vec<
             let mut s: Vec<i32> = (0..n)
                 .map(|_| if rng.next() & 1 == 1 { -1 } else { 1 })
                 .collect();
-            for row in rows.as_chunks::<WIDE_ROW>().0 {
+            for &[beta_fixed, cut] in rungs.as_chunks::<2>().0 {
                 for _ in 0..sweeps_per {
                     for color in 0..colors.num_colors as usize {
                         let start = colors.starts[color] as usize;
@@ -219,8 +258,7 @@ fn reference_gibbs_sequential(graph: &IsingGraph, params: &SampleParams) -> Vec<
                         for i in 0..count {
                             let var = colors.nodes[start + i] as usize;
                             let f = field(&c, var, &s);
-                            let r = rng.next() as usize & (WIDE_ROW - 1);
-                            s[var] = if f <= row[r] { 1 } else { -1 };
+                            s[var] = heat_bath_spin(f, beta_fixed, cut, table, &mut rng);
                         }
                     }
                 }
@@ -228,6 +266,97 @@ fn reference_gibbs_sequential(graph: &IsingGraph, params: &SampleParams) -> Vec<
             s.into_iter().map(|v| v as i8).collect()
         })
         .collect()
+}
+
+pub(crate) fn reference_msa(
+    graph: &IsingGraph,
+    params: &SampleParams,
+    group: usize,
+) -> Vec<Vec<i8>> {
+    let (topo, c) = csr(graph);
+    let colors = &topo.colors;
+    let n = graph.h.len();
+    let (betas, sweeps_per) = build_beta_schedule(
+        graph,
+        params.num_sweeps,
+        params.sweeps_per_beta,
+        params.beta_range,
+        params.schedule,
+    );
+    let accept = wide_accept_buffer(&betas, 1, AcceptRule::Metropolis);
+    let (table, rungs) = accept.split_at(NEGLOG_LEN);
+    let base = crate::sampler::kernel_seed(params.seed);
+    let base = if base == 0 { 1 } else { base };
+    let words = params.num_reads.div_ceil(32);
+    let mut reads = Vec::with_capacity(params.num_reads);
+    for w in 0..words {
+        let word_seed = base ^ (w as u32).wrapping_mul(2_654_435_761);
+        let mut rngs: Vec<Xoshiro> = (0..group as u32)
+            .map(|tid| Xoshiro::seeded(word_seed ^ tid.wrapping_mul(2_246_822_519)))
+            .collect();
+        let mut state = vec![0_u32; n];
+        for (tid, rng) in rngs.iter_mut().enumerate() {
+            for var in (tid..n).step_by(group) {
+                state[var] = rng.next();
+            }
+        }
+        let last_beta = betas.len() - 1;
+        for (beta_idx, &[beta_fixed, cut]) in rungs.as_chunks::<2>().0.iter().enumerate() {
+            for sweep in 0..sweeps_per {
+                let last_sweep = beta_idx == last_beta && sweep == sweeps_per - 1;
+                let skip = if last_sweep {
+                    usize::MAX
+                } else {
+                    msa_sit_out_node(word_seed, beta_idx as u32, sweep as u32, n)
+                };
+                for color in 0..colors.num_colors as usize {
+                    let start = colors.starts[color] as usize;
+                    let count = colors.counts[color] as usize;
+                    for (tid, rng) in rngs.iter_mut().enumerate() {
+                        for k in (tid..count).step_by(group) {
+                            let var = colors.nodes[start + k] as usize;
+                            if var == skip {
+                                continue;
+                            }
+                            let draw = rng.next() as usize & (NEGLOG_LEN - 1);
+                            let bound = table[draw];
+                            let bi = state[var];
+                            let mut flip = 0_u32;
+                            for lane in 0..32_u32 {
+                                let mut f = c.h[var];
+                                for p in c.row[var] as usize..c.row[var + 1] as usize {
+                                    let sj = state[c.col[p] as usize];
+                                    f += if (sj >> lane) & 1 == 1 {
+                                        -c.j[p]
+                                    } else {
+                                        c.j[p]
+                                    };
+                                }
+                                let de = if (bi >> lane) & 1 == 1 { 2 * f } else { -2 * f };
+                                // Metropolis rule: accept when de <= 0 || (de <= cut && i64::from(de) * beta_fixed < table[r]),
+                                // with r = rng & (NEGLOG_LEN - 1). cut keeps de * beta_fixed inside i64.
+                                let ok = de <= 0
+                                    || (i64::from(de) <= cut && i64::from(de) * beta_fixed < bound);
+                                flip |= u32::from(ok) << lane;
+                            }
+                            state[var] = bi ^ flip;
+                        }
+                    }
+                }
+            }
+        }
+        for lane in 0..32_u32 {
+            if reads.len() == params.num_reads {
+                break;
+            }
+            let spins: Vec<i8> = state
+                .iter()
+                .map(|&word| if (word >> lane) & 1 == 1 { -1 } else { 1 })
+                .collect();
+            reads.push(spins);
+        }
+    }
+    reads
 }
 
 #[cfg(test)]
@@ -301,11 +430,57 @@ mod tests {
         }
         let dev = MetalDevice::open(0).unwrap();
         let graph = quarter_model();
-        let got: Vec<Vec<i8>> = sample_ising(&dev, &graph, &params(), Kernel::Gibbs)
-            .unwrap()
+        let tuning = crate::sampler::Tuning {
+            force_sparse: true,
+            ..Default::default()
+        };
+        let got: Vec<Vec<i8>> =
+            crate::sampler::sample_ising_tuned(&dev, &graph, &params(), Kernel::Gibbs, tuning)
+                .unwrap()
+                .reads
+                .into_iter()
+                .map(|r| r.spins)
+                .collect();
+        assert_eq!(got, reference_gibbs_sequential(&graph, &params()));
+    }
+
+    #[test]
+    fn wide_msa_runs_16384_rungs() {
+        if MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = MetalDevice::open(0).unwrap();
+        let n = 64;
+        let edges: Vec<(usize, usize)> = (0..n).map(|v| (v, (v + 1) % n)).collect();
+        // Include a 0.127 coupler so gcd is 1 milli (plain `msa_weighted` path).
+        let j: Vec<f64> = (0..n)
+            .map(|v| match v % 3 {
+                0 => -0.75,
+                1 => 0.127,
+                _ => 0.375,
+            })
+            .collect();
+        let h: Vec<f64> = (0..n)
+            .map(|v| if v % 2 == 0 { 0.125 } else { -0.25 })
+            .collect();
+        let graph = IsingGraph::new(h, j, edges);
+        let p = SampleParams {
+            num_reads: 32,
+            num_sweeps: 16_384,
+            sweeps_per_beta: 1,
+            seed: 0x16384,
+            beta_range: Some((0.1, 4.0)),
+            ..Default::default()
+        };
+        let got: Vec<Vec<i8>> = sample_ising(&dev, &graph, &p, Kernel::Msa)
+            .expect("16384-rung weighted MSA must succeed")
             .into_iter()
             .map(|r| r.spins)
             .collect();
-        assert_eq!(got, reference_gibbs_sequential(&graph, &params()));
+        let group = crate::sampler::MSA_THREADS
+            .min(dev.msa_weighted.max_total_threads_per_threadgroup() as usize)
+            .max(1);
+        let want = reference_msa(&graph, &p, group);
+        assert_eq!(got, want);
     }
 }

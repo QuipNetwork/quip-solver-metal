@@ -158,7 +158,7 @@ kernel void sa_matrix_anneal(
     device int* persistent_energy [[buffer(21)]],          // [num_threads], always 0
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(22)]],            // [num_betas * WIDE_ROW] Metropolis thresholds
+    device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_betas] -ln(u) table and (beta_fixed, cut) per rung
 #endif
 #ifdef QUIP_WIDE_I8
     constant int& coef_scale [[buffer(23)]],               // milli value of one stored unit
@@ -219,7 +219,9 @@ kernel void sa_matrix_anneal(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* rung = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
         float beta = beta_schedule[beta_idx];
         // log(1/2^32) is about -22.18, so a delta past 22.18/beta accepts
@@ -240,10 +242,13 @@ kernel void sa_matrix_anneal(
                 delta_t de = delta_energy[uint(var) * stride];
 
 #ifdef QUIP_WIDE
+                // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
+                // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+                // (Metal has no 64-bit multiply overflow trap).
                 bool flip_spin = de <= 0;
-                if (!flip_spin) {
+                if (!flip_spin && de <= cut) {
                     uint rand_val = xorshift32(rng_state);
-                    flip_spin = de <= rung[rand_val & (WIDE_ROW - 1)];
+                    flip_spin = long(de) * beta_fixed < wide_accept[rand_val & uint(NEGLOG_LEN - 1)];
                 }
 #else
                 if (de >= threshold) continue;
