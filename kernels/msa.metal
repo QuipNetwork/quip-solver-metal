@@ -24,11 +24,12 @@ using namespace metal;
 //   persistent spin and RNG buffers.
 // - Geometric thresholds are drawn inline from a 32-bit RNG per word update.
 //
-// The host checks CSR degree <= MSA_UNIT_MAX_DEG for the unit entries and
-// <= MSA_SPARSE_MAX_DEG for `msa_anneal_weighted`. The unit entries read each
-// J and h by sign, and the host sends them unit models only (J and h in
-// {-1, 0, 1}) of degree at most MSA_UNIT_MAX_DEG; a denser unit model takes
-// the weighted entry.
+// The host checks CSR degree <= MSA_SPARSE_MAX_DEG for every multi-spin
+// entry. The unit entries read each J and h by sign, and the host sends them
+// unit models only (J and h in {-1, 0, 1}). A row of at most
+// MSA_UNIT_MAX_DEG neighbours takes the unrolled prefetch. The QUIP_MSA_DENSE
+// build of `msa_anneal` walks a longer row in chunks of that many. The
+// QUIP_MSA_SPILL build keeps spin words past `shared_spins` in device memory.
 // `msa_anneal_weighted` reads milli `int` coefficients and accepts each flip
 // against a host-built fixed -ln(u) table and per-rung fixed-point beta
 // (`wide_tables::wide_accept_buffer`), so it holds any model whose local fields
@@ -47,13 +48,15 @@ using namespace metal;
 // so no `exp` sees an infinite argument. It has no threshold rows, and the
 // host scores its energies. Only the batch path sends it models; the slot
 // entry runs unit models only.
-// The QUIP_MSA_SPILL build of `msa_anneal_weighted` (after quip-solver-cuda
-// ffb9cc6) keeps spin words [0, shared_spins) in threadgroup memory and the
-// rest in the threadgroup's slice of `persistent_state` (`SplitSpins`); the
-// host selects it, with the dense-row code, for a model of more nodes than
-// threadgroup memory holds. `msa_anneal_weighted` also runs a window of
+// The QUIP_MSA_SPILL build of `msa_anneal` and of `msa_anneal_weighted`
+// (after quip-solver-cuda ffb9cc6) keeps spin words [0, shared_spins) in
+// threadgroup memory and the rest in the threadgroup's slice of
+// `persistent_state` (`SplitSpins`); the host selects it for a model of more
+// nodes than threadgroup memory holds. Both entries also run a window of
 // sweeps of a rung (buffers 28 and 29), so the host can split a rung that
-// would pass the dispatch budget.
+// would pass the dispatch budget. The weighted spill build includes the
+// dense-row code; the unit spill build includes it only when QUIP_MSA_DENSE
+// is set as well.
 // The batch entry writes each read's energy on the last chunk;
 // slot steps write it at flagged checkpoints, in milli units to final_energies.
 // The value equals energy_milli whenever every
@@ -61,14 +64,19 @@ using namespace metal;
 // rescores otherwise.
 
 #define MSA_LANES      32
+// Six planes so a multi-chunk sum can carry into plane 5. The host bounds
+// every count at MSA_MAX_COUNT, so that carry is zero. Every build keeps six
+// planes: shrinking the default build would change `le_constant` in the slot
+// kernels.
 #define MSA_PLANES     6
 #define MSA_MAX_COUNT  63
 #define MSA_MAX_FIELD  63
-// Largest CSR degree of the unit entries: one unrolled prefetch of 20
-// neighbours, plus a field as the 21st `popcount21` input.
+// Neighbours in one unrolled unit prefetch, and one chunk of a longer row.
+// A field is the 21st `popcount21` input of the first chunk.
 #define MSA_UNIT_MAX_DEG   20
-// Largest CSR degree of `msa_anneal_weighted` (CUDA's MSA_MAX_DEG). The host
-// enforces it; the kernel walks any row in chunks of MSA_ROW_CHUNK.
+// Largest CSR degree of the unit and weighted entries (CUDA's MSA_MAX_DEG).
+// The host enforces it. The QUIP_MSA_DENSE build walks a longer row in chunks
+// of MSA_ROW_CHUNK.
 #define MSA_SPARSE_MAX_DEG 62
 // Neighbours the weighted row walk prefetches per chunk.
 #define MSA_ROW_CHUNK      MSA_UNIT_MAX_DEG
@@ -192,6 +200,23 @@ inline void popcount21(thread const uint* x, thread uint* planes) {
     planes[4] = sA | sB;
     planes[5] = 0u;
 }
+
+// acc += add per lane, an MSA_PLANES-bit ripple add. The host bounds every
+// count at MSA_MAX_COUNT, so the final carry is always zero. Only the
+// QUIP_MSA_DENSE build sums more than one popcount21.
+#ifdef QUIP_MSA_DENSE
+inline void add_planes(thread uint* acc, thread const uint* add) {
+    uint carry = 0u;
+    #pragma unroll
+    for (int k = 0; k < MSA_PLANES; ++k) {
+        uint a = acc[k];
+        uint b = add[k];
+        uint t = a ^ b;
+        acc[k] = t ^ carry;
+        carry = (a & b) | (t & carry);
+    }
+}
+#endif
 
 // Lanes whose 6-bit counter is <= limit (bit-serial compare, LSB first).
 // Branchless: the constant changes on every word update.
@@ -394,6 +419,22 @@ inline void lane_energies(
             int spin = ((bi >> r) & 1) ? -1 : 1;
             ener[r] += h * spin * 1000;
         }
+#ifdef QUIP_MSA_DENSE
+        // The same terms as the unrolled loop, over the whole row. A short
+        // row visits the same slots in the same order.
+        for (int p = pstart; p < pend; ++p) {
+            if (couplings.bond(p).nonzero) {
+                int nb = col_ind[p];
+                int nbword = int(state.get(nb));
+                int coeff = (nb == int(var)) ? 1000 : 500;
+                for (int r = 0; r < MSA_LANES; ++r) {
+                    int spin = ((bi >> r) & 1) ? -1 : 1;
+                    int sj = ((nbword >> r) & 1) ? -1 : 1;
+                    ener[r] += couplings.coupling(p, r) * spin * sj * coeff;
+                }
+            }
+        }
+#else
         for (int q = 0; q < MSA_UNIT_MAX_DEG; ++q) {
             int p = pstart + q;
             if (p < pend && couplings.bond(p).nonzero) {
@@ -407,6 +448,7 @@ inline void lane_energies(
                 }
             }
         }
+#endif
     }
 }
 
@@ -475,6 +517,62 @@ inline void lane_energies(
     }
 }
 
+// Satisfied-bond count of `var` across the 32 lanes, into `planes`, and the
+// bond count (field included). The field rides in input 21 of the first
+// chunk. Later chunks leave that input zero and add their planes. One shared
+// geometric draw stays with the caller: the bit-sliced compare needs one limit.
+#ifdef QUIP_MSA_DENSE
+template <typename Couplings, typename Spins>
+inline int count_satisfied(
+    Couplings couplings,
+    device const int* col_ind,
+    Spins state,
+    int var, int pstart, int pend, int h,
+    thread uint* planes
+) {
+    int d = 0;
+    bool first = true;
+    uint bi = 0u;
+    for (int base = pstart; first || base < pend; base += MSA_UNIT_MAX_DEG) {
+        int nb[MSA_UNIT_MAX_DEG];
+        uint neg[MSA_UNIT_MAX_DEG];
+        bool nz[MSA_UNIT_MAX_DEG];
+        #pragma unroll
+        for (int q = 0; q < MSA_UNIT_MAX_DEG; ++q) {
+            int p = base + q;
+            bool ok = p < pend;
+            Bond bond = ok ? couplings.bond(p) : Bond{0u, false};
+            nb[q] = ok ? col_ind[p] : 0;
+            neg[q] = bond.neg;
+            nz[q] = bond.nonzero;
+        }
+        if (first) {
+            bi = state.get(var);
+        }
+        uint x[MSA_UNIT_MAX_DEG + 1];
+        #pragma unroll
+        for (int q = 0; q < MSA_UNIT_MAX_DEG; ++q) {
+            uint sj = state.get(nb[q]);
+            uint l = neg[q] ^ bi ^ sj;
+            x[q] = nz[q] ? l : 0u;
+            d += int(nz[q]);
+        }
+        if (first) {
+            x[MSA_UNIT_MAX_DEG] = (h != 0) ? ((h < 0) ? ~bi : bi) : 0u;
+            d += (h != 0);
+            popcount21(x, planes);
+            first = false;
+        } else {
+            x[MSA_UNIT_MAX_DEG] = 0u;
+            uint part[MSA_PLANES];
+            popcount21(x, part);
+            add_planes(planes, part);
+        }
+    }
+    return d;
+}
+#endif
+
 // Lanes of `var`'s word that flip this update. The unit overload counts
 // satisfied bonds bit-sliced and compares the count with a geometric draw.
 template <typename Couplings, typename Spins>
@@ -489,6 +587,18 @@ inline uint flip_mask(
     int pstart = my_csr_row_ptr[var];
     int pend = my_csr_row_ptr[var + 1];
     int h = couplings.field(var);
+
+#ifdef QUIP_MSA_DENSE
+    // A row past one chunk. The unrolled body below stays the path for every
+    // shorter row, including every leaf of a dense model and the slot kernels.
+    if (pend - pstart > MSA_UNIT_MAX_DEG) {
+        uint planes[MSA_PLANES];
+        int d = count_satisfied(couplings, my_csr_col_ind, state, var, pstart, pend, h, planes);
+        int m = geometric_draw(xoshiro128starstar(rng), two_beta);
+        int limit = (d + m) >> 1;
+        return (limit >= d) ? 0xFFFFFFFFu : le_constant(planes, limit);
+    }
+#endif
 
     // Prefetch every neighbour index and coupling before
     // touching threadgroup memory. Slots past the degree read
@@ -694,8 +804,8 @@ inline uint flip_mask(
 // closes every class so no thread reads a neighbour mid-update. Buffer
 // indices 0..15 match every other kernel in this crate, 16..18 and 20 match
 // the Gibbs colour-block bindings, 19 carries `words`, and 21..24 match the
-// Gibbs chunk bindings. The weighted entry adds 27..29: `shared_spins` and
-// the sweep window.
+// Gibbs chunk bindings. The batch entries add 27..29: `shared_spins` on a
+// spill or dense-matrix build, and the sweep window on every batch entry.
 
 template <typename Couplings, typename Spins>
 static inline void msa_body(
@@ -917,7 +1027,12 @@ kernel void msa_anneal(
     device ulong* diag_accept_counts [[buffer(25)]],       // [num_threadgroups * group_size] per-thread flips
     device int* diag_energy_partials [[buffer(26)]],       // [num_threadgroups * group_size * 32] per-(thread, lane)
 #endif
-    threadgroup uint* state [[threadgroup(0)]],            // [N] spin words, sized by the host
+#ifdef QUIP_MSA_SPILL
+    constant int& shared_spins [[buffer(27)]],             // K: words kept in threadgroup memory
+#endif
+    constant int& sweep_start [[buffer(28)]],              // first sweep of each rung this chunk
+    constant int& sweep_count [[buffer(29)]],              // sweeps of each rung this chunk
+    threadgroup uint* state [[threadgroup(0)]],            // [N], or [K] when spilled; sized by the host
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
@@ -937,20 +1052,32 @@ kernel void msa_anneal(
     uint init_seed = word_seed ^ (tid * 2246822519u);
     ModelCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
                              &csr_h_vals[problem_id * uint(N)]};
+    // A window [sweep_start, sweep_end) of every rung in [beta_start,
+    // beta_end). Whole rungs send 0 and sweeps_per_beta, which is the range
+    // the slot entries hard-code.
+    int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta);
+    bool fresh = beta_start == 0 && sweep_start == 0;
+    bool last = beta_end >= num_betas && sweep_end >= sweeps_per_beta;
+    device uint* my_state = &persistent_state[tg * uint(N)];
+#ifdef QUIP_MSA_SPILL
+    SplitSpins spins{state, my_state, shared_spins};
+#else
+    TgSpins spins{state};
+#endif
     msa_body(csr_row_ptr, csr_col_ind, couplings, beta_schedule,
-             &persistent_state[tg * uint(N)], &persistent_state[tg * uint(N)],
+             my_state, my_state,
              &persistent_rng[(tg * gsz + tid) * 4], &persistent_rng[(tg * gsz + tid) * 4],
              &final_energies[problem_id * uint(num_reads)],
              &final_samples[problem_id * uint(num_reads) * uint((N + 7) / 8)],
              color_block_starts, color_block_counts, color_node_indices,
-             N, num_reads, num_colors, sweeps_per_beta, 0, sweeps_per_beta, beta_start, beta_end,
-             init_seed, word_seed, 0, num_betas - 1, beta_start == 0, true, beta_end >= num_betas,
+             N, num_reads, num_colors, sweeps_per_beta, sweep_start, sweep_end, beta_start, beta_end,
+             init_seed, word_seed, 0, num_betas - 1, fresh, true, last,
              true, w, tid, gsz,
 #ifdef QUIP_MSA_DIAGNOSTICS
              &diag_accept_counts[tg * gsz + tid],
              &diag_energy_partials[(tg * gsz + tid) * MSA_LANES],
 #endif
-             TgSpins{state}, lane_total);
+             spins, lane_total);
 }
 
 #ifndef QUIP_MSA_DIAGNOSTICS

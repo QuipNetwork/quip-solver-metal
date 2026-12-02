@@ -1419,7 +1419,7 @@ mod tests {
             vec![1.0; 21],
             (1..22).map(|v| (0, v)).collect(),
         );
-        // Degree 21 is past the ANE's 20; Metal runs it on the weighted lane.
+        // Degree 21 is past the ANE's 20; Metal runs it on the unit kernel.
         assert_eq!(
             eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
             [true, false]
@@ -1437,10 +1437,10 @@ mod tests {
         );
     }
 
-    /// A plain MSA job past the unit lane's degree 20 is Metal-eligible when
-    /// the capacity model admits it: degree 40 and 62 on the weighted lanes,
-    /// and degree 63 on dense-matrix storage. A degree-63 model with a
-    /// repeated coupler has no tier, and neither engine takes it.
+    /// A plain MSA job past degree 20 is Metal-eligible when the capacity
+    /// model admits it: degree 40 and 62 on the unit kernel, and degree 63
+    /// on dense-matrix storage. A degree-63 model with a repeated coupler
+    /// has no tier, and neither engine takes it.
     #[test]
     fn high_degree_msa_jobs_are_metal_eligible_by_the_capacity_model() {
         let star = |leaves: usize| {

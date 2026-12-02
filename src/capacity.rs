@@ -11,9 +11,9 @@
 //!
 //! - [`Storage::Threadgroup`]: spin state lives in threadgroup memory. Only
 //!   models up to the kernel node cap fit, and multi-spin also needs degree
-//!   at most `MSA_UNIT_MAX_DEG` on the unit lane, or [`MSA_SPARSE_MAX_DEG`]
-//!   on the weighted lanes. The sizes come from the buffers that
-//!   `sampler::encode_batch` allocates.
+//!   at most [`MSA_SPARSE_MAX_DEG`] on the unit and weighted lanes. `Int8`
+//!   keeps the one-chunk cap, `MSA_UNIT_MAX_DEG`. The sizes come from the
+//!   buffers that `sampler::encode_batch` allocates.
 //! - [`Storage::Spill`]: spin state past the threadgroup cap lives in device
 //!   memory. The weighted multi-spin kernel keeps it in the carry-over
 //!   buffer the threadgroup tier already counts, so the tier allocates the
@@ -230,9 +230,9 @@ pub struct ModelShape {
     pub precision: Precision,
     /// Coefficient type of the dense coupling matrix. It differs from
     /// [`Self::precision`] where the two layouts differ: a unit multi-spin
-    /// model past the unit lane runs `int` CSR rows but a bit matrix, and a
-    /// wide model whose CSR rows must stay `int` can hold an `int8_t`
-    /// matrix.
+    /// model keeps one-byte CSR rows and a bit matrix, and a wide model
+    /// whose CSR rows must stay `int` can hold an `int8_t` matrix. The
+    /// `(Int32, Binary)` pair still prices a shape that pairs the two.
     pub dense_precision: Precision,
     /// Entries in the beta schedule.
     pub betas: usize,
@@ -422,12 +422,15 @@ struct Sizes {
 fn admits(kernel: Kernel, storage: Storage, shape: &ModelShape) -> bool {
     match storage {
         Storage::Threadgroup => {
-            // `sampler::msa_max_degree`: the weighted lanes (milli, its
-            // int8 storage, and Float32) walk rows up to the sparse limit;
-            // the unit lane, sized as Binary or Int8, unrolls one chunk.
+            // `sampler::msa_max_degree`: Binary and the weighted lanes walk
+            // rows up to the sparse limit. Int8 is not an MSA layout and
+            // keeps the one-chunk cap.
             let msa_degree = match shape.precision {
-                Precision::Binary | Precision::Int8 => MSA_UNIT_MAX_DEG,
-                Precision::Int32 | Precision::Int8Scaled | Precision::Float32 => MSA_SPARSE_MAX_DEG,
+                Precision::Int8 => MSA_UNIT_MAX_DEG,
+                Precision::Binary
+                | Precision::Int32
+                | Precision::Int8Scaled
+                | Precision::Float32 => MSA_SPARSE_MAX_DEG,
             };
             shape.nodes <= crate::sampler::kernel_max_nodes(kernel)
                 && (kernel != Kernel::Msa || shape.max_degree <= msa_degree)
@@ -988,9 +991,10 @@ fn accepted_reads() -> impl Iterator<Item = usize> {
 
 /// The `(CSR, dense)` coefficient layouts the batch path runs a model of
 /// `kernel` on (`sampler::model_shape`). SA and Gibbs hold a unit model as
-/// Int8. A multi-spin unit model past the unit lane walks `int` rows but
-/// keeps a bit matrix, and a wide one whose rows pass one chunk walks `int`
-/// rows but may keep an `int8_t` matrix.
+/// Int8. A multi-spin unit model keeps one-byte CSR rows and a bit matrix.
+/// The `(Int32, Binary)` pair prices a shape that pairs `int` CSR rows with
+/// a bit matrix. A wide model whose rows pass one chunk walks `int` rows
+/// but may keep an `int8_t` matrix.
 const fn layouts(kernel: Kernel) -> &'static [(Precision, Precision)] {
     match kernel {
         Kernel::Sa | Kernel::Gibbs => &[

@@ -124,10 +124,10 @@ fn complete_graphs_at_16_64_65_and_200_nodes_report_exact_energies() {
     }
 }
 
-/// K_63 with unit antiferromagnetic couplings, degree 62: past the unit
-/// kernel's 20 neighbours, so MSA runs it on the weighted lane. With `M` the
-/// spin sum, `E = sum_{i<j} s_i s_j = (M^2 - n) / 2`, and odd `n` makes `M`
-/// odd, so the ground energy is `(1 - n) / 2`, at `|M| = 1`.
+/// K_n with unit antiferromagnetic couplings. Degree above 20 stays on the
+/// unit kernel, in row chunks or on a bit matrix. With `M` the spin sum,
+/// `E = sum_{i<j} s_i s_j = (M^2 - n) / 2`, and odd `n` makes `M` odd, so
+/// the ground energy is `(1 - n) / 2`, at `|M| = 1`.
 fn a_dense_unit_model_with_degree_over_20_runs_on_msa(n: usize, sweeps: usize) {
     let Some(dev) = device() else { return };
     let edges: Vec<(usize, usize)> = (0..n)
@@ -146,8 +146,8 @@ fn a_dense_unit_model_with_degree_over_20_runs_on_msa(n: usize, sweeps: usize) {
     }
 }
 
-/// The smallest odd complete graph above the unit kernel degree limit still
-/// exercises MSA's weighted lane, with the same exact-ground assertion.
+/// The smallest odd complete graph above one row chunk, with the same
+/// exact-ground assertion.
 #[test]
 fn a_small_dense_model_with_degree_over_20_runs_on_msa() {
     a_dense_unit_model_with_degree_over_20_runs_on_msa(23, 1000);

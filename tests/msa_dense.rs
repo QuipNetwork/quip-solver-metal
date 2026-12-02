@@ -360,26 +360,36 @@ fn the_dense_path_matches_the_sparse_path() {
             );
         }
     }
-    // A unit model past the unit kernel takes the bit matrix with the milli
-    // wide acceptance table (`msa_matrix_bits` vs `msa_weighted_dense`), and
-    // Int8 past one row chunk compares dense `int8_t` with the sparse `int`
-    // storage of dense rows. 3,000 nodes at degree 4 put about 1,000 nodes in
-    // a colour class, so the class wraps the 1,024 RNG streams.
-    let mut shapes = vec![
-        (circulant(200, 30, Precision::Binary), p.clone()),
-        (circulant(200, 30, Precision::Int8), p),
-    ];
+    // A unit model past one row chunk stays on the unit kernel. Dense unit
+    // draws acceptance per lane and sparse unit shares one draw per word, so
+    // the reads are not the same trajectory. Int8 past one row chunk compares
+    // dense `int8_t` with the sparse `int` storage of dense rows. 3,000 nodes
+    // at degree 4 put about 1,000 nodes in a colour class, so the class wraps
+    // the 1,024 RNG streams.
+    let csr = Tuning {
+        force_sparse: true,
+        ..Tuning::default()
+    };
+    let unit = circulant(200, 30, Precision::Binary);
+    let sparse_unit = run(&dev, &unit, &p, csr);
+    assert_ne!(sparse_unit.storage, Storage::Dense, "unit degree 30");
+    let dense_unit = run(&dev, &unit, &p, dense(Tuning::default()));
+    assert_eq!(dense_unit.storage, Storage::Dense, "unit degree 30");
+    for (label, reads) in [
+        ("sparse unit", &sparse_unit.reads),
+        ("dense unit", &dense_unit.reads),
+    ] {
+        assert!(
+            reads.iter().any(|r| r.spins != reads[0].spins),
+            "{label} degree 30 moved"
+        );
+    }
+    let mut shapes = vec![(circulant(200, 30, Precision::Int8), p)];
     for precision in [Precision::Int8, Precision::Int32, Precision::Float32] {
         shapes.push((circulant(3_000, 4, precision), params(64, 16, 4, 7)));
     }
     // Fields that round differently in another order of addition.
     shapes.push((cancelling_float_model(10), cold(params(64, 64, 4, 7))));
-    // The bit matrix of a unit model is cheaper than its CSR rows, so the
-    // sparse baseline is forced.
-    let csr = Tuning {
-        force_sparse: true,
-        ..Tuning::default()
-    };
     for (graph, p) in shapes {
         let label = format!("{} nodes, {} edges", graph.num_nodes(), graph.edges.len());
         let sparse = run(&dev, &graph, &p, csr);

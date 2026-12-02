@@ -64,6 +64,11 @@ fn msa_spill(source: &str) -> String {
     format!("{MSA_SPILL_DEFINE}{MSA_DENSE_DEFINE}{source}")
 }
 
+/// The unit spill build keeps the one-chunk row code and spills spin words.
+fn msa_spill_only(source: &str) -> String {
+    format!("{MSA_SPILL_DEFINE}{source}")
+}
+
 fn float_spill(source: &str) -> String {
     format!("{MSA_SPILL_DEFINE}{FLOAT_DEFINE}{source}")
 }
@@ -216,6 +221,16 @@ pub struct MetalDevice {
     pub(crate) msa_weighted_spill: ComputePipelineState,
     /// `msa_float` with spin words past `shared_spins` in device memory.
     pub(crate) msa_float_spill: ComputePipelineState,
+    /// `msa` for a unit model with a row past one chunk of
+    /// `sampler::MSA_UNIT_MAX_DEG` neighbours (the `QUIP_MSA_DENSE` build).
+    /// Couplings stay `int8_t` signs. One geometric draw per word.
+    pub(crate) msa_unit_dense: ComputePipelineState,
+    /// `msa` for a unit model of more nodes than threadgroup memory holds
+    /// (the `QUIP_MSA_SPILL` build). Rows stay within one chunk.
+    pub(crate) msa_unit_spill: ComputePipelineState,
+    /// `msa` for a unit model that is both past one chunk and past
+    /// threadgroup memory.
+    pub(crate) msa_unit_dense_spill: ComputePipelineState,
     /// Dense-matrix multi-spin (`kernels/msa_dense.metal`) for a unit model
     /// the unit kernel would run: a bit matrix and the unit kernel's
     /// geometric draw.
@@ -360,6 +375,9 @@ impl MetalDevice {
             compile_pipeline(&device, &msa_spill(MSA_SRC), "msa_anneal_weighted")?;
         let msa_float_spill =
             compile_pipeline(&device, &float_spill(MSA_SRC), "msa_anneal_weighted")?;
+        let msa_unit_dense = compile_pipeline(&device, &msa_dense(MSA_SRC), "msa_anneal")?;
+        let msa_unit_spill = compile_pipeline(&device, &msa_spill_only(MSA_SRC), "msa_anneal")?;
+        let msa_unit_dense_spill = compile_pipeline(&device, &msa_spill(MSA_SRC), "msa_anneal")?;
         let matrix =
             |defines: &str| compile_pipeline(&device, &msa_matrix(defines), "msa_matrix_anneal");
         let msa_matrix_bits_unit =
@@ -471,6 +489,9 @@ impl MetalDevice {
             msa_weighted_dense,
             msa_weighted_spill,
             msa_float_spill,
+            msa_unit_dense,
+            msa_unit_spill,
+            msa_unit_dense_spill,
             msa_matrix_bits_unit,
             msa_matrix_bits,
             msa_matrix_i8,
@@ -658,6 +679,9 @@ mod tests {
             ("msa_weighted_dense", &dev.msa_weighted_dense),
             ("msa_weighted_spill", &dev.msa_weighted_spill),
             ("msa_float_spill", &dev.msa_float_spill),
+            ("msa_unit_dense", &dev.msa_unit_dense),
+            ("msa_unit_spill", &dev.msa_unit_spill),
+            ("msa_unit_dense_spill", &dev.msa_unit_dense_spill),
             ("msa_matrix_bits_unit", &dev.msa_matrix_bits_unit),
             ("msa_matrix_bits", &dev.msa_matrix_bits),
             ("msa_matrix_i8", &dev.msa_matrix_i8),
@@ -732,6 +756,9 @@ mod tests {
             &dev.msa_weighted_spill,
             &dev.msa_float_spill,
             &dev.msa_float,
+            &dev.msa_unit_dense,
+            &dev.msa_unit_spill,
+            &dev.msa_unit_dense_spill,
             &dev.msa_slots,
             &dev.msa_screen,
         ] {
@@ -756,6 +783,9 @@ mod tests {
             &dev.msa_weighted_spill,
             &dev.msa_float_spill,
             &dev.msa_float,
+            &dev.msa_unit_dense,
+            &dev.msa_unit_spill,
+            &dev.msa_unit_dense_spill,
             &dev.msa_slots,
             &dev.msa_screen,
         ] {

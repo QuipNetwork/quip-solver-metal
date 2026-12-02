@@ -709,28 +709,15 @@ fn msa_row_chunks(degree: usize) -> usize {
 }
 
 /// Largest CSR degree the multi-spin kernel admits for a model of `rep`.
-/// The weighted lanes (milli and Float32) walk a row in chunks of
-/// [`MSA_UNIT_MAX_DEG`] up to [`MSA_SPARSE_MAX_DEG`]; the unit kernel
-/// unrolls one chunk.
+/// The unit kernel and the weighted lanes walk a row in chunks of
+/// [`MSA_UNIT_MAX_DEG`] up to [`MSA_SPARSE_MAX_DEG`]. `Int8` is not an MSA
+/// layout; it keeps the one-chunk cap.
 pub(crate) const fn msa_max_degree(rep: Representation) -> usize {
     match rep {
-        Representation::Wide | Representation::Float32 => MSA_SPARSE_MAX_DEG,
-        Representation::Binary | Representation::Int8 => MSA_UNIT_MAX_DEG,
-    }
-}
-
-/// The MSA lane a model of `rep` runs on when its CSR rows reach `degree`
-/// over `nodes` nodes. A unit model denser than the unit kernel's
-/// [`MSA_UNIT_MAX_DEG`], or with more nodes than threadgroup memory holds
-/// ([`MSA_MAX_NODES`]), is a whole-milli model, so it runs on the weighted
-/// lane, which walks rows up to [`MSA_SPARSE_MAX_DEG`] and spills spin words
-/// past threadgroup memory.
-const fn msa_lane(rep: Representation, degree: usize, nodes: usize) -> Representation {
-    match rep {
-        Representation::Binary if degree > MSA_UNIT_MAX_DEG || nodes > MSA_MAX_NODES => {
-            Representation::Wide
+        Representation::Int8 => MSA_UNIT_MAX_DEG,
+        Representation::Binary | Representation::Wide | Representation::Float32 => {
+            MSA_SPARSE_MAX_DEG
         }
-        other => other,
     }
 }
 
@@ -1161,7 +1148,7 @@ fn msa_four_color() -> bool {
 
 /// Largest `N` the kernel's fixed-size arrays admit. For MSA this is the
 /// threadgroup cap that the resident, streaming, and combined paths route
-/// by; the batch path admits more nodes on the weighted lane, which spills.
+/// by; the batch path admits more nodes on the unit and weighted spill builds.
 pub(crate) fn kernel_max_nodes(kernel: Kernel) -> usize {
     match kernel {
         Kernel::Sa => SA_MAX_NODES,
@@ -1617,10 +1604,12 @@ impl EncodedBatch {
                 self.bind_colors(encoder, *words);
                 bind_color_kernel_chunk(encoder, persist, beta_start, beta_count);
                 encoder.set_threadgroup_memory_length(0, *state_bytes);
+                // Every multi-spin entry declares the sweep window. Only a
+                // spill or dense-matrix entry declares `K`.
+                set_bytes_i32(encoder, 28, sweep_start);
+                set_bytes_i32(encoder, 29, sweep_count);
                 if let Some(shared) = shared_spins {
                     set_bytes_i32(encoder, 27, *shared);
-                    set_bytes_i32(encoder, 28, sweep_start);
-                    set_bytes_i32(encoder, 29, sweep_count);
                 }
                 if let Some(width) = virtual_threads {
                     set_bytes_i32(encoder, 30, *width);
@@ -1830,7 +1819,7 @@ struct DispatchBuffers {
 /// Largest CSR row length `SelfFeedingTopology::build` would produce for
 /// `graph`: an out-of-range endpoint skips the edge and a self-loop counts
 /// once, the same rules the builder applies.
-fn max_csr_degree(graph: &IsingGraph) -> usize {
+pub(crate) fn max_csr_degree(graph: &IsingGraph) -> usize {
     let n = graph.num_nodes();
     let mut degree = vec![0usize; n];
     for &(u, v) in graph.edges.iter() {
@@ -2047,8 +2036,9 @@ struct ValidBatch<'a> {
     i8_scale: Option<i32>,
     /// The scale for dense storage, which has no CSR row restriction.
     dense_i8_scale: Option<i32>,
-    /// An MSA batch with a CSR row past one chunk of [`MSA_UNIT_MAX_DEG`]:
-    /// on CSR storage it runs on the dense-rows weighted pipeline.
+    /// An MSA batch with a CSR row past one chunk of [`MSA_UNIT_MAX_DEG`].
+    /// A unit batch then takes `msa_unit_dense` (or its spill build); a
+    /// weighted batch takes the weighted dense pipeline.
     dense_rows: bool,
     /// The storage tier the admission priced the batch on.
     storage: Storage,
@@ -2177,20 +2167,18 @@ fn validate_batch_within<'a>(
             params.num_sweeps
         )));
     }
-    let mut rep = batch_representation(graphs, kernel)?;
+    let rep = batch_representation(graphs, kernel)?;
     let unit = rep == Representation::Binary;
     let mut dense_rows = false;
     let mut over_budget = None;
     if kernel == Kernel::Msa {
-        // The unit kernel unrolls a fixed 20-neighbour prefetch, so a denser
-        // unit model moves to the weighted lane, and the weighted lanes walk
-        // at most `msa_max_degree` neighbours. A denser node is capacity,
-        // not a driver fault: the batch path runs it on dense-matrix storage
-        // when the capacity model routes it there, and otherwise the
-        // coordinator routes the job to a backend that walks CSR rows of any
-        // length.
+        // The unit kernel and the weighted lanes walk at most `msa_max_degree`
+        // neighbours. A denser node is capacity, not a driver fault: the
+        // batch path runs it on dense-matrix storage when the capacity model
+        // routes it there, and otherwise the coordinator routes the job to a
+        // backend that walks CSR rows of any length. A unit model stays
+        // `Binary` at every size the budget admits.
         let max_deg = max_csr_degree(first);
-        rep = msa_lane(rep, max_deg, n);
         let budget = msa_max_degree(rep);
         if max_deg > budget {
             over_budget = Some(format!(
@@ -2852,9 +2840,9 @@ enum KernelEncode {
         /// Bytes of `threadgroup uint state[min(N, K)]` at threadgroup
         /// index 0, rounded up to Metal's 16-byte granularity.
         state_bytes: u64,
-        /// `K` of the weighted entry (`msa_anneal_weighted`), bound at slot
-        /// 27 with the sweep window at 28 and 29; `None` for the unit entry,
-        /// which takes neither.
+        /// `K`, bound at slot 27 on a spill or dense-matrix build. `None` for
+        /// the plain unit entry, which keeps every word in threadgroup memory.
+        /// Slots 28 and 29 are the sweep window on every multi-spin entry.
         shared_spins: Option<i32>,
         /// `V`, the sparse dispatch width the dense-matrix kernel emulates,
         /// bound at slot 30; `None` on CSR storage.
@@ -3074,10 +3062,11 @@ fn encode_batch_storage(
     // The dense-matrix build is chromatic too, so that variable does not
     // apply to it either.
     let node_parallel = kernel == Kernel::Gibbs && (gibbs_node_parallel() || gibbs_spill || matrix);
-    // A milli model with a row past one chunk takes the weighted lane's dense
-    // build, on `int` storage; the default build keeps the one-chunk code
-    // alone. A weighted model past `K` takes the spill build, whose milli
-    // variant also walks dense rows.
+    // A unit model with a row past one chunk takes `msa_unit_dense`, and one
+    // past `K` takes `msa_unit_spill` (both, when it is both). A weighted
+    // model with a long row takes the weighted dense build, on `int`
+    // storage, and one past `K` takes the weighted spill build. The default
+    // build keeps the one-chunk code alone.
     let sparse_pipeline = match kernel {
         Kernel::Msa if wide && past_k => &device.msa_weighted_spill,
         Kernel::Msa if float && past_k => &device.msa_float_spill,
@@ -3099,6 +3088,9 @@ fn encode_batch_storage(
         Kernel::Msa if wide && dense_rows => &device.msa_weighted_dense,
         Kernel::Msa if wide => &device.msa_weighted,
         Kernel::Msa if float => &device.msa_float,
+        Kernel::Msa if unit && past_k && dense_rows => &device.msa_unit_dense_spill,
+        Kernel::Msa if unit && past_k => &device.msa_unit_spill,
+        Kernel::Msa if unit && dense_rows => &device.msa_unit_dense,
         Kernel::Msa => &device.msa,
         Kernel::Gibbs if node_parallel && wide => &device.gibbs_parallel_wide,
         Kernel::Gibbs if node_parallel && float => &device.gibbs_parallel_float,
@@ -3223,13 +3215,14 @@ fn encode_batch_storage(
     };
 
     // The multi-spin kernel's spin words live in threadgroup memory sized per
-    // dispatch; the weighted entry keeps the first `K` there and the rest in
+    // dispatch. A model past `K` keeps the first `K` there and the rest in
     // its persistent state. Refuse a job the opened device cannot hold rather
     // than let Metal fail the command buffer, which would end the session as
     // a DeviceFault for a per-job size problem.
     let weighted_msa = kernel == Kernel::Msa && (wide || float);
     // The dense-matrix kernel keeps the spill layout at every precision.
-    let shared_spins = (weighted_msa || matrix).then_some(k);
+    // A unit CSR model past `K` does too, so its threadgroup array is `K`.
+    let shared_spins = (weighted_msa || matrix || (unit && past_k)).then_some(k);
     let state_bytes = (shared_spins.map_or(n, |k| k.min(n)).max(1) * 4).div_ceil(16) * 16;
     // `validate_batch_within` refused every batch whose 32-bit kernel
     // indices would pass their range (`capacity::check_indices`).
@@ -3311,6 +3304,13 @@ fn encode_batch_storage(
                 * msa_row_chunks(max_csr_degree(first)) as f64
                 * msa_colour_step_factor(&cached.topo.colors.counts, threads_per_group, n)
         }
+        // The unit dense build walks the same row chunks. Its rate is the
+        // unit kernel's, so the chunk count is the cost, without the weighted
+        // lane's factor.
+        (Representation::Binary, Kernel::Msa) if dense_rows => {
+            msa_row_chunks(max_csr_degree(first)) as f64
+                * msa_colour_step_factor(&cached.topo.colors.counts, threads_per_group, n)
+        }
         (Representation::Binary | Representation::Int8, _) => 1.0,
     } * if sa_global && !matrix {
         SA_GLOBAL_COST_FACTOR
@@ -3336,8 +3336,7 @@ fn encode_batch_storage(
             groups,
             in_flight,
             cost,
-            weighted_msa
-                || matrix
+            kernel == Kernel::Msa
                 || kernel == Kernel::Sa
                 || (kernel == Kernel::Gibbs && node_parallel),
             if matrix {
@@ -3484,7 +3483,7 @@ fn encode_batch_storage(
         pooled,
         storage: if matrix {
             Storage::Dense
-        } else if (weighted_msa && past_k) || sa_global || gibbs_spill {
+        } else if (kernel == Kernel::Msa && past_k) || sa_global || gibbs_spill {
             Storage::Spill
         } else {
             Storage::Threadgroup
@@ -3991,9 +3990,10 @@ mod tests {
     }
 
     /// Largest command buffer of milli MSA batches past one row chunk: a
-    /// weighted and a unit circulant of degree 62 on MSA_MAX_NODES nodes,
-    /// which take the dense weighted pipeline on `int` storage, beside a
-    /// Float32 circulant of the same shape for reference. At 128 sweeps per
+    /// weighted circulant of degree 62 on MSA_MAX_NODES nodes, which takes the
+    /// dense weighted pipeline on `int` storage, a unit circulant of the same
+    /// shape on `msa_unit_dense`, and a Float32 circulant for reference. At 128
+    /// sweeps per
     /// beta the plan is one rung per chunk, its floor, so the kernel sets the
     /// chunk time; at one sweep per beta the plan groups rungs, so
     /// [`WEIGHTED_MSA_DENSE_COST_FACTOR`] sets it. Run:
@@ -5265,11 +5265,11 @@ mod tests {
         IsingGraph::new(vec![0.0; n], vec![j; edges.len()], edges)
     }
 
-    /// Each tier is priced at the layout the batch path runs on it: a unit
-    /// multi-spin model past the unit lane walks `int` CSR rows but holds a
-    /// bit matrix, and a wide model whose rows pass one chunk walks `int` CSR
-    /// rows but holds an `int8_t` matrix when its coefficients fit one. The
-    /// session admission prices the batch path's `int8_t` CSR storage too.
+    /// Each tier is priced at the layout the batch path runs on it. A unit
+    /// multi-spin model keeps one-byte CSR rows and a bit matrix. A wide
+    /// model whose rows pass one chunk walks `int` CSR rows but holds an
+    /// `int8_t` matrix when its coefficients fit one. The session admission
+    /// prices the batch path's `int8_t` CSR storage too.
     #[test]
     fn the_admission_prices_the_layout_each_tier_runs() {
         use crate::capacity::Precision;
@@ -5294,7 +5294,7 @@ mod tests {
         };
         let (storage, unit, _) = shape(&complete_with(100, -1.0), Kernel::Msa);
         assert_eq!(storage, Storage::Dense);
-        assert_eq!(unit.precision, Precision::Int32);
+        assert_eq!(unit.precision, Precision::Binary);
         assert_eq!(unit.dense_precision, Precision::Binary);
         let (storage, scaled, _) = shape(&complete_with(100, 2.0), Kernel::Msa);
         assert_eq!(storage, Storage::Dense);
@@ -5523,15 +5523,11 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_model_past_threadgroup_memory_takes_the_weighted_lane() {
-        let unit = Representation::Binary;
-        assert_eq!(msa_lane(unit, 20, MSA_MAX_NODES), unit);
-        assert_eq!(msa_lane(unit, 20, MSA_MAX_NODES + 1), Representation::Wide);
-        assert_eq!(msa_lane(unit, 21, 100), Representation::Wide);
-        assert_eq!(
-            msa_lane(Representation::Float32, 20, 200_000),
-            Representation::Float32
-        );
+    fn msa_max_degree_keeps_a_unit_model_on_the_sparse_budget() {
+        assert_eq!(msa_max_degree(Representation::Binary), MSA_SPARSE_MAX_DEG);
+        assert_eq!(msa_max_degree(Representation::Int8), MSA_UNIT_MAX_DEG);
+        assert_eq!(msa_max_degree(Representation::Wide), MSA_SPARSE_MAX_DEG);
+        assert_eq!(msa_max_degree(Representation::Float32), MSA_SPARSE_MAX_DEG);
     }
 
     #[test]
@@ -5540,7 +5536,7 @@ mod tests {
         let edges: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
         let unit = IsingGraph::new(vec![0.0; n], vec![1.0; n], edges.clone());
         let (_, _, rep) = validate_batch(&[&unit], &params(64), Kernel::Msa).unwrap();
-        assert_eq!(rep, Representation::Wide);
+        assert_eq!(rep, Representation::Binary);
         let weighted = IsingGraph::new(vec![0.0; n], vec![1.5; n], edges);
         validate_batch(&[&weighted], &params(64), Kernel::Msa).unwrap();
         // SA and Gibbs run past their frames too, on their global and spill
@@ -5585,16 +5581,340 @@ mod tests {
     }
 
     #[test]
-    fn msa_runs_denser_unit_models_on_the_weighted_lane() {
-        let (_, _, rep) = validate_batch(&[&star(20)], &params(64), Kernel::Msa).unwrap();
-        assert_eq!(rep, Representation::Binary);
-        for leaves in [21, 62] {
+    fn msa_keeps_a_unit_model_binary_through_degree_62() {
+        for leaves in [20, 21, 62] {
             let (_, _, rep) = validate_batch(&[&star(leaves)], &params(64), Kernel::Msa).unwrap();
-            assert_eq!(rep, Representation::Wide, "star of {leaves}");
+            assert_eq!(rep, Representation::Binary, "star of {leaves}");
         }
         let msg =
             too_large_msg(validate_batch(&[&star(63)], &params(64), Kernel::Msa).unwrap_err());
         assert!(msg.contains("degree 63"), "{msg}");
+    }
+
+    /// Even-degree circulant of unit couplings: node `i` links to the next
+    /// `degree / 2` nodes, so every node has `degree` neighbours.
+    fn unit_circulant(n: usize, degree: usize) -> IsingGraph {
+        assert!(degree.is_multiple_of(2) && degree < n);
+        let half = degree / 2;
+        let mut edges = Vec::with_capacity(n * half);
+        let mut couplings = Vec::with_capacity(n * half);
+        for i in 0..n {
+            for d in 1..=half {
+                edges.push((i, (i + d) % n));
+                let sign = if (i + d).is_multiple_of(2) { 1.0 } else { -1.0 };
+                couplings.push(sign);
+            }
+        }
+        let fields = (0..n).map(|i| [-1.0, 0.0, 1.0][i % 3]).collect();
+        IsingGraph::new(fields, couplings, edges)
+    }
+
+    /// `nodes` spins with one hub of `degree` unit couplings.
+    fn unit_hub(nodes: usize, degree: usize) -> IsingGraph {
+        assert!(degree < nodes);
+        IsingGraph::new(
+            vec![0.0; nodes],
+            vec![1.0; degree],
+            (1..=degree).map(|v| (0, v)).collect(),
+        )
+    }
+
+    fn msa_pipeline_name(
+        dev: &crate::metal_device::MetalDevice,
+        pipeline: &metal::ComputePipelineState,
+    ) -> &'static str {
+        use metal::foreign_types::ForeignType;
+        let ptr = pipeline.as_ptr();
+        let named = [
+            (dev.msa.as_ptr(), "msa"),
+            (dev.msa_weighted.as_ptr(), "msa_weighted"),
+            (dev.msa_weighted_dense.as_ptr(), "msa_weighted_dense"),
+            (dev.msa_weighted_spill.as_ptr(), "msa_weighted_spill"),
+            (dev.msa_weighted_i8.as_ptr(), "msa_weighted_i8"),
+            (dev.msa_float.as_ptr(), "msa_float"),
+            (dev.msa_float_spill.as_ptr(), "msa_float_spill"),
+            (dev.msa_matrix_bits_unit.as_ptr(), "msa_matrix_bits_unit"),
+            (dev.msa_matrix_bits.as_ptr(), "msa_matrix_bits"),
+            (dev.msa_matrix_i8.as_ptr(), "msa_matrix_i8"),
+            (dev.msa_matrix_int.as_ptr(), "msa_matrix_int"),
+            (dev.msa_matrix_float.as_ptr(), "msa_matrix_float"),
+            (dev.msa_unit_dense.as_ptr(), "msa_unit_dense"),
+            (dev.msa_unit_spill.as_ptr(), "msa_unit_spill"),
+            (dev.msa_unit_dense_spill.as_ptr(), "msa_unit_dense_spill"),
+        ];
+        named
+            .into_iter()
+            .find(|(probe, _)| *probe == ptr)
+            .map(|(_, name)| name)
+            .unwrap_or("unknown")
+    }
+
+    fn encode_msa(
+        dev: &crate::metal_device::MetalDevice,
+        graph: &IsingGraph,
+        params: &SampleParams,
+        tuning: Tuning,
+    ) -> Result<EncodedBatch, SampleError> {
+        encode_batch_storage(
+            dev,
+            &[graph],
+            params,
+            Kernel::Msa,
+            1,
+            None,
+            None,
+            true,
+            tuning,
+            DenseMode::Auto,
+        )
+    }
+
+    /// Degree 20 and 21, degree 62 and 63, and 6,016 and 6,017 nodes each
+    /// take the unit bit-sliced pipeline. Degree 63 is dense storage or a
+    /// refusal, never a sparse kernel. A unit model stays `Binary`.
+    #[test]
+    fn unit_lane_routes_by_degree_and_nodes() {
+        let sweeps = params(64);
+        let csr = Tuning {
+            force_sparse: true,
+            ..Tuning::default()
+        };
+        for (label, graph) in [
+            ("degree 20", star(20)),
+            ("degree 21", star(21)),
+            ("degree 62", star(62)),
+            ("6016 nodes", unit_circulant(MSA_MAX_NODES, 20)),
+            ("6017 nodes", unit_circulant(MSA_MAX_NODES + 1, 20)),
+        ] {
+            let (_, _, rep) = validate_batch(&[&graph], &sweeps, Kernel::Msa).unwrap();
+            assert_eq!(rep, Representation::Binary, "{label}");
+        }
+        let msg = too_large_msg(validate_batch(&[&star(63)], &sweeps, Kernel::Msa).unwrap_err());
+        assert!(msg.contains("degree 63"), "{msg}");
+
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let expect = |graph: &IsingGraph, tuning: Tuning, pipeline: &str, storage| {
+            let batch = encode_msa(&dev, graph, &sweeps, tuning).unwrap();
+            assert_eq!(msa_pipeline_name(&dev, &batch.pipeline), pipeline);
+            assert_eq!(batch.storage, storage);
+            assert!(batch.device_energy);
+            batch
+        };
+        expect(&star(20), csr, "msa", crate::capacity::Storage::Threadgroup);
+        expect(
+            &star(21),
+            csr,
+            "msa_unit_dense",
+            crate::capacity::Storage::Threadgroup,
+        );
+        expect(
+            &star(62),
+            csr,
+            "msa_unit_dense",
+            crate::capacity::Storage::Threadgroup,
+        );
+        expect(
+            &unit_circulant(MSA_MAX_NODES, 20),
+            csr,
+            "msa",
+            crate::capacity::Storage::Threadgroup,
+        );
+        expect(
+            &unit_circulant(MSA_MAX_NODES + 1, 20),
+            csr,
+            "msa_unit_spill",
+            crate::capacity::Storage::Spill,
+        );
+        expect(
+            &unit_hub(MSA_MAX_NODES + 1, 21),
+            csr,
+            "msa_unit_dense_spill",
+            crate::capacity::Storage::Spill,
+        );
+        expect(
+            &unit_hub(MSA_MAX_NODES + 1, 62),
+            csr,
+            "msa_unit_dense_spill",
+            crate::capacity::Storage::Spill,
+        );
+        expect(
+            &unit_circulant(27_545, 20),
+            csr,
+            "msa_unit_spill",
+            crate::capacity::Storage::Spill,
+        );
+
+        let dense = encode_msa(&dev, &star(63), &sweeps, Tuning::default()).unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &dense.pipeline),
+            "msa_matrix_bits_unit"
+        );
+        assert_eq!(dense.storage, crate::capacity::Storage::Dense);
+        assert_eq!(
+            admit_one(&star(63), &sweeps, Kernel::Msa).unwrap(),
+            Representation::Binary
+        );
+
+        let repeated = IsingGraph::new(
+            vec![0.0; 64],
+            vec![1.0; 63],
+            (1..63)
+                .map(|v| (0, v))
+                .chain(std::iter::once((0, 1)))
+                .collect(),
+        );
+        let refused = encode_msa(&dev, &repeated, &sweeps, Tuning::default());
+        let msg = too_large_msg(
+            refused
+                .err()
+                .expect("a repeated coupler of degree 63 is refused"),
+        );
+        assert!(msg.contains("degree") || msg.contains("63"), "{msg}");
+        let wide = unit_hub(MSA_MAX_NODES + 1, 63);
+        let refused = encode_msa(&dev, &wide, &sweeps, Tuning::default());
+        let msg = too_large_msg(refused.err().expect("6017 nodes of degree 63 are refused"));
+        assert!(msg.contains("sweep") || msg.contains("degree"), "{msg}");
+
+        let windowed = SampleParams {
+            num_reads: 32,
+            num_sweeps: 8,
+            sweeps_per_beta: 4,
+            seed: 1,
+            ..SampleParams::default()
+        };
+        let split = encode_msa(
+            &dev,
+            &ring(),
+            &windowed,
+            Tuning {
+                force_sparse: true,
+                planning_rate: Some(1.0),
+                ..Tuning::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(msa_pipeline_name(&dev, &split.pipeline), "msa");
+        assert!(
+            split.plan.iter().any(|chunk| chunk.sweep_count == 1),
+            "unit CSR must split a rung: {:?}",
+            split.plan
+        );
+    }
+
+    /// A capped unit model spills, and the spill build returns the reads of
+    /// the threadgroup build.
+    #[test]
+    fn unit_spill_matches_unit_threadgroup() {
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let graph = unit_circulant(512, 20);
+        let p = SampleParams {
+            num_reads: 64,
+            num_sweeps: 64,
+            sweeps_per_beta: 4,
+            seed: 7,
+            ..SampleParams::default()
+        };
+        let plain_tuning = Tuning {
+            planning_rate: Some(1e18),
+            ..Tuning::default()
+        };
+        let spill_tuning = Tuning {
+            shared_spins_cap: Some(128),
+            planning_rate: Some(1e18),
+            ..Tuning::default()
+        };
+        let plain = encode_msa(&dev, &graph, &p, plain_tuning).unwrap();
+        let spilled = encode_msa(&dev, &graph, &p, spill_tuning).unwrap();
+        assert_eq!(msa_pipeline_name(&dev, &plain.pipeline), "msa");
+        assert_eq!(msa_pipeline_name(&dev, &spilled.pipeline), "msa_unit_spill");
+        assert_eq!(plain.storage, crate::capacity::Storage::Threadgroup);
+        assert_eq!(spilled.storage, crate::capacity::Storage::Spill);
+        let run = |tuning| sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, tuning).unwrap();
+        assert_eq!(run(spill_tuning).reads, run(plain_tuning).reads);
+    }
+
+    /// Degree 40 stays on the unit kernel. Its geometric draw is not the
+    /// weighted table draw, so the mean energy over 256 reads is compared
+    /// with the Metropolis reference, not the spins.
+    #[test]
+    fn unit_dense_rows_agree_with_metropolis() {
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let graph = unit_circulant(48, 40);
+        let p = SampleParams {
+            num_reads: 256,
+            num_sweeps: 256,
+            sweeps_per_beta: 8,
+            seed: 1,
+            ..SampleParams::default()
+        };
+        let tuning = Tuning {
+            force_sparse: true,
+            planning_rate: Some(1e18),
+            ..Tuning::default()
+        };
+        let batch = encode_msa(&dev, &graph, &p, tuning).unwrap();
+        assert_eq!(msa_pipeline_name(&dev, &batch.pipeline), "msa_unit_dense");
+        assert!(batch.device_energy);
+        let (_, _, rep) = validate_batch(&[&graph], &p, Kernel::Msa).unwrap();
+        assert_eq!(rep, Representation::Binary);
+        let run = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, tuning).unwrap();
+        assert_eq!(run.reads.len(), 256);
+        let gpu: i64 = run.reads.iter().map(|read| read.energy_milli).sum();
+        let reference = crate::wide_reference::reference_msa(&graph, &p, batch.threads_per_group);
+        let host: i64 = reference
+            .iter()
+            .map(|spins| energy_milli(spins, &graph.h, &graph.j, &graph.edges))
+            .sum();
+        let gpu = gpu as f64 / 256.0;
+        let host = host as f64 / 256.0;
+        let scale = host.abs().max(1.0);
+        assert!(
+            (gpu - host).abs() / scale < 0.02,
+            "gpu mean {gpu}, metropolis mean {host}"
+        );
+    }
+
+    /// Wall time of the 27,545-node degree-20 slice on the unit spill build.
+    /// The comparison with the weighted spill build is recorded in the commit.
+    #[test]
+    #[ignore = "measures the 27545-node unit slice; run with --ignored --release"]
+    #[expect(clippy::print_stderr, reason = "records the slice wall time")]
+    fn unit_27545_node_slice_runs_bit_sliced() {
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let graph = unit_circulant(27_545, 20);
+        let p = SampleParams {
+            num_reads: 256,
+            num_sweeps: 2_048,
+            sweeps_per_beta: 32,
+            seed: 1,
+            ..SampleParams::default()
+        };
+        let tuning = Tuning::default();
+        let batch = encode_msa(&dev, &graph, &p, tuning).unwrap();
+        let name = msa_pipeline_name(&dev, &batch.pipeline);
+        let start = std::time::Instant::now();
+        let run = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, tuning).unwrap();
+        let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "unit_27545 pipeline={name} storage={:?} wall_ms={wall_ms:.1} gpu_us={} chunks={}",
+            run.storage,
+            run.gpu_time_us,
+            run.plan.len()
+        );
+        assert_eq!(name, "msa_unit_spill");
+        assert_eq!(run.storage, crate::capacity::Storage::Spill);
     }
 
     /// K_40 has degree 39, two row chunks. Integer fields are exact in any
@@ -5645,9 +5965,12 @@ mod tests {
         };
         let whole = [(0, 256)];
         let split = [(0, 100), (100, 156)];
-        for graph in [&weighted, &unit] {
+        for (graph, want) in [
+            (&weighted, Representation::Wide),
+            (&unit, Representation::Binary),
+        ] {
             let (_, _, rep) = validate_batch(&[graph], &p, Kernel::Msa).unwrap();
-            assert_eq!(rep, Representation::Wide);
+            assert_eq!(rep, want);
             assert!(batch_wide_i8_scale(&[graph]).is_some());
             let batch = encode_batch_storage(
                 &dev,

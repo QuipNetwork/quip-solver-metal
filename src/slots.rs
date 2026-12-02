@@ -315,8 +315,9 @@ impl SlotPool {
         };
         // This checks the one-sweep limit for one problem, while the pool
         // runs up to `capacity` slots at once. That is safe only because the
-        // unit lane (6,016 nodes or fewer, degree 20 or less) estimates a full
-        // pool at 1.7 ms or less. A larger lane needs the pool's real problems.
+        // slot kernel (6,016 nodes or fewer, degree 20 or less) estimates a
+        // full pool at 1.7 ms or less. A larger model needs the pool's real
+        // problems.
         sampler::validate_batch_on_device(device, &[graph], &params, Kernel::Msa)?;
         // The batch path spills a larger model; the slot kernel keeps every
         // spin word in threadgroup memory, up to the advertised nodes.
@@ -325,6 +326,14 @@ impl SlotPool {
             return Err(SampleError::TooLarge(format!(
                 "slot pool of {} nodes exceeds the unit kernel's {max_nodes}",
                 graph.num_nodes()
+            )));
+        }
+        // The slot kernel unrolls one chunk. A longer row takes the batch path.
+        let degree = sampler::max_csr_degree(graph);
+        if degree > sampler::MSA_UNIT_MAX_DEG {
+            return Err(SampleError::TooLarge(format!(
+                "slot pool degree {degree} exceeds the unit kernel's {}",
+                sampler::MSA_UNIT_MAX_DEG
             )));
         }
         if graph.num_nodes() == 0 || num_reads == 0 || capacity == 0 || sched_stride == 0 {

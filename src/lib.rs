@@ -180,9 +180,10 @@ pub const METAL_SA_LIMITS: quip_solver_core::ModelLimits = quip_solver_core::Mod
 pub const METAL_GIBBS_LIMITS: quip_solver_core::ModelLimits = METAL_SA_LIMITS;
 
 /// MSA's model limits, the same as [`METAL_SA_LIMITS`]. A unit model runs on
-/// the unit kernel (or the ANE) up to `sampler::MSA_UNIT_MAX_DEG`
-/// neighbours, and any other model on the weighted kernel up to
-/// `sampler::MSA_SPARSE_MAX_DEG`.
+/// the unit kernel up to `sampler::MSA_SPARSE_MAX_DEG` neighbours. The
+/// resident slots and the ANE keep the one-chunk cap,
+/// `sampler::MSA_UNIT_MAX_DEG`. Any other model runs on the weighted kernel
+/// up to `sampler::MSA_SPARSE_MAX_DEG`.
 pub const METAL_MSA_LIMITS: quip_solver_core::ModelLimits = METAL_SA_LIMITS;
 
 /// The degree bound every identity advertises: the weighted multi-spin

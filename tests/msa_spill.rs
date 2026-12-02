@@ -29,8 +29,8 @@ enum Path {
     Int8,
     /// Coefficients off the milli grid: the Float32 lane.
     Float,
-    /// Couplings and fields in {-1, 0, 1}: the unit models the weighted lane
-    /// takes when they are too dense or too large for the unit kernel.
+    /// Couplings and fields in {-1, 0, 1}. A model past the threadgroup cap
+    /// spills on the unit kernel.
     Unit,
 }
 

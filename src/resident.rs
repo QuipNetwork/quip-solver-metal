@@ -773,6 +773,12 @@ impl Preparer {
             sampler::admit_one(&job.graph, &job.params, Kernel::Msa)?;
             return Ok(None);
         }
+        // The slot kernel unrolls one chunk. A longer row takes the batch
+        // path, which walks it in chunks or on a bit matrix.
+        if sampler::max_csr_degree(&job.graph) > sampler::MSA_UNIT_MAX_DEG {
+            sampler::admit_one(&job.graph, &job.params, Kernel::Msa)?;
+            return Ok(None);
+        }
         let lookup = |cached: Option<&Arc<PreparedTopology>>| {
             cached.and_then(|cached| {
                 PreparedInputs::new(&job.graph, &cached.topology, &cached.edges)
@@ -799,13 +805,12 @@ impl Preparer {
                         // would allocate and walk the same 41,515 edges on every job.
                         // This checks the one-sweep limit for one problem, while a
                         // slot pool runs up to `batch_size_for_reads` jobs at once.
-                        // That is safe only because the unit lane (6,016 nodes or
+                        // That is safe only because the slot kernel (6,016 nodes or
                         // fewer, degree 20 or less) estimates a full pool at 1.7 ms
-                        // or less. A larger lane needs the pool's real problems.
+                        // or less. A larger model needs the pool's real problems.
                         let rep = sampler::admit_one(&job.graph, &job.params, Kernel::Msa)?;
-                        // A unit model denser than the unit kernel's rows runs on the
-                        // weighted lane, which only the batch path has. Its topology is
-                        // never cached, so a cache hit is always a unit-lane topology.
+                        // A model that is not unit never reaches this cache. The
+                        // degree gate above returns before the lookup.
                         if rep != crate::representation::Representation::Binary {
                             return Ok(None);
                         }
@@ -3894,9 +3899,9 @@ mod tests {
         let settings = CascadeSettings::default();
         let mut input = job(0, 32);
         preparer.prepare(&mut input, settings, true).unwrap();
-        // A unit model past the unit kernel's degree takes the batch path's
-        // weighted lane, and past the weighted lane's degree its dense-matrix
-        // build. With a repeated coupler no tier admits it: capacity.
+        // A unit model past one chunk takes the batch path, and past the
+        // sparse degree its dense-matrix build. With a repeated coupler no
+        // tier admits it: capacity.
         for leaves in [
             sampler::MSA_UNIT_MAX_DEG + 1,
             sampler::MSA_SPARSE_MAX_DEG + 1,
@@ -4302,8 +4307,8 @@ mod tests {
             .unwrap()
             .is_none());
         input.params.num_sweeps = 64;
-        // Past the weighted lane's degree, the batch path runs a star on
-        // dense-matrix storage. A repeated coupler leaves it no tier.
+        // Past the sparse degree, the batch path runs a star on dense-matrix
+        // storage. A repeated coupler leaves it no tier.
         input.graph.edges = (1..=sampler::MSA_SPARSE_MAX_DEG + 1)
             .map(|v| (0, v))
             .collect();
