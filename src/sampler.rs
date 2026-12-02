@@ -744,12 +744,28 @@ const fn msa_lane(rep: Representation, degree: usize, nodes: usize) -> Represent
 /// `f64`s, so `u32::MAX` sweeps is a ~34 GB allocation — and then drives that
 /// many kernel sweeps, i.e. both an OOM and a GPU-watchdog denial of service.
 ///
-/// 1,048,576 admits the deep final stage of the chain-gated cascade, where the
-/// catch rate on recent winners still rises past 131,072 sweeps. It bounds the
-/// schedule to 1Mi `f64` + 1Mi `f32` (~12 MiB). It must stay at least
+/// 16,777,216 admits long schedules while bounding host schedule memory:
+/// an `f64` and an `f32` schedule plus 16 bytes of rung entries is 28 bytes
+/// per rung, or 448 MiB at the cap. It must stay at least
 /// `2 * METAL_ADAPT.max_sweeps`, which a `const _: () = assert!(..)` in
 /// `lib.rs` enforces at compile time.
-pub(crate) const MAX_SWEEPS: usize = 1_048_576;
+pub(crate) const MAX_SWEEPS: usize = 16_777_216;
+
+/// Bytes per schedule rung: host `f64` + GPU `f32` + 16-byte rung entry.
+const SCHEDULE_BYTES_PER_RUNG: u64 = 28;
+
+/// Refuse a schedule whose host and rung-entry footprint exceeds `budget_bytes`.
+fn check_schedule_memory(rungs: usize, budget_bytes: u64) -> Result<(), SampleError> {
+    let required = u64::try_from(rungs)
+        .ok()
+        .and_then(|n| n.checked_mul(SCHEDULE_BYTES_PER_RUNG));
+    match required {
+        Some(bytes) if bytes <= budget_bytes => Ok(()),
+        _ => Err(SampleError::TooLarge(format!(
+            "schedule of {rungs} rungs exceeds memory budget {budget_bytes} bytes"
+        ))),
+    }
+}
 
 /// Target GPU time for one command buffer, in milliseconds.
 ///
@@ -3010,6 +3026,7 @@ fn encode_batch_storage(
     let num_samples = num_problems * num_reads;
     let packed_size = n.div_ceil(8).max(1);
 
+    let schedule_budget = device.device.recommended_max_working_set_size();
     let (beta, sweeps_per) = match beta_override {
         Some(beta) => {
             if beta.is_empty() || beta.len() > MAX_SWEEPS {
@@ -3018,15 +3035,20 @@ fn encode_batch_storage(
                     beta.len()
                 )));
             }
+            check_schedule_memory(beta.len(), schedule_budget)?;
             (beta, 1)
         }
-        None => build_beta_schedule(
-            first,
-            params.num_sweeps,
-            params.sweeps_per_beta,
-            params.beta_range,
-            params.schedule,
-        ),
+        None => {
+            let rungs = (params.num_sweeps / params.sweeps_per_beta.max(1)).max(1);
+            check_schedule_memory(rungs, schedule_budget)?;
+            build_beta_schedule(
+                first,
+                params.num_sweeps,
+                params.sweeps_per_beta,
+                params.beta_range,
+                params.schedule,
+            )
+        }
     };
     if float {
         for graph in graphs {
@@ -5401,6 +5423,23 @@ mod tests {
     fn validate_batch_accepts_the_cap_exactly() {
         let g = ring();
         validate_batch(&[&g], &params(MAX_SWEEPS), Kernel::Sa).unwrap();
+    }
+
+    #[test]
+    fn two_million_sweeps_are_admitted() {
+        let g = ring();
+        validate_batch(&[&g], &params(2_000_000), Kernel::Sa).unwrap();
+    }
+
+    #[test]
+    fn check_schedule_memory_refuses_over_budget_and_admits_within_budget() {
+        let rungs = 2_000_000;
+        let needed = (rungs as u64) * 28;
+        let err = check_schedule_memory(rungs, needed - 1).unwrap_err();
+        let msg = too_large_msg(err);
+        assert!(msg.contains("schedule"), "{msg}");
+        check_schedule_memory(rungs, needed).unwrap();
+        check_schedule_memory(rungs, needed + 1024).unwrap();
     }
 
     #[test]

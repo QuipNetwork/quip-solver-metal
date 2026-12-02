@@ -1591,4 +1591,23 @@ mod tests {
         assert!(!facts.get(2, &edges).in_bounds);
         assert_eq!(facts.get(3, &edges), first);
     }
+
+    #[test]
+    fn ane_is_skipped_past_65536_sweeps() {
+        let edges: Vec<(usize, usize)> = (0..16).map(|i| (i, (i + 1) % 16)).collect();
+        let graph = IsingGraph::new(vec![0.0; 16], vec![1.0; 16], edges);
+        let mut j = job(0);
+        j.params.num_sweeps = 100_000;
+        let mut facts = EdgeFactsCache::default();
+        assert_eq!(
+            eligibility(
+                Kernel::Msa,
+                &graph,
+                &j.params,
+                config(true, true),
+                &mut facts
+            ),
+            [true, false]
+        );
+    }
 }
