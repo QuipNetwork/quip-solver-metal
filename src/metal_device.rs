@@ -212,13 +212,15 @@ pub struct MetalDevice {
     pub(crate) msa_weighted_i8: ComputePipelineState,
     /// `msa_weighted` for a model with a row past one chunk of
     /// `sampler::MSA_UNIT_MAX_DEG` neighbours (the `QUIP_MSA_DENSE` build).
-    /// It holds `int` coefficients only: the host never stores a dense
-    /// batch as `int8_t`, which was the slower storage there.
     pub(crate) msa_weighted_dense: ComputePipelineState,
+    /// `msa_weighted_dense` with `int8_t` coefficients times one integer scale.
+    pub(crate) msa_weighted_i8_dense: ComputePipelineState,
     /// `msa_weighted_dense` for a model of more nodes than threadgroup memory
     /// holds (the `QUIP_MSA_SPILL` build): words past `shared_spins` live in
-    /// device memory. It holds `int` coefficients only.
+    /// device memory.
     pub(crate) msa_weighted_spill: ComputePipelineState,
+    /// `msa_weighted_spill` with `int8_t` coefficients times one integer scale.
+    pub(crate) msa_weighted_i8_spill: ComputePipelineState,
     /// `msa_float` with spin words past `shared_spins` in device memory.
     pub(crate) msa_float_spill: ComputePipelineState,
     /// `msa` for a unit model with a row past one chunk of
@@ -371,8 +373,18 @@ impl MetalDevice {
         let msa_weighted_i8 = compile_pipeline(&device, &wide_i8(MSA_SRC), "msa_anneal_weighted")?;
         let msa_weighted_dense =
             compile_pipeline(&device, &msa_dense(MSA_SRC), "msa_anneal_weighted")?;
+        let msa_weighted_i8_dense = compile_pipeline(
+            &device,
+            &wide_i8(&msa_dense(MSA_SRC)),
+            "msa_anneal_weighted",
+        )?;
         let msa_weighted_spill =
             compile_pipeline(&device, &msa_spill(MSA_SRC), "msa_anneal_weighted")?;
+        let msa_weighted_i8_spill = compile_pipeline(
+            &device,
+            &wide_i8(&msa_spill(MSA_SRC)),
+            "msa_anneal_weighted",
+        )?;
         let msa_float_spill =
             compile_pipeline(&device, &float_spill(MSA_SRC), "msa_anneal_weighted")?;
         let msa_unit_dense = compile_pipeline(&device, &msa_dense(MSA_SRC), "msa_anneal")?;
@@ -487,7 +499,9 @@ impl MetalDevice {
             msa_float,
             msa_weighted_i8,
             msa_weighted_dense,
+            msa_weighted_i8_dense,
             msa_weighted_spill,
+            msa_weighted_i8_spill,
             msa_float_spill,
             msa_unit_dense,
             msa_unit_spill,
@@ -677,7 +691,9 @@ mod tests {
             ),
             ("msa_weighted_i8", &dev.msa_weighted_i8),
             ("msa_weighted_dense", &dev.msa_weighted_dense),
+            ("msa_weighted_i8_dense", &dev.msa_weighted_i8_dense),
             ("msa_weighted_spill", &dev.msa_weighted_spill),
+            ("msa_weighted_i8_spill", &dev.msa_weighted_i8_spill),
             ("msa_float_spill", &dev.msa_float_spill),
             ("msa_unit_dense", &dev.msa_unit_dense),
             ("msa_unit_spill", &dev.msa_unit_spill),
@@ -753,7 +769,9 @@ mod tests {
             &dev.msa_weighted,
             &dev.msa_weighted_i8,
             &dev.msa_weighted_dense,
+            &dev.msa_weighted_i8_dense,
             &dev.msa_weighted_spill,
+            &dev.msa_weighted_i8_spill,
             &dev.msa_float_spill,
             &dev.msa_float,
             &dev.msa_unit_dense,
@@ -780,7 +798,9 @@ mod tests {
             &dev.msa_weighted,
             &dev.msa_weighted_i8,
             &dev.msa_weighted_dense,
+            &dev.msa_weighted_i8_dense,
             &dev.msa_weighted_spill,
+            &dev.msa_weighted_i8_spill,
             &dev.msa_float_spill,
             &dev.msa_float,
             &dev.msa_unit_dense,

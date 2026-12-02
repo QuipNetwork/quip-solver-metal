@@ -941,6 +941,9 @@ pub struct Tuning {
     /// Keeps a batch on CSR storage whatever tier the capacity model routes
     /// it to, so tests and measurements can compare the two storages.
     pub force_sparse: bool,
+    /// Runs an integer (milli) multi-spin model on the `Float32` MSA lane
+    /// instead of the integer lane.
+    pub msa_float_lane: bool,
 }
 
 /// Split a beta schedule into chunks whose dispatches each land near
@@ -2070,8 +2073,7 @@ enum DenseMode {
 /// ([`batch_i8_scale`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct I8Storage {
-    /// On CSR storage. The multi-spin spill and dense-rows builds hold `int`
-    /// coefficients only, whatever this says.
+    /// On CSR storage, including the multi-spin spill and dense-rows builds.
     csr: bool,
     /// On dense-matrix storage.
     dense: bool,
@@ -2091,11 +2093,11 @@ impl I8Storage {
     };
 
     /// The storage the batch path ([`encode_batch`]) gives a model of
-    /// `nodes` nodes: a multi-spin model past the threadgroup words runs the
-    /// spill build, which holds `int` coefficients on CSR storage.
-    const fn batch_path(kernel: Kernel, nodes: usize) -> Self {
+    /// `nodes` nodes: every kernel holds wide coefficients as `int8_t` on
+    /// both CSR and dense-matrix storage when they fit.
+    const fn batch_path(_kernel: Kernel, _nodes: usize) -> Self {
         Self {
-            csr: !matches!(kernel, Kernel::Msa) || nodes <= MSA_MAX_NODES,
+            csr: true,
             dense: true,
         }
     }
@@ -2135,6 +2137,26 @@ fn validate_batch_within<'a>(
     dense: DenseMode,
     in_flight: usize,
 ) -> Result<ValidBatch<'a>, SampleError> {
+    validate_batch_inner(
+        graphs, params, kernel, limits, i8, node_cap, dense, in_flight, false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validate_batch_within plus the test-only Float32 MSA lane switch"
+)]
+fn validate_batch_inner<'a>(
+    graphs: &[&'a IsingGraph],
+    params: &SampleParams,
+    kernel: Kernel,
+    limits: &DeviceLimits,
+    i8: I8Storage,
+    node_cap: Option<usize>,
+    dense: DenseMode,
+    in_flight: usize,
+    msa_float_lane: bool,
+) -> Result<ValidBatch<'a>, SampleError> {
     let Some(&first) = graphs.first() else {
         // Was a `debug_assert!`, which is compiled out in release — an empty
         // batch would have indexed `graphs[0]` and panicked the miner.
@@ -2167,7 +2189,10 @@ fn validate_batch_within<'a>(
             params.num_sweeps
         )));
     }
-    let rep = batch_representation(graphs, kernel)?;
+    let mut rep = batch_representation(graphs, kernel)?;
+    if kernel == Kernel::Msa && msa_float_lane {
+        rep = Representation::Float32;
+    }
     let unit = rep == Representation::Binary;
     let mut dense_rows = false;
     let mut over_budget = None;
@@ -2194,7 +2219,7 @@ fn validate_batch_within<'a>(
         }
     }
     let scale = batch_i8_scale(graphs, rep, i8.csr || i8.dense);
-    let i8_scale = scale.filter(|_| i8.csr && !dense_rows);
+    let i8_scale = scale.filter(|_| i8.csr);
     let dense_i8_scale = scale.filter(|_| i8.dense && !unit);
     let shape = model_shape(
         first,
@@ -2951,8 +2976,8 @@ fn encode_batch_storage(
     dense: DenseMode,
 ) -> Result<EncodedBatch, SampleError> {
     // `K`, the spin words the weighted multi-spin kernel keeps in threadgroup
-    // memory. A model past it runs the spill build, which holds `int`
-    // coefficients only, as the dense build does.
+    // memory. A model past it runs the spill build (`int8_t` when its
+    // coefficients fit, otherwise `int`).
     let tg_limit = device.device.max_threadgroup_memory_length() as usize;
     let k = msa_shared_spins(tg_limit, tuning.shared_spins_cap);
     let past_k = kernel == Kernel::Msa && graphs.first().is_some_and(|g| g.num_nodes() > k);
@@ -2976,18 +3001,19 @@ fn encode_batch_storage(
         shape: _,
         footprint: _,
         unit,
-    } = validate_batch_within(
+    } = validate_batch_inner(
         graphs,
         params,
         kernel,
         &device_limits(&device.device),
         I8Storage {
-            csr: wide_i8 && !past_k,
+            csr: wide_i8,
             dense: wide_i8,
         },
         tuning.node_cap,
         dense,
         in_flight,
+        tuning.msa_float_lane,
     )?;
     let matrix = storage == Storage::Dense;
     // A model past the SA thread-private frame runs the global build, which
@@ -3064,10 +3090,11 @@ fn encode_batch_storage(
     let node_parallel = kernel == Kernel::Gibbs && (gibbs_node_parallel() || gibbs_spill || matrix);
     // A unit model with a row past one chunk takes `msa_unit_dense`, and one
     // past `K` takes `msa_unit_spill` (both, when it is both). A weighted
-    // model with a long row takes the weighted dense build, on `int`
-    // storage, and one past `K` takes the weighted spill build. The default
-    // build keeps the one-chunk code alone.
+    // model with a long row takes the weighted dense build, and one past `K`
+    // takes the weighted spill build, on `int8_t` storage when `i8_scale` fits
+    // and `int` otherwise. The default build keeps the one-chunk code alone.
     let sparse_pipeline = match kernel {
+        Kernel::Msa if past_k && i8_scale.is_some() => &device.msa_weighted_i8_spill,
         Kernel::Msa if wide && past_k => &device.msa_weighted_spill,
         Kernel::Msa if float && past_k => &device.msa_float_spill,
         Kernel::Sa if sa_global && i8_scale.is_some() => &device.sa_wide_i8_global,
@@ -3075,6 +3102,7 @@ fn encode_batch_storage(
         Kernel::Sa if sa_global && float => &device.sa_float_global,
         Kernel::Sa if sa_global => &device.sa_global,
         Kernel::Sa if i8_scale.is_some() => &device.sa_wide_i8,
+        Kernel::Msa if dense_rows && i8_scale.is_some() => &device.msa_weighted_i8_dense,
         Kernel::Msa if i8_scale.is_some() => &device.msa_weighted_i8,
         Kernel::Gibbs if gibbs_spill && i8_scale.is_some() => &device.gibbs_parallel_wide_i8_spill,
         Kernel::Gibbs if gibbs_spill && wide => &device.gibbs_parallel_wide_spill,
@@ -4044,7 +4072,11 @@ mod tests {
             for (name, graphs) in &batches {
                 let mut batch =
                     encode_batch_inner(&dev, graphs, &params, Kernel::Msa, 1, None, None).unwrap();
-                assert!(batch.coef_scale.is_none(), "{name}: int storage");
+                assert_eq!(
+                    batch.coef_scale.is_some(),
+                    name.starts_with("weighted"),
+                    "{name}: i8 storage on weighted batches"
+                );
                 let chunks = batch.chunk_count();
                 while batch.commit_next(|| false) {
                     batch.wait_until_completed();
@@ -5267,9 +5299,9 @@ mod tests {
 
     /// Each tier is priced at the layout the batch path runs on it. A unit
     /// multi-spin model keeps one-byte CSR rows and a bit matrix. A wide
-    /// model whose rows pass one chunk walks `int` CSR rows but holds an
-    /// `int8_t` matrix when its coefficients fit one. The session admission
-    /// prices the batch path's `int8_t` CSR storage too.
+    /// model whose rows pass one chunk holds `int8_t` on both CSR rows and
+    /// dense-matrix storage when its coefficients fit one. The session
+    /// admission prices the batch path's `int8_t` CSR storage too.
     #[test]
     fn the_admission_prices_the_layout_each_tier_runs() {
         use crate::capacity::Precision;
@@ -5298,7 +5330,7 @@ mod tests {
         assert_eq!(unit.dense_precision, Precision::Binary);
         let (storage, scaled, _) = shape(&complete_with(100, 2.0), Kernel::Msa);
         assert_eq!(storage, Storage::Dense);
-        assert_eq!(scaled.precision, Precision::Int32);
+        assert_eq!(scaled.precision, Precision::Int8Scaled);
         assert_eq!(scaled.dense_precision, Precision::Int8Scaled);
         // A sparse wide model takes `int8_t` CSR storage on the batch path,
         // and the session admission prices it so.
@@ -5629,7 +5661,9 @@ mod tests {
             (dev.msa.as_ptr(), "msa"),
             (dev.msa_weighted.as_ptr(), "msa_weighted"),
             (dev.msa_weighted_dense.as_ptr(), "msa_weighted_dense"),
+            (dev.msa_weighted_i8_dense.as_ptr(), "msa_weighted_i8_dense"),
             (dev.msa_weighted_spill.as_ptr(), "msa_weighted_spill"),
+            (dev.msa_weighted_i8_spill.as_ptr(), "msa_weighted_i8_spill"),
             (dev.msa_weighted_i8.as_ptr(), "msa_weighted_i8"),
             (dev.msa_float.as_ptr(), "msa_float"),
             (dev.msa_float_spill.as_ptr(), "msa_float_spill"),
@@ -5917,11 +5951,230 @@ mod tests {
         assert_eq!(run.storage, crate::capacity::Storage::Spill);
     }
 
+    /// A circulant weighted model of `n` nodes and even `degree` with
+    /// couplings in `-19..=19` whole units and fields in `-5..=5` whole units.
+    fn weighted_unit_circulant(n: usize, degree: usize) -> IsingGraph {
+        let edges: Vec<(usize, usize)> = (0..n)
+            .flat_map(|u| (1..=degree / 2).map(move |k| (u, (u + k) % n)))
+            .collect();
+        let j = (0..edges.len())
+            .map(|e| {
+                let v = ((e * 17 + 3) % 39) as i32 - 19;
+                f64::from(if v == 0 { 1 } else { v })
+            })
+            .collect();
+        let h = (0..n)
+            .map(|i| f64::from(((i * 7) % 11) as i32 - 5))
+            .collect();
+        IsingGraph::new(h, j, edges)
+    }
+
+    /// A 7,000-node weighted model with couplings in `-19..=19` units runs on
+    /// `msa_weighted_i8_spill`, and its reads equal those of the `int` spill
+    /// build.
+    #[test]
+    fn spilled_weighted_i8_matches_int() {
+        let graph = weighted_unit_circulant(7_000, 4);
+        assert_eq!(classify_msa(&graph), Ok(Representation::Wide));
+        assert_eq!(batch_wide_i8_scale(&[&graph]), Some(1_000));
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let p = SampleParams {
+            num_reads: 64,
+            num_sweeps: 64,
+            sweeps_per_beta: 4,
+            seed: 7,
+            ..Default::default()
+        };
+        let tuning = Tuning {
+            force_sparse: true,
+            ..Tuning::default()
+        };
+        let narrow = encode_batch_storage(
+            &dev,
+            &[&graph],
+            &p,
+            Kernel::Msa,
+            1,
+            None,
+            None,
+            true,
+            tuning,
+            DenseMode::Auto,
+        )
+        .unwrap();
+        let plain = encode_batch_storage(
+            &dev,
+            &[&graph],
+            &p,
+            Kernel::Msa,
+            1,
+            None,
+            None,
+            false,
+            tuning,
+            DenseMode::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &narrow.pipeline),
+            "msa_weighted_i8_spill"
+        );
+        assert_eq!(
+            msa_pipeline_name(&dev, &plain.pipeline),
+            "msa_weighted_spill"
+        );
+        assert_eq!(narrow.coef_scale, Some((26, 1_000)));
+        assert!(plain.coef_scale.is_none());
+        assert_eq!(narrow.storage, crate::capacity::Storage::Spill);
+        assert_eq!(plain.storage, crate::capacity::Storage::Spill);
+
+        let a = run_planned(&dev, &graph, &p, Kernel::Msa, None, true, tuning)
+            .unwrap()
+            .reads;
+        let b = run_planned(&dev, &graph, &p, Kernel::Msa, None, false, tuning)
+            .unwrap()
+            .reads;
+        assert_eq!(a, b);
+    }
+
+    /// A degree-40 weighted model with couplings in `-19..=19` units runs on
+    /// `msa_weighted_i8_dense`, and its reads equal those of the `int` dense
+    /// build.
+    #[test]
+    fn dense_rows_weighted_i8_matches_int() {
+        let graph = weighted_unit_circulant(48, 40);
+        assert_eq!(max_csr_degree(&graph), 40);
+        assert_eq!(classify_msa(&graph), Ok(Representation::Wide));
+        assert_eq!(batch_wide_i8_scale(&[&graph]), Some(1_000));
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let p = SampleParams {
+            num_reads: 64,
+            num_sweeps: 64,
+            sweeps_per_beta: 4,
+            seed: 7,
+            ..Default::default()
+        };
+        let sparse = Tuning {
+            force_sparse: true,
+            ..Tuning::default()
+        };
+        let narrow = encode_batch_storage(
+            &dev,
+            &[&graph],
+            &p,
+            Kernel::Msa,
+            1,
+            None,
+            None,
+            true,
+            sparse,
+            DenseMode::Auto,
+        )
+        .unwrap();
+        let plain = encode_batch_storage(
+            &dev,
+            &[&graph],
+            &p,
+            Kernel::Msa,
+            1,
+            None,
+            None,
+            false,
+            sparse,
+            DenseMode::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &narrow.pipeline),
+            "msa_weighted_i8_dense"
+        );
+        assert_eq!(
+            msa_pipeline_name(&dev, &plain.pipeline),
+            "msa_weighted_dense"
+        );
+        assert_eq!(narrow.coef_scale, Some((26, 1_000)));
+        assert!(plain.coef_scale.is_none());
+        assert_eq!(narrow.storage, crate::capacity::Storage::Threadgroup);
+        assert_eq!(plain.storage, crate::capacity::Storage::Threadgroup);
+
+        let a = run_planned(&dev, &graph, &p, Kernel::Msa, None, true, sparse)
+            .unwrap()
+            .reads;
+        let b = run_planned(&dev, &graph, &p, Kernel::Msa, None, false, sparse)
+            .unwrap()
+            .reads;
+        assert_eq!(a, b);
+    }
+
+    /// Setting `Tuning::msa_float_lane` routes an integer (milli) model to
+    /// the Float32 MSA pipeline (`msa_float`, or `msa_float_spill` when
+    /// spilled) instead of the integer lane.
+    #[test]
+    fn msa_float_lane_routes_integer_model_to_float_pipeline() {
+        let graph = scaled_i8_model();
+        assert_eq!(classify_msa(&graph), Ok(Representation::Wide));
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let p = SampleParams {
+            num_reads: 64,
+            num_sweeps: 64,
+            sweeps_per_beta: 4,
+            seed: 7,
+            ..Default::default()
+        };
+        let default_batch = encode_msa(&dev, &graph, &p, Tuning::default()).unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &default_batch.pipeline),
+            "msa_weighted_i8"
+        );
+        assert!(default_batch.coef_scale.is_some());
+        assert!(default_batch.wide_accept.is_some());
+
+        let float_tuning = Tuning {
+            msa_float_lane: true,
+            ..Tuning::default()
+        };
+        let float_batch = encode_msa(&dev, &graph, &p, float_tuning).unwrap();
+        assert_eq!(msa_pipeline_name(&dev, &float_batch.pipeline), "msa_float");
+        assert!(float_batch.coef_scale.is_none());
+        assert!(float_batch.wide_accept.is_none());
+
+        let spill_float = Tuning {
+            msa_float_lane: true,
+            shared_spins_cap: Some(16),
+            ..Tuning::default()
+        };
+        let spill_batch = encode_msa(&dev, &graph, &p, spill_float).unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &spill_batch.pipeline),
+            "msa_float_spill"
+        );
+        assert!(spill_batch.coef_scale.is_none());
+        assert!(spill_batch.wide_accept.is_none());
+
+        let run = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, float_tuning).unwrap();
+        assert_eq!(run.reads.len(), 64);
+        for r in &run.reads {
+            assert_eq!(
+                r.energy_milli,
+                energy_milli(&r.spins, &graph.h, &graph.j, &graph.edges)
+            );
+        }
+    }
+
     /// K_40 has degree 39, two row chunks. Integer fields are exact in any
     /// order, and every carry-over resumes from the persistent buffers, so a
-    /// split plan returns the reads of one whole chunk. Both models fit
-    /// `int8_t` storage, but a dense batch takes `int` storage whatever the
-    /// request.
+    /// split plan returns the reads of one whole chunk. The weighted model
+    /// fits `int8_t` storage and matches plain `int` storage bit-for-bit; the
+    /// unit model stays on the unit dense build without a scale.
     #[test]
     fn the_weighted_lane_resumes_rows_past_one_chunk_without_changing_reads() {
         if crate::metal_device::MetalDevice::device_count() == 0 {
@@ -5985,9 +6238,10 @@ mod tests {
                 DenseMode::Auto,
             )
             .unwrap();
-            assert!(
-                batch.coef_scale.is_none(),
-                "a batch of CSR rows past one chunk takes int storage"
+            assert_eq!(
+                batch.coef_scale.is_some(),
+                want == Representation::Wide,
+                "a wide batch of CSR rows past one chunk takes int8 storage when it fits"
             );
             let mut storages = Vec::new();
             for wide_i8 in [true, false] {
@@ -6006,7 +6260,7 @@ mod tests {
                 }
                 storages.push(a);
             }
-            assert_eq!(storages[0], storages[1], "both requests run int storage");
+            assert_eq!(storages[0], storages[1], "i8 and int storage match");
         }
     }
 
