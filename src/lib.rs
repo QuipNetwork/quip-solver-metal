@@ -54,6 +54,7 @@ compile_error!(
      on no other platform. Build it on macOS (Apple Silicon)."
 );
 
+pub mod bench;
 pub mod capacity;
 pub mod cluster;
 pub mod descent;

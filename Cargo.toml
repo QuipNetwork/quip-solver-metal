@@ -41,6 +41,10 @@ path = "src/bin/quip_metal_flow_loops.rs"
 name = "quip-metal-dipolar"
 path = "src/bin/quip_metal_dipolar.rs"
 
+[[bin]]
+name = "quip-metal-bench"
+path = "src/bin/quip_metal_bench.rs"
+
 # The solver contract (quip-proto, quip-protocol, quip-solver-core) is
 # published to crates.io, from quip.network/quip-solver-core. The other miner
 # repositories consume the same published versions, so all backends resolve

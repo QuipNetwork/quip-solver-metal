@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 QUIP Protocol Contributors
+
+//! `quip-metal-bench run`: isolated single-model timing over a sweep grid.
+//!
+//! A port of the `run` action of CUDA's `bench` subcommand. Each grid cell
+//! runs one model through [`sample_ising_tuned`] `warmup + repeats` times and
+//! writes one JSON line per measured repeat to
+//! `<out>/<backend>_n<nodes>_s<sweeps>.jsonl`. The lines use CUDA's bench
+//! record schema, so one reader takes the output of both backends. The device
+//! `launch` part is the GPU time of every command buffer of the anneal, from
+//! the `GPUStartTime` and `GPUEndTime` timestamps.
+
+use crate::capacity::MsaLane;
+use crate::metal_device::MetalDevice;
+use crate::sampler::{kernel_max_reads, sample_ising_tuned, Kernel, Tuning};
+use crate::{IsingGraph, SampleParams};
+use clap::{Args, Subcommand, ValueEnum};
+use quip_solver_core::ising_generators::rng::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::Instant;
+use thiserror::Error;
+
+/// `bench` actions. CUDA's `fold` action parses Nsight output and has no
+/// Metal counterpart.
+#[derive(Subcommand, Debug, Clone)]
+pub enum BenchAction {
+    /// Run the timed bench grid and write one JSONL file per sweep count.
+    Run(RunArgs),
+}
+
+/// Kernel a bench run drives.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchKernel {
+    /// Metropolis simulated annealing.
+    Sa,
+    /// Multi-spin coded annealing.
+    Msa,
+    /// Heat-bath Gibbs.
+    Gibbs,
+}
+
+impl BenchKernel {
+    const fn kernel(self) -> Kernel {
+        match self {
+            Self::Sa => Kernel::Sa,
+            Self::Msa => Kernel::Msa,
+            Self::Gibbs => Kernel::Gibbs,
+        }
+    }
+
+    const fn backend(self) -> &'static str {
+        match self {
+            Self::Sa => "metal-sa",
+            Self::Msa => "metal-msa",
+            Self::Gibbs => "metal-gibbs",
+        }
+    }
+}
+
+/// MSA path selected for an isolated benchmark.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsaPath {
+    /// Plan normally, using the default lane for weighted jobs.
+    Auto,
+    /// Force the weighted integer lane, including for unit models.
+    WeightedI32,
+    /// Force the weighted floating-point lane, including for unit models.
+    WeightedF32,
+    /// Force real coefficients and floating-point lane arithmetic.
+    F32,
+    /// Force dense-matrix storage.
+    Dense,
+}
+
+impl MsaPath {
+    fn tuning(self, shared_spins_cap: Option<usize>) -> Tuning {
+        let mut tuning = Tuning {
+            shared_spins_cap,
+            ..Tuning::default()
+        };
+        match self {
+            Self::Auto => {}
+            Self::WeightedI32 => tuning.msa_weighted_lane = Some(MsaLane::I32),
+            Self::WeightedF32 => tuning.msa_weighted_lane = Some(MsaLane::F32),
+            Self::F32 => tuning.msa_float_lane = true,
+            Self::Dense => tuning.force_dense = true,
+        }
+        tuning
+    }
+}
+
+/// Coefficient tier of a redrawn benchmark graph.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchPrecision {
+    /// Preserve the original graph.
+    Binary,
+    /// Integer fields in -127..=127 and nonzero coupling magnitudes up to 127.
+    Int8,
+    /// Integer fields in -1000..=1000 and nonzero coupling magnitudes up to 1000.
+    Int32,
+    /// Normal real fields and coupling magnitudes, with original coupling signs.
+    Float,
+}
+
+/// Arguments for `bench run`.
+#[derive(Args, Debug, Clone)]
+pub struct RunArgs {
+    /// Kernel to bench.
+    #[arg(long, value_enum, default_value = "msa")]
+    pub kernel: BenchKernel,
+    /// Metal device index.
+    #[arg(long, default_value_t = 0)]
+    pub device: usize,
+    /// MSA path (default: auto). Accepted only by the MSA kernel.
+    #[arg(long, value_enum)]
+    pub msa_path: Option<MsaPath>,
+    /// Coefficient tier (default: binary). Redraws fields and couplings at the selected precision.
+    #[arg(long, value_enum)]
+    pub precision: Option<BenchPrecision>,
+    /// Real-valued `.qmodel` file to bench instead of the synthetic graph.
+    #[arg(long, conflicts_with_all = ["degree", "precision"])]
+    pub model: Option<PathBuf>,
+    /// Reads per model: 1..=1024 for msa, 1..=256 for sa and gibbs.
+    #[arg(long, default_value_t = 8)]
+    pub reads: u64,
+    /// `num_sweeps` to bench at; repeat the flag for a multi-point grid.
+    /// Defaults to a single 1024-sweep point.
+    #[arg(long = "sweeps")]
+    pub sweeps: Vec<u64>,
+    /// Sweeps per beta rung.
+    #[arg(long, default_value_t = 4)]
+    pub sweeps_per_beta: u64,
+    /// Node count of the synthetic circulant graph (zero fields and unit couplings by default).
+    #[arg(long, default_value_t = 64)]
+    pub nodes: u64,
+    /// Neighbours per node of the synthetic circulant graph (even, at least 2, below --nodes).
+    /// Node i links to i+1 ..= i+degree/2 (mod n). The default 2 is a ring.
+    #[arg(long, default_value_t = 2)]
+    pub degree: u64,
+    /// msa only: hold at most this many spin words in threadgroup memory.
+    #[arg(long)]
+    pub msa_shared_spins: Option<usize>,
+    /// Measured repeats per grid cell.
+    #[arg(long, default_value_t = 5)]
+    pub repeats: u64,
+    /// Warm-up runs per grid cell, discarded before measurement.
+    #[arg(long, default_value_t = 1)]
+    pub warmup: u64,
+    /// Output directory; one `<backend>_n<N>_s<sweeps>.jsonl` file per cell.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Metadata passthrough for the record's `nonce`. A 64-hex value also
+    /// seeds `--precision`.
+    #[arg(long)]
+    pub nonce: Option<String>,
+    /// Metadata passthrough for the record's `topology_hash`.
+    #[arg(long = "topology-hash")]
+    pub topology_hash: Option<String>,
+}
+
+/// Errors from a bench run.
+#[derive(Debug, Error)]
+pub enum BenchError {
+    /// Device open or sampling failure.
+    #[error("bench device: {0}")]
+    Device(String),
+    /// Output file, directory, or model file failure.
+    #[error("bench io: {0}")]
+    Io(String),
+    /// A `bench run` argument outside what the kernel can execute.
+    #[error("bench args: {0}")]
+    Args(String),
+}
+
+/// Whether a part ran on the host or the device.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// Host work.
+    Host,
+    /// Device work.
+    Device,
+}
+
+/// How a part or metric was measured.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Source {
+    /// Derived from a count and another measurement.
+    CounterDerived,
+    /// Metal command-buffer `GPUStartTime` and `GPUEndTime` timestamps.
+    GpuTimestamp,
+}
+
+/// One timed part of a bench record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Part {
+    /// Part name.
+    pub part: String,
+    /// Host or device.
+    pub scope: Scope,
+    /// Total time over `count` calls, nanoseconds.
+    pub total_ns: u64,
+    /// Calls the total covers.
+    pub count: u64,
+    /// `total_ns / count`.
+    pub per_call_ns: f64,
+    /// How the part was measured.
+    pub source: Source,
+}
+
+impl Part {
+    fn new(part: &str, scope: Scope, total_ns: u64, count: u64, source: Source) -> Self {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ns totals stay far below 2^53 for one bench run"
+        )]
+        let per_call_ns = total_ns as f64 / count.max(1) as f64;
+        Self {
+            part: part.to_owned(),
+            scope,
+            total_ns,
+            count,
+            per_call_ns,
+            source,
+        }
+    }
+}
+
+/// One named value of a bench record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Metric {
+    /// Metric name.
+    pub name: String,
+    /// Value.
+    pub value: f64,
+    /// Unit of `value`.
+    pub unit: String,
+    /// How the value was measured.
+    pub source: Source,
+}
+
+impl Metric {
+    fn new(name: &str, value: f64, unit: &str, source: Source) -> Self {
+        Self {
+            name: name.to_owned(),
+            value,
+            unit: unit.to_owned(),
+            source,
+        }
+    }
+}
+
+/// One measured repeat of one model at one grid cell (CUDA's `BenchRecord`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BenchRecord {
+    /// Backend name, such as `metal-msa`.
+    pub backend: String,
+    /// Device name.
+    pub device: String,
+    /// Metadata passthrough.
+    pub nonce: String,
+    /// Metadata passthrough.
+    pub topology_hash: String,
+    /// Reads requested.
+    pub reads: u64,
+    /// `num_sweeps` requested.
+    pub sweeps: u64,
+    /// Sweeps per beta rung.
+    pub sweeps_per_beta: u64,
+    /// Node count.
+    pub nodes: u64,
+    /// Edge count.
+    pub edges: u64,
+    /// Wall time of the whole sample call, nanoseconds.
+    pub model_total_ns: u64,
+    /// Timed parts.
+    pub parts: Vec<Part>,
+    /// Named values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<Metric>,
+    /// `model_total_ns` less the host parts.
+    pub residual_ns: u64,
+}
+
+impl BenchRecord {
+    fn finalize(&mut self) {
+        let host_sum: u64 = self
+            .parts
+            .iter()
+            .filter(|p| p.scope == Scope::Host)
+            .map(|p| p.total_ns)
+            .sum();
+        self.residual_ns = self.model_total_ns.saturating_sub(host_sum);
+    }
+}
+
+/// One point in the bench config grid.
+pub struct CellConfig {
+    /// Reads per model.
+    pub reads: u64,
+    /// `num_sweeps` requested.
+    pub num_sweeps: u64,
+    /// Sweeps per beta rung, as used (at least 1).
+    pub sweeps_per_beta: u64,
+    /// Rungs of the beta schedule; `S_total = num_betas * sweeps_per_beta`.
+    pub num_betas: u64,
+    /// Node count `N`.
+    pub nodes: u64,
+    /// Edge count `E`.
+    pub edges: u64,
+}
+
+/// One graph to bench, with the record metadata it carries.
+struct BenchModel {
+    graph: IsingGraph,
+    /// Constant energy term from a model file, zero for generated graphs.
+    offset: f64,
+    nonce: String,
+    topology_hash: String,
+}
+
+/// A synthetic circulant Ising problem (`h=0`, `j=1`): node i links to
+/// i+1 ..= i+degree/2 (mod n). Degree 2 is a ring.
+fn circulant_graph(n: usize, degree: usize) -> IsingGraph {
+    let half = degree / 2;
+    let edges: Vec<_> = (0..n)
+        .flat_map(|i| (1..=half).map(move |d| (i, (i + d) % n)))
+        .collect();
+    IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges)
+}
+
+/// Refuse a synthetic `degree` the circulant cannot build on `nodes` nodes:
+/// it must be even, at least 2, and below `nodes`.
+fn check_degree(degree: u64, nodes: u64) -> Result<(), BenchError> {
+    if degree < 2 || !degree.is_multiple_of(2) {
+        return Err(BenchError::Args(format!(
+            "--degree {degree} must be even and at least 2"
+        )));
+    }
+    if degree >= nodes {
+        return Err(BenchError::Args(format!(
+            "--degree {degree} must be below --nodes {nodes}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a `--reads` outside what one job of `kernel` gets. Zero reads is
+/// refused too: a bench of no reads measures nothing.
+fn check_reads(kernel: Kernel, reads: u64) -> Result<(), BenchError> {
+    let max_reads = kernel_max_reads(kernel);
+    if usize::try_from(reads).is_ok_and(|reads| (1..=max_reads).contains(&reads)) {
+        return Ok(());
+    }
+    Err(BenchError::Args(format!(
+        "--reads {reads} is outside 1..={max_reads} for the {kernel:?} kernel"
+    )))
+}
+
+/// Decode a 64-hex nonce as a `ChaCha8` seed, or the all-zero seed for any
+/// other string.
+fn nonce_seed(nonce: &str) -> [u8; 32] {
+    let bytes: Option<Vec<u8>> = nonce
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[high, low]| {
+            let high = char::from(high).to_digit(16)?;
+            let low = char::from(low).to_digit(16)?;
+            u8::try_from(high * 16 + low).ok()
+        })
+        .collect();
+    bytes
+        .filter(|_| nonce.len() == 64)
+        .and_then(|bytes| bytes.try_into().ok())
+        .unwrap_or([0; 32])
+}
+
+/// Redraw the fields and couplings at `precision`, seeded from the model's
+/// nonce. Fields are drawn before couplings, as CUDA draws them, so both
+/// backends bench the same graph.
+fn reweight_model(model: &mut BenchModel, precision: BenchPrecision) {
+    let mut rng = ChaCha8Rng::from_seed(nonce_seed(&model.nonce));
+    let weights = match precision {
+        BenchPrecision::Binary => return,
+        BenchPrecision::Int8 => 127,
+        BenchPrecision::Int32 => 1000,
+        BenchPrecision::Float => {
+            // Box-Muller uses open-interval uniforms, so ln never sees zero.
+            let mut normal = || {
+                let u = (f64::from(rng.next_u32()) + 0.5) / 4_294_967_296.0;
+                let v = (f64::from(rng.next_u32()) + 0.5) / 4_294_967_296.0;
+                (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+            };
+            for h in &mut model.graph.h {
+                *h = normal();
+            }
+            for j in &mut model.graph.j {
+                *j = if *j == 0.0 {
+                    0.0
+                } else {
+                    j.signum() * normal().abs()
+                };
+            }
+            return;
+        }
+    };
+    for h in &mut model.graph.h {
+        *h = f64::from(rng.next_u32() % (2 * weights + 1)) - f64::from(weights);
+    }
+    for j in &mut model.graph.j {
+        let magnitude = f64::from(rng.next_u32() % weights + 1);
+        *j = if *j == 0.0 {
+            0.0
+        } else {
+            j.signum() * magnitude
+        };
+    }
+}
+
+/// The model file, or the synthetic circulant graph at `--precision`.
+fn load_model(args: &RunArgs) -> Result<BenchModel, BenchError> {
+    let nonce = args.nonce.clone().unwrap_or_else(|| "0x0".to_owned());
+    let topology_hash = args
+        .topology_hash
+        .clone()
+        .unwrap_or_else(|| "0x0".to_owned());
+    if let Some(path) = &args.model {
+        let model =
+            crate::model_file::read_model(path).map_err(|e| BenchError::Io(e.to_string()))?;
+        return Ok(BenchModel {
+            graph: model.graph,
+            offset: model.offset,
+            nonce,
+            topology_hash,
+        });
+    }
+    check_degree(args.degree, args.nodes)?;
+    let nodes = usize::try_from(args.nodes)
+        .map_err(|_| BenchError::Args(format!("--nodes {} is too large", args.nodes)))?;
+    let degree = usize::try_from(args.degree).unwrap_or(usize::MAX);
+    let mut model = BenchModel {
+        graph: circulant_graph(nodes, degree),
+        offset: 0.0,
+        nonce,
+        topology_hash,
+    };
+    reweight_model(&mut model, args.precision.unwrap_or(BenchPrecision::Binary));
+    Ok(model)
+}
+
+/// Fold one measured repeat into a record. The GPU time seeds both the
+/// device `launch` part (one per command buffer) and the device `sweep` part
+/// (`count = S_total`).
+fn assemble_record(
+    backend: &str,
+    device: &str,
+    model: &BenchModel,
+    cfg: &CellConfig,
+    gpu_ns: u64,
+    command_buffers: u64,
+    model_total_ns: u64,
+) -> BenchRecord {
+    let s_total = (cfg.num_betas * cfg.sweeps_per_beta).max(1);
+    let mut record = BenchRecord {
+        backend: backend.to_owned(),
+        device: device.to_owned(),
+        nonce: model.nonce.clone(),
+        topology_hash: model.topology_hash.clone(),
+        reads: cfg.reads,
+        sweeps: cfg.num_sweeps,
+        sweeps_per_beta: cfg.sweeps_per_beta,
+        nodes: cfg.nodes,
+        edges: cfg.edges,
+        model_total_ns,
+        parts: vec![
+            Part::new(
+                "launch",
+                Scope::Device,
+                gpu_ns,
+                command_buffers.max(1),
+                Source::GpuTimestamp,
+            ),
+            Part::new(
+                "sweep",
+                Scope::Device,
+                gpu_ns,
+                s_total,
+                Source::CounterDerived,
+            ),
+        ],
+        metrics: vec![],
+        residual_ns: 0,
+    };
+    record.finalize();
+    record
+}
+
+/// `bench` entry point. Returns the JSONL files written, one per sweep count.
+///
+/// # Errors
+///
+/// [`BenchError::Args`] for an argument the kernel cannot run,
+/// [`BenchError::Device`] if the device fails to open or a sample fails, and
+/// [`BenchError::Io`] for a model file or output failure.
+pub fn run_bench(action: &BenchAction) -> Result<Vec<PathBuf>, BenchError> {
+    match action {
+        BenchAction::Run(args) => run_run(args),
+    }
+}
+
+fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
+    let kernel = args.kernel.kernel();
+    if kernel != Kernel::Msa && (args.msa_path.is_some() || args.msa_shared_spins.is_some()) {
+        return Err(BenchError::Args(
+            "--msa-path and --msa-shared-spins require the msa kernel".into(),
+        ));
+    }
+    check_reads(kernel, args.reads)?;
+    let model = load_model(args)?;
+    let sweeps = if args.sweeps.is_empty() {
+        vec![1024]
+    } else {
+        args.sweeps.clone()
+    };
+    std::fs::create_dir_all(&args.out).map_err(|e| BenchError::Io(e.to_string()))?;
+    let device = MetalDevice::open(args.device).map_err(|e| BenchError::Device(e.to_string()))?;
+    let device_name = device.device.name().to_owned();
+    let tuning = args
+        .msa_path
+        .unwrap_or(MsaPath::Auto)
+        .tuning(args.msa_shared_spins);
+    sweeps
+        .iter()
+        .map(|&num_sweeps| run_cell(&device, &device_name, args, tuning, &model, num_sweeps))
+        .collect()
+}
+
+/// Warm up, then measure `args.repeats` runs of `model` at `num_sweeps`,
+/// writing one JSON line per measured repeat.
+fn run_cell(
+    device: &MetalDevice,
+    device_name: &str,
+    args: &RunArgs,
+    tuning: Tuning,
+    model: &BenchModel,
+    num_sweeps: u64,
+) -> Result<PathBuf, BenchError> {
+    let graph = &model.graph;
+    let params = SampleParams {
+        num_reads: usize::try_from(args.reads).unwrap_or(usize::MAX),
+        num_sweeps: usize::try_from(num_sweeps).unwrap_or(usize::MAX),
+        sweeps_per_beta: usize::try_from(args.sweeps_per_beta.max(1)).unwrap_or(1),
+        ..SampleParams::default()
+    };
+    let num_betas = (params.num_sweeps / params.sweeps_per_beta).max(1);
+    let cfg = CellConfig {
+        reads: args.reads,
+        num_sweeps,
+        sweeps_per_beta: u64::try_from(params.sweeps_per_beta).unwrap_or(1),
+        num_betas: u64::try_from(num_betas).unwrap_or(u64::MAX),
+        nodes: u64::try_from(graph.num_nodes()).unwrap_or(u64::MAX),
+        edges: u64::try_from(graph.edges.len()).unwrap_or(u64::MAX),
+    };
+    let backend = args.kernel.backend();
+    let path = args
+        .out
+        .join(format!("{backend}_n{}_s{num_sweeps}.jsonl", cfg.nodes));
+    let mut file = File::create(&path).map_err(|e| BenchError::Io(e.to_string()))?;
+    for i in 0..(args.warmup + args.repeats) {
+        let start = Instant::now();
+        let run = sample_ising_tuned(device, graph, &params, args.kernel.kernel(), tuning)
+            .map_err(|e| BenchError::Device(e.to_string()))?;
+        let model_total_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if i < args.warmup {
+            continue;
+        }
+        tracing::info!(
+            pipeline = run.pipeline,
+            storage = ?run.storage,
+            num_sweeps,
+            gpu_us = run.gpu_time_us,
+            "bench repeat"
+        );
+        let mut record = assemble_record(
+            backend,
+            device_name,
+            model,
+            &cfg,
+            run.gpu_time_us.saturating_mul(1000),
+            u64::try_from(run.plan.len()).unwrap_or(u64::MAX),
+            model_total_ns,
+        );
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "milli energies and sample counts stay far below 2^53"
+        )]
+        {
+            if let Some(best) = run.reads.iter().map(|r| r.energy_milli).min() {
+                record.metrics.push(Metric::new(
+                    "best_energy",
+                    best as f64 / 1000.0 + model.offset,
+                    "energy",
+                    Source::CounterDerived,
+                ));
+            }
+            record.metrics.push(Metric::new(
+                "samples",
+                run.reads.len() as f64,
+                "count",
+                Source::CounterDerived,
+            ));
+        }
+        let line = serde_json::to_string(&record).map_err(|e| BenchError::Io(e.to_string()))?;
+        writeln!(file, "{line}").map_err(|e| BenchError::Io(e.to_string()))?;
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_bench, BenchAction, BenchError, BenchRecord, RunArgs};
+    use clap::Parser;
+
+    #[derive(Parser, Debug)]
+    struct RunCli {
+        #[command(flatten)]
+        args: RunArgs,
+    }
+
+    fn parse(extra: &str, out: &std::path::Path) -> RunArgs {
+        let mut argv = vec!["bench", "--out", out.to_str().unwrap()];
+        argv.extend(extra.split_whitespace());
+        RunCli::try_parse_from(argv).unwrap().args
+    }
+
+    fn records(path: &std::path::Path) -> Vec<BenchRecord> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn metric(record: &BenchRecord, name: &str) -> f64 {
+        record
+            .metrics
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.value)
+            .unwrap()
+    }
+
+    #[test]
+    fn bench_writes_one_cell_per_sweep_count() {
+        let dir = tempfile::tempdir().unwrap();
+        // The sweep counts of the cells and the samples of each record.
+        type Cells = (&'static [u64], f64);
+        // Arguments, then the cells, or the refusal message.
+        let rows: [(&str, Result<Cells, &str>); 3] = [
+            (
+                "--sweeps 64 --sweeps 128 --repeats 1 --warmup 0",
+                Ok((&[64, 128], 8.0)),
+            ),
+            (
+                "--reads 200 --sweeps 64 --repeats 1 --warmup 0",
+                Ok((&[64], 200.0)),
+            ),
+            ("--reads 2048", Err("outside 1..=1024")),
+        ];
+        for (extra, expected) in rows {
+            let result = run_bench(&BenchAction::Run(parse(extra, dir.path())));
+            let (sweeps, samples) = match expected {
+                Ok(cells) => cells,
+                Err(message) => {
+                    let err = result.unwrap_err();
+                    assert!(
+                        matches!(&err, BenchError::Args(m) if m.contains(message)),
+                        "{extra}: {err}"
+                    );
+                    continue;
+                }
+            };
+            let paths = result.unwrap();
+            assert_eq!(paths.len(), sweeps.len(), "{extra}");
+            for (path, &num_sweeps) in paths.iter().zip(sweeps) {
+                let cell = records(path);
+                assert_eq!(cell.len(), 1, "{extra}");
+                let record = &cell[0];
+                assert_eq!((record.sweeps, record.nodes), (num_sweeps, 64));
+                let launch = record.parts.iter().find(|p| p.part == "launch").unwrap();
+                assert!(launch.total_ns > 0, "{extra}: no GPU time");
+                assert!(record.model_total_ns > 0);
+                assert!((metric(record, "samples") - samples).abs() < f64::EPSILON);
+            }
+        }
+    }
+}
