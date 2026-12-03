@@ -891,7 +891,12 @@ fn msa_serves_each_requested_read_count() {
     }
     let sparse = ring(12);
     let dense = complete_int32(70);
-    for (graph, reads) in [(&sparse, MSA_JOB_MAX_READS + 1), (&dense, 257)] {
+    let empty = IsingGraph::new(Vec::new(), Vec::new(), Vec::new());
+    for (graph, reads) in [
+        (&sparse, MSA_JOB_MAX_READS + 1),
+        (&dense, 257),
+        (&empty, MSA_JOB_MAX_READS + 1),
+    ] {
         let refused = sample_ising(&dev, graph, &params(reads, 64, 1), Kernel::Msa).unwrap_err();
         assert_eq!(
             refused.to_sample_error(),
@@ -925,8 +930,17 @@ fn msa_serves_each_requested_read_count() {
         jobs.len() - 1,
         job("dense-257", dense, params(257, 64, 1), None),
     );
+    jobs.insert(
+        jobs.len() - 1,
+        job(
+            "empty-1025",
+            empty,
+            params(MSA_JOB_MAX_READS + 1, 64, 1),
+            None,
+        ),
+    );
     let results = stream(&sampler, jobs, &CancelToken::default(), || {});
-    assert_eq!(results.len(), rows.len() + 2);
+    assert_eq!(results.len(), rows.len() + 3);
     for result in &results {
         let id = id_of(result);
         match (id.strip_prefix("row-"), &result.outcome) {
@@ -940,6 +954,23 @@ fn msa_serves_each_requested_read_count() {
             (_, StreamOutcome::Completed(Ok(reads))) => panic!("{id}: {} reads", reads.len()),
             (_, StreamOutcome::Completed(Err(error))) => panic!("{id}: {error:?}"),
             (_, StreamOutcome::Cancelled) => panic!("{id}: cancelled"),
+        }
+    }
+    // A job past the cap never joins the batch of a valid job: on SA a
+    // 256-read seed returns its reads and the 257-read job after it is
+    // refused.
+    let Some(sa) = open(Kernel::Sa) else { return };
+    let jobs = vec![
+        job("sa-256", ring(12), params(256, 64, 1), None),
+        job("sa-257", ring(12), params(257, 64, 2), None),
+    ];
+    let results = stream(&sa, jobs, &CancelToken::default(), || {});
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        match (id_of(result).as_str(), &result.outcome) {
+            ("sa-256", StreamOutcome::Completed(Ok(reads))) => assert_eq!(reads.len(), 256),
+            ("sa-257", StreamOutcome::Completed(Err(SampleError::Capacity))) => {}
+            (id, _) => panic!("{id}: unexpected outcome"),
         }
     }
 }

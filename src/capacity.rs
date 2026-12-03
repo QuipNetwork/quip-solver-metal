@@ -1188,6 +1188,26 @@ pub fn max_model(
     limits: &DeviceLimits,
     reads: usize,
 ) -> Option<(ModelShape, Footprint)> {
+    max_model_in(
+        kernel,
+        connectivity,
+        precision,
+        limits,
+        reads,
+        &[Storage::Threadgroup, Storage::Spill, Storage::Dense],
+    )
+}
+
+/// [`max_model`] over only the tiers in `tiers`.
+#[must_use]
+pub fn max_model_in(
+    kernel: Kernel,
+    connectivity: Connectivity,
+    precision: Precision,
+    limits: &DeviceLimits,
+    reads: usize,
+    tiers: &[Storage],
+) -> Option<(ModelShape, Footprint)> {
     let probe = |nodes: usize| {
         let (edges, max_degree) = connectivity.size(nodes);
         let shape = ModelShape {
@@ -1199,7 +1219,7 @@ pub fn max_model(
             betas: ADVERTISED_BETAS,
             reads,
         };
-        footprint(kernel, &shape, limits)
+        footprint_in(kernel, &shape, limits, tiers)
             .ok()
             .map(|footprint| (shape, footprint))
     };

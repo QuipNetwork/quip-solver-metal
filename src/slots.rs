@@ -296,7 +296,72 @@ pub(crate) struct SlotPool {
     sched_stride: usize,
 }
 
+/// The `(index, bytes)` of each buffer a slot pool of `capacity` slots
+/// allocates for a model of `n` nodes and `nnz` CSR entries, `num_reads`
+/// reads, a schedule stride of `sched_stride` rungs, and `threads` threads
+/// per threadgroup. Every dimension and offset must fit the kernel's 32-bit
+/// ABI.
+fn buffer_sizes(
+    nnz: usize,
+    n: usize,
+    num_reads: usize,
+    capacity: usize,
+    sched_stride: usize,
+    threads: usize,
+) -> Result<[(u64, u64); 8], SampleError> {
+    let words = num_reads.div_ceil(sampler::MSA_LANES);
+    let region = |factors: &[usize]| -> Result<u64, SampleError> {
+        let bytes = factors
+            .iter()
+            .try_fold(capacity, |n, &v| n.checked_mul(v))
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| SampleError::TooLarge("slot buffer exceeds 32-bit indexing".into()))?;
+        Ok(bytes.max(4) as u64)
+    };
+    Ok([
+        (2, region(&[nnz])?),
+        (9, region(&[sched_stride, 4])?),
+        (10, region(&[num_reads, n.div_ceil(8)])?),
+        (11, region(&[num_reads, 4])?),
+        (15, region(&[n])?),
+        (23, region(&[words, n, 4])?),
+        (24, region(&[words, threads, 4, 4])?),
+        (25, region(&[std::mem::size_of::<SlotStep>()])?),
+    ])
+}
+
 impl SlotPool {
+    /// Bytes of the buffers [`Self::new`] allocates for the same arguments,
+    /// without allocating them: the admission prices a pool before it builds
+    /// one. A model without a self-loop has two CSR entries per edge.
+    pub(crate) fn bytes(
+        device: &MetalDevice,
+        graph: &IsingGraph,
+        num_reads: usize,
+        capacity: usize,
+        sched_stride: usize,
+    ) -> Result<usize, SampleError> {
+        let threads = MSA_THREADS
+            .min(
+                device
+                    .pipeline(PipelineId::MsaSlots)?
+                    .max_total_threads_per_threadgroup() as usize,
+            )
+            .max(1);
+        let sizes = buffer_sizes(
+            graph.edges.len().saturating_mul(2),
+            graph.num_nodes(),
+            num_reads,
+            capacity,
+            sched_stride,
+            threads,
+        )?;
+        Ok(sizes
+            .iter()
+            .map(|&(_, bytes)| usize::try_from(bytes).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add))
+    }
+
     pub(crate) fn new(
         device: &MetalDevice,
         graph: &IsingGraph,
@@ -312,11 +377,9 @@ impl SlotPool {
             num_sweeps: 1,
             ..Default::default()
         };
-        // This checks the one-sweep limit for one problem, while the pool
-        // runs up to `capacity` slots at once. That is safe only because the
-        // slot kernel (6,016 nodes or fewer, degree 20 or less) estimates a
-        // full pool at 1.7 ms or less. A larger model needs the pool's real
-        // problems.
+        // This checks the one-sweep limit for one problem. The runner checks
+        // the pool's slots and its two pools in flight before it builds them
+        // (`sampler::check_slot_sweep`).
         sampler::validate_batch_on_device(device, &[graph], &params, Kernel::Msa)?;
         // The batch path spills a larger model; the slot kernel keeps every
         // spin word in threadgroup memory, up to the advertised nodes.
@@ -353,27 +416,14 @@ impl SlotPool {
         let threads = MSA_THREADS
             .min(pipeline.max_total_threads_per_threadgroup() as usize)
             .max(1);
-        // Bound every dimension and offset used by the kernel's 32-bit ABI.
-        let region = |factors: &[usize]| -> Result<u64, SampleError> {
-            let bytes = factors
-                .iter()
-                .try_fold(capacity, |n, &v| n.checked_mul(v))
-                .filter(|&n| n <= i32::MAX as usize)
-                .ok_or_else(|| {
-                    SampleError::TooLarge("slot buffer exceeds 32-bit indexing".into())
-                })?;
-            Ok(bytes.max(4) as u64)
-        };
-        let sizes = [
-            (2, region(&[cached.topo.nnz])?),
-            (9, region(&[sched_stride, 4])?),
-            (10, region(&[num_reads, cached.n.div_ceil(8)])?),
-            (11, region(&[num_reads, 4])?),
-            (15, region(&[cached.n])?),
-            (23, region(&[words, cached.n, 4])?),
-            (24, region(&[words, threads, 4, 4])?),
-            (25, region(&[std::mem::size_of::<SlotStep>()])?),
-        ];
+        let sizes = buffer_sizes(
+            cached.topo.nnz,
+            cached.n,
+            num_reads,
+            capacity,
+            sched_stride,
+            threads,
+        )?;
         let buffers = sizes
             .into_iter()
             .map(|(index, bytes)| Ok((index, device.buffer_pool.take(&device.device, bytes)?)))

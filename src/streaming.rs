@@ -517,6 +517,8 @@ pub(crate) struct BatchKey<'a> {
     n: usize,
     representation: Option<crate::representation::Representation>,
     edges: &'a [(usize, usize)],
+    /// The requested reads, not clamped to the kernel's cap, so a job past
+    /// the cap never joins a valid job's batch and takes its read count.
     num_reads: usize,
     num_sweeps: usize,
     sweeps_per_beta: usize,
@@ -598,10 +600,7 @@ impl<'a> BatchKey<'a> {
             n: job.graph.h.len(),
             representation,
             edges: &job.graph.edges,
-            num_reads: job
-                .params
-                .num_reads
-                .clamp(1, sampler::kernel_max_reads(kernel)),
+            num_reads: job.params.num_reads.max(1),
             num_sweeps: job.params.num_sweeps,
             sweeps_per_beta: job.params.sweeps_per_beta.max(1),
             ladder_refused: ladder_refused(job, representation),
@@ -615,11 +614,7 @@ impl<'a> BatchKey<'a> {
         let job_representation = representation(job, kernel);
         self.watermark == job.watermark
             && self.n == job.graph.h.len()
-            && self.num_reads
-                == job
-                    .params
-                    .num_reads
-                    .clamp(1, sampler::kernel_max_reads(kernel))
+            && self.num_reads == job.params.num_reads.max(1)
             && self.num_sweeps == job.params.num_sweeps
             && self.sweeps_per_beta == job.params.sweeps_per_beta.max(1)
             && self.representation == job_representation
@@ -724,18 +719,24 @@ pub(crate) fn yield_gate(out: &Sender<StreamResult>, gov: &dyn GpuGovernor) {
     }
 }
 
-/// Emit an empty-graph job's answer directly (no GPU work needed).
-pub(crate) fn answer_empty(out: &Sender<StreamResult>, job: StreamJob) {
+/// Emit an empty-graph job's answer directly (no GPU work needed). A job
+/// past `kernel`'s read cap is refused as capacity, as a job with nodes is.
+pub(crate) fn answer_empty(out: &Sender<StreamResult>, job: StreamJob, kernel: Kernel) {
     let reads = job.params.num_reads.max(1);
+    let outcome = if reads > sampler::kernel_max_reads(kernel) {
+        Err(quip_solver_core::SampleError::Capacity)
+    } else {
+        Ok((0..reads)
+            .map(|_| SamplerResult {
+                spins: vec![],
+                energy_milli: 0,
+            })
+            .collect())
+    };
     if out
         .blocking_send(StreamResult {
             job_id: job.job_id,
-            outcome: StreamOutcome::Completed(Ok((0..reads)
-                .map(|_| SamplerResult {
-                    spins: vec![],
-                    energy_milli: 0,
-                })
-                .collect())),
+            outcome: StreamOutcome::Completed(outcome),
             device_access_time_us: 0,
         })
         .is_err()
@@ -795,7 +796,7 @@ fn next_seed(ctx: &mut StreamCtx<'_>, seed: Seed) -> Option<StreamJob> {
             continue;
         }
         if job.graph.num_nodes() == 0 {
-            answer_empty(ctx.out, job);
+            answer_empty(ctx.out, job, ctx.kernel);
             continue;
         }
         return Some(job);
@@ -827,7 +828,7 @@ fn fill_batch(
     while matches.len() + already < cap && Instant::now() < hard_cap {
         match ctx.jobs.try_recv() {
             Ok(job) if ctx.cancel.is_cancelled(job.watermark) => send_cancelled(ctx.out, job),
-            Ok(job) if job.graph.num_nodes() == 0 => answer_empty(ctx.out, job),
+            Ok(job) if job.graph.num_nodes() == 0 => answer_empty(ctx.out, job, ctx.kernel),
             Ok(job) if key.matches(&job, ctx.kernel) && joins(&mut wide, &job) => {
                 matches.push(job);
                 last_arrival = Instant::now();
@@ -2013,15 +2014,13 @@ mod tests {
     }
 
     #[test]
-    fn batch_key_matches_out_of_range_num_reads_via_clamp() {
-        // Both clamp to MAX_READS, so they share a batch key.
-        let over = sampler::MAX_READS + 10;
-        let more = sampler::MAX_READS + 50;
-        let j = job(b"a", ring4(), over, 64, 1);
-        let key = BatchKey::from_job(&j, Kernel::Sa);
+    fn batch_key_keeps_the_requested_num_reads() {
+        // A job past the cap does not share the batch of a job at the cap.
+        let at_cap = job(b"a", ring4(), sampler::MAX_READS, 64, 1);
+        let key = BatchKey::from_job(&at_cap, Kernel::Sa);
         assert_eq!(key.num_reads, sampler::MAX_READS);
-        let other = job(b"b", ring4(), more, 64, 1);
-        assert!(key.matches(&other, Kernel::Sa));
+        let over = job(b"b", ring4(), sampler::MAX_READS + 1, 64, 1);
+        assert!(!key.matches(&over, Kernel::Sa));
     }
 
     #[test]

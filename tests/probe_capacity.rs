@@ -4,6 +4,8 @@
 //! `--probe-capacity` on each binary: twelve cells, no device, no
 //! coordinator.
 
+use quip_solver_metal::capacity::{footprint, DeviceLimits, ModelShape};
+use quip_solver_metal::sampler::Kernel;
 use serde_json::Value;
 use std::process::Command;
 
@@ -39,6 +41,39 @@ fn each_binary_prints_twelve_cells() {
         assert_eq!(cells[0]["precision"], "binary");
         assert_eq!(cells[4]["connectivity"], "degree-60");
         assert_eq!(cells[8]["connectivity"], "complete");
+    }
+    // Under a constrained budget, every multi-spin cell names the tier the
+    // runtime routes its model to, at the most reads that tier serves: CSR
+    // storage at 1,024 reads through degree 62, dense-matrix storage at 256
+    // reads past it.
+    let limits = DeviceLimits {
+        memory_bytes: 1 << 28,
+        max_buffer_bytes: 1 << 26,
+    };
+    for cell in quip_solver_metal::probe::probe(Kernel::Msa, &limits) {
+        assert!(cell.nodes > 0, "{cell:?}");
+        let max_degree = if cell.connectivity == "complete" {
+            cell.nodes - 1
+        } else {
+            2 * cell.couplers / cell.nodes
+        };
+        let dense = cell.tier == "dense";
+        assert_eq!(dense, max_degree > 62, "{cell:?}");
+        let shape = ModelShape {
+            nodes: cell.nodes,
+            edges: cell.couplers,
+            max_degree,
+            precision: cell.precision,
+            dense_precision: cell.precision,
+            betas: 64,
+            reads: if dense { 256 } else { 1_024 },
+        };
+        let routed = footprint(Kernel::Msa, &shape, &limits).unwrap();
+        assert_eq!(routed.storage.name(Kernel::Msa), cell.tier, "{cell:?}");
+        assert_eq!(
+            routed.per_instance_bytes, cell.bytes_per_instance,
+            "{cell:?}"
+        );
     }
 }
 

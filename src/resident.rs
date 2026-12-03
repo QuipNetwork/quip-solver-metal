@@ -769,10 +769,10 @@ impl Preparer {
         settings: CascadeSettings,
         screen: bool,
     ) -> Result<Option<PreparedData>, SampleError> {
+        validate(job)?;
         if job.graph.num_nodes() == 0 {
             return Ok(None);
         }
-        validate(job)?;
         // Slots run the unit kernel only. Weighted models, models past the
         // unit kernel's nodes, models with a self-loop (which the batch path
         // drops before upload), and refusals take the batch path, which
@@ -818,11 +818,10 @@ impl Preparer {
                         // established only after admit_one, and coefficient filling
                         // checks exact topology equality on every hit. Recounting degree
                         // would allocate and walk the same 41,515 edges on every job.
-                        // This checks the one-sweep limit for one problem, while a
-                        // slot pool runs up to `batch_size_for_reads` jobs at once.
-                        // That is safe only because the slot kernel (6,016 nodes or
-                        // fewer, degree 20 or less) estimates a full pool at 1.7 ms
-                        // or less. A larger model needs the pool's real problems.
+                        // This checks the one-sweep limit for one problem. A
+                        // later job may hit the cache at another read count, so
+                        // `build_pools` prices each pair of pools at its own
+                        // slots, reads, and memory before it allocates them.
                         let rep = sampler::admit_one(&job.graph, &job.params, Kernel::Msa)?;
                         // A model that is not unit never reaches this cache. The
                         // degree gate above returns before the lookup.
@@ -1898,9 +1897,44 @@ enum UnitAdmission {
     Fault(SampleError),
 }
 
+/// The two slot pools of `capacity` slots and schedule stride `stride` for
+/// `job`'s topology and read count. Refuses before allocating when one
+/// sweep of both pools passes the chunk limit (`sampler::check_slot_sweep`),
+/// or when the pair does not fit `usable_bytes` beside the
+/// `reserved_bytes` that the old pools, the screen banks, and the free
+/// buffers hold.
+fn build_pools(
+    device: &MetalDevice,
+    job: &StreamJob,
+    capacity: usize,
+    stride: usize,
+    reserved_bytes: usize,
+    usable_bytes: usize,
+) -> Result<[Pool; 2], SampleError> {
+    let reads = job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS);
+    sampler::check_slot_sweep(&job.graph, reads, capacity, 2)?;
+    let needed = SlotPool::bytes(device, &job.graph, reads, capacity, stride)?
+        .saturating_mul(2)
+        .saturating_add(reserved_bytes);
+    if needed > usable_bytes {
+        let error = crate::capacity::CapacityError::Memory {
+            needed,
+            usable: usable_bytes,
+        };
+        return Err(SampleError::TooLarge(format!(
+            "two slot pools of {capacity} slots of {reads} reads: {error}"
+        )));
+    }
+    Ok([
+        Pool::new(device, job, capacity, stride)?,
+        Pool::new(device, job, capacity, stride)?,
+    ])
+}
+
 /// Admit one prepared slot unit to `pools[turn]`, which must be idle and
 /// have room. A fallback job takes compatible fallback jobs that are ready
-/// in `ready` into its batch.
+/// in `ready` into its batch. New slot pools must fit `usable_bytes`
+/// ([`build_pools`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the runner's device services and per-turn state"
@@ -1918,6 +1952,7 @@ fn admit_unit(
     window: &mut Instant,
     lane: &mut FallbackLane,
     ready: &mut dyn ReadyQueue,
+    usable_bytes: usize,
 ) -> UnitAdmission {
     let empty = pools
         .as_ref()
@@ -1997,10 +2032,17 @@ fn admit_unit(
         } else {
             schedule_len
         };
+        // The old pair stays allocated while the new pair is built.
+        let reserved = pools.as_ref().map_or(0, |ps| {
+            ps.iter()
+                .map(|p| p.slots.allocated_bytes())
+                .fold(0, usize::saturating_add)
+        });
+        let reserved = reserved
+            .saturating_add(screener.map_or(0, Screener::allocated_bytes))
+            .saturating_add(device.buffer_pool.allocated_bytes());
         // Both pools are empty, so changing storage cannot discard work.
-        let rebuilt = Pool::new(device, &job, capacity, stride)
-            .and_then(|a| Pool::new(device, &job, capacity, stride).map(|b| [a, b]));
-        match rebuilt {
+        match build_pools(device, &job, capacity, stride, reserved, usable_bytes) {
             Ok(rebuilt) => {
                 *pools = Some(rebuilt);
             }
@@ -2257,6 +2299,7 @@ pub(crate) fn run(
                     &mut window,
                     &mut lane,
                     &mut parked,
+                    sampler::host_device_limits().usable_bytes(),
                 );
                 match admission {
                     UnitAdmission::Done => {}
@@ -2461,6 +2504,7 @@ pub(crate) fn run(
                 &mut window,
                 &mut lane,
                 &mut preparation,
+                sampler::host_device_limits().usable_bytes(),
             ) {
                 UnitAdmission::Done => {}
                 UnitAdmission::Held(prepared) => {
@@ -5152,6 +5196,121 @@ mod tests {
                 assert_eq!(reads.len(), 64);
             }
         }
+
+        // Slot pools: a topology cached at 64 reads is hit again at 1,024
+        // reads, which skips `admit_one`. The new pair of pools is priced
+        // beside the old pair, so a budget that holds only a 64-read pair
+        // refuses the 1,024-read job with no device time, and the 64-read
+        // job after it runs.
+        let mut preparer = Preparer::default();
+        let mut prepare = |reads: usize| {
+            let mut unit = job(7, 16);
+            unit.params.num_reads = reads;
+            let data = preparer
+                .prepare(&mut unit, CascadeSettings::default(), false)
+                .unwrap();
+            assert!(data.is_some(), "{reads} reads: not a slot unit");
+            Prepared {
+                job: unit,
+                origin: Origin::Stream,
+                data: Ok(data),
+            }
+        };
+        let mut controller = Controller::new(CascadeSettings::default());
+        let mut pools: Option<[Pool; 2]> = None;
+        let mut window = Instant::now();
+        let cancel = CancelToken::default();
+        let mut admit = |prepared: Prepared,
+                         pools: &mut Option<[Pool; 2]>,
+                         controller: &mut Controller,
+                         usable: usize| {
+            admit_unit(
+                prepared,
+                pools,
+                None,
+                0,
+                controller,
+                &device,
+                &out,
+                &Governor,
+                &cancel,
+                &mut window,
+                &mut lane,
+                &mut VecDeque::new(),
+                usable,
+            )
+        };
+        let serve = |pools: &mut Option<[Pool; 2]>,
+                     controller: &mut Controller,
+                     replies: &mut tokio::sync::mpsc::Receiver<StreamResult>| {
+            let pool = &mut pools.as_mut().unwrap()[0];
+            loop {
+                pool.slots.commit_step(16, 16).unwrap();
+                pool.harvest(controller, &out, &cancel, &Governor).unwrap();
+                if let Ok(reply) = replies.try_recv() {
+                    let StreamOutcome::Completed(Ok(reads)) = reply.outcome else {
+                        panic!("a 64-read slot unit did not complete");
+                    };
+                    assert_eq!(reads.len(), 64);
+                    return;
+                }
+            }
+        };
+        let host = sampler::host_device_limits().usable_bytes();
+        let first = prepare(64);
+        let stride = first
+            .data
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .schedule
+            .betas
+            .len();
+        assert!(matches!(
+            admit(first, &mut pools, &mut controller, host),
+            UnitAdmission::Done
+        ));
+        serve(&mut pools, &mut controller, &mut replies);
+        let pair = |reads: usize| {
+            let capacity = batch_size_for_reads(Kernel::Msa, reads);
+            2 * SlotPool::bytes(&device, &job(7, 16).graph, reads, capacity, stride).unwrap()
+        };
+        assert!(pair(sampler::MSA_JOB_MAX_READS) > pair(64));
+        let held = pools
+            .iter()
+            .flatten()
+            .map(|pool| pool.slots.allocated_bytes())
+            .sum::<usize>();
+        let budget = held + device.buffer_pool.allocated_bytes() + pair(64);
+        assert!(matches!(
+            admit(
+                prepare(sampler::MSA_JOB_MAX_READS),
+                &mut pools,
+                &mut controller,
+                budget
+            ),
+            UnitAdmission::Done
+        ));
+        let reply = replies.try_recv().unwrap();
+        assert!(matches!(
+            reply.outcome,
+            StreamOutcome::Completed(Err(quip_solver_core::SampleError::Capacity))
+        ));
+        assert_eq!(reply.device_access_time_us, 0);
+        assert!(matches!(
+            admit(prepare(64), &mut pools, &mut controller, budget),
+            UnitAdmission::Done
+        ));
+        serve(&mut pools, &mut controller, &mut replies);
+        // A threadgroup budget wide enough that one sweep of both pools
+        // passes the chunk limit is refused before any buffer exists.
+        let wide = build_pools(&device, &job(7, 16), 100_000_000, stride, 0, usize::MAX);
+        assert!(
+            matches!(&wide, Err(SampleError::TooLarge(message)) if message.contains("one chunk")),
+            "{:?}",
+            wide.err()
+        );
     }
 
     #[test]

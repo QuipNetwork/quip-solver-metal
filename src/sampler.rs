@@ -546,8 +546,8 @@ fn one_sweep_ms(shape: &SweepShape) -> f64 {
     };
     let unit_ms = MAX_READS as f64 * n * piecewise_linear(table, shape.degree) / 1e6;
     let parallel = parallel_reads_per_core(shape.kernel) * shape.cores.max(1) as f64;
-    let batch_problems = shape.problems * shape.in_flight.max(1);
-    let units = ((batch_problems * shape.reads) as f64 / parallel).max(1.0);
+    let batch_problems = shape.problems.saturating_mul(shape.in_flight.max(1));
+    let units = (batch_problems.saturating_mul(shape.reads) as f64 / parallel).max(1.0);
     let crowd = if batch_problems > 1 && units > 1.0 {
         crowd_factor(shape.kernel)
     } else {
@@ -2609,6 +2609,34 @@ fn admit_shape(
     Ok(footprint)
 }
 
+/// Refuse slot pools of `slots` slots of `num_reads` reads on `graph` when
+/// one sweep of `pools` such pools in flight together passes
+/// [`ONE_PART_MAX_MS`]. The slot kernel keeps every spin word in
+/// threadgroup memory, and one command steps every live slot of a pool, so
+/// a pool is one batch of `slots` problems. The width follows the operator's
+/// threadgroup budget, which can make it larger than any one job needs.
+///
+/// # Errors
+///
+/// [`SampleError::TooLarge`] when the sweep estimate passes the limit.
+pub(crate) fn check_slot_sweep(
+    graph: &IsingGraph,
+    num_reads: usize,
+    slots: usize,
+    pools: usize,
+) -> Result<(), SampleError> {
+    check_one_sweep(&SweepShape {
+        kernel: Kernel::Msa,
+        storage: Storage::Threadgroup,
+        nodes: graph.num_nodes(),
+        degree: mean_degree(graph),
+        problems: slots,
+        reads: simd_rounded_reads(num_reads),
+        in_flight: pools,
+        cores: host_gpu_cores(),
+    })
+}
+
 /// Whether the session admits one model of `shape` on its own.
 ///
 /// The capacity model, the index guards, and one whole sweep must fit.
@@ -3280,8 +3308,7 @@ fn encode_batch_storage(
         ));
     };
     if problems.iter().any(|(_, p)| {
-        p.num_reads.clamp(1, kernel_max_reads(kernel))
-            != params.num_reads.clamp(1, kernel_max_reads(kernel))
+        p.num_reads.max(1) != params.num_reads.max(1)
             || p.num_sweeps != params.num_sweeps
             || p.sweeps_per_beta.max(1) != params.sweeps_per_beta.max(1)
     }) {
@@ -4184,6 +4211,13 @@ fn run_planned(
     wide_i8: bool,
     tuning: Tuning,
 ) -> Result<TunedRun, SampleError> {
+    if params.num_reads > kernel_max_reads(kernel) {
+        return Err(SampleError::TooLarge(format!(
+            "{} reads exceed the {} reads a {kernel:?} job gets",
+            params.num_reads,
+            kernel_max_reads(kernel)
+        )));
+    }
     if graph.num_nodes() == 0 {
         let reads = params.num_reads.max(1);
         return Ok(TunedRun {

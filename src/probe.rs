@@ -8,9 +8,9 @@
 //! the probe reports.
 
 use crate::capacity::{
-    max_model, Connectivity, DeviceLimits, Footprint, ModelShape, Precision, Storage,
+    max_model, max_model_in, Connectivity, DeviceLimits, Footprint, ModelShape, Precision, Storage,
 };
-use crate::sampler::Kernel;
+use crate::sampler::{max_storage_reads, Kernel, MSA_SPARSE_MAX_DEG};
 use serde::{Serialize, Serializer};
 use std::io::Write;
 
@@ -76,31 +76,37 @@ const fn kernel_name(kernel: Kernel) -> &'static str {
     }
 }
 
-/// The largest model of `connectivity` and `precision`, with each storage
-/// tier sized at the most reads it serves: the kernel's read cap
-/// (`streaming::max_reads`) on every tier that serves it, and
-/// `sampler::MAX_READS` on a dense multi-spin tier, which serves fewer.
-/// The larger of the two models wins.
+/// The largest model of `connectivity` and `precision` that the runtime
+/// runs, with each storage tier searched at the most reads it serves
+/// (`sampler::max_storage_reads`). SA and Gibbs serve one read count on
+/// every tier and take the cheapest. A multi-spin model runs on CSR storage
+/// through degree `sampler::MSA_SPARSE_MAX_DEG` and on dense-matrix storage
+/// only past it (`capacity::route`), so a dense result at or under that
+/// degree is not runnable and is dropped. The larger runnable model wins.
 fn largest_model(
     kernel: Kernel,
     connectivity: Connectivity,
     precision: Precision,
     limits: &DeviceLimits,
 ) -> Option<(ModelShape, Footprint)> {
-    let cap = crate::sampler::kernel_max_reads(kernel);
-    let at_cap = max_model(kernel, connectivity, precision, limits, cap);
-    if cap <= crate::sampler::MAX_READS {
-        return at_cap;
+    let csr_reads = max_storage_reads(kernel, Storage::Threadgroup);
+    let dense_reads = max_storage_reads(kernel, Storage::Dense);
+    if kernel != Kernel::Msa {
+        debug_assert_eq!(csr_reads, dense_reads);
+        return max_model(kernel, connectivity, precision, limits, csr_reads);
     }
-    let dense = max_model(
+    let csr = [Storage::Threadgroup, Storage::Spill];
+    let sparse = max_model_in(kernel, connectivity, precision, limits, csr_reads, &csr);
+    let dense = max_model_in(
         kernel,
         connectivity,
         precision,
         limits,
-        crate::sampler::MAX_READS,
+        dense_reads,
+        &[Storage::Dense],
     )
-    .filter(|(_, footprint)| footprint.storage == Storage::Dense);
-    match (at_cap, dense) {
+    .filter(|(shape, _)| shape.max_degree > MSA_SPARSE_MAX_DEG);
+    match (sparse, dense) {
         (Some(sparse), Some(dense)) if dense.0.nodes > sparse.0.nodes => Some(dense),
         (None, dense) => dense,
         (sparse, _) => sparse,
