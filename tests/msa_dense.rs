@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use quip_solver_core::quip_protocol::scoring::energy_milli;
 use quip_solver_core::SampleParams;
-use quip_solver_metal::capacity::Storage;
+use quip_solver_metal::capacity::{MsaLane, Storage};
 use quip_solver_metal::metal_device::MetalDevice;
 use quip_solver_metal::model_file::read_model;
 use quip_solver_metal::sampler::{
@@ -632,6 +632,64 @@ fn dense_and_sparse_unit_agree_in_distribution() {
         assert!(
             pooled.contains(&total),
             "{label}: {total} pooled ground reads outside {pooled:?}"
+        );
+    }
+
+    // The four-spin ring's colour classes would select integer acceptance.
+    // Each override forces one weighted pipeline and keeps integer coefficients.
+    for (label, tuning, pipeline) in [
+        (
+            "weighted I32",
+            Tuning {
+                msa_weighted_lane: Some(MsaLane::I32),
+                ..csr
+            },
+            "msa_weighted_i8",
+        ),
+        (
+            "weighted F32",
+            Tuning {
+                msa_weighted_lane: Some(MsaLane::F32),
+                ..csr
+            },
+            "msa_weighted_i8_f32",
+        ),
+    ] {
+        let mut total = 0;
+        let mut counts = Vec::new();
+        for seed in 0..8 {
+            let p = SampleParams {
+                num_reads: 256,
+                num_sweeps: 256,
+                sweeps_per_beta: 4,
+                beta_range: Some((0.5, 0.5)),
+                seed,
+                ..SampleParams::default()
+            };
+            let out =
+                sample_ising_tuned(&dev, &ring, &p, Kernel::Msa, tuning).expect("ring samples");
+            assert_eq!(out.storage, Storage::Threadgroup, "{label}");
+            assert_eq!(out.pipeline, pipeline, "{label}");
+            assert_eq!(out.reads.len(), 256, "{label}");
+            let ground = out
+                .reads
+                .iter()
+                .filter(|read| {
+                    let host = energy_milli(&read.spins, &ring.h, &ring.j, &ring.edges);
+                    assert_eq!(read.energy_milli, host, "{label} seed {seed}");
+                    host == -5_000
+                })
+                .count();
+            counts.push(ground);
+            total += ground;
+        }
+        assert!(
+            counts.iter().all(|count| (56..=149).contains(count)),
+            "{label}: ground reads per seed {counts:?} outside 56..=149"
+        );
+        assert!(
+            (730..=906).contains(&total),
+            "{label}: {total} pooled ground reads outside 730..=906"
         );
     }
 }

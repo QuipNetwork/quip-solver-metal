@@ -41,7 +41,7 @@ pub enum Kernel {
     Gibbs,
 }
 
-use crate::capacity::{host_limits, DeviceLimits, ModelShape, Storage};
+use crate::capacity::{host_limits, DeviceLimits, ModelShape, MsaLane, Storage};
 use crate::metal_device::PipelineId;
 use crate::representation::{
     batch_wide_i8_scale, batch_wide_unit, classify, classify_msa, Representation,
@@ -1109,8 +1109,13 @@ pub struct Tuning {
     /// it to, so tests and measurements can compare the two storages.
     pub force_sparse: bool,
     /// Runs an integer (milli) multi-spin model on the `Float32` MSA lane
-    /// instead of the integer lane.
+    /// instead of the integer lane. Applies only when [`Self::msa_weighted_lane`]
+    /// is `None`. That path stores real coefficients.
     pub msa_float_lane: bool,
+    /// Forces the sparse weighted acceptance lane. `Some` promotes a unit
+    /// model to wide integer coefficients and selects that lane. `None`
+    /// selects the lane from the colouring and the read count.
+    pub msa_weighted_lane: Option<MsaLane>,
 }
 
 /// Split a beta schedule into chunks whose dispatches each land near
@@ -1803,6 +1808,8 @@ pub(crate) struct EncodedBatch {
     packed_size: usize,
     queue: metal::CommandQueue,
     pipeline: metal::ComputePipelineState,
+    /// [`PipelineId::name`] of `pipeline`.
+    pipeline_name: &'static str,
     inputs: InputBuffers,
     out: DispatchBuffers,
     dims: BatchDims,
@@ -2481,13 +2488,13 @@ fn validate_batch_within<'a>(
     in_flight: usize,
 ) -> Result<ValidBatch<'a>, SampleError> {
     validate_batch_inner(
-        graphs, params, kernel, limits, i8, node_cap, dense, in_flight, false,
+        graphs, params, kernel, limits, i8, node_cap, dense, in_flight, false, None,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "validate_batch_within plus the test-only Float32 MSA lane switch"
+    reason = "validate_batch_within plus the test-only MSA lane switches"
 )]
 fn validate_batch_inner<'a>(
     graphs: &[&'a IsingGraph],
@@ -2499,6 +2506,7 @@ fn validate_batch_inner<'a>(
     dense: DenseMode,
     in_flight: usize,
     msa_float_lane: bool,
+    msa_weighted_lane: Option<MsaLane>,
 ) -> Result<ValidBatch<'a>, SampleError> {
     let Some(&first) = graphs.first() else {
         // Was a `debug_assert!`, which is compiled out in release — an empty
@@ -2533,8 +2541,16 @@ fn validate_batch_inner<'a>(
         )));
     }
     let mut rep = batch_representation(graphs, kernel)?;
-    if kernel == Kernel::Msa && msa_float_lane {
-        rep = Representation::Float32;
+    if kernel == Kernel::Msa {
+        if msa_weighted_lane.is_some() {
+            // A unit fixture has no wide coefficients until the override
+            // asks to run a weighted lane on it.
+            if rep == Representation::Binary {
+                rep = Representation::Wide;
+            }
+        } else if msa_float_lane {
+            rep = Representation::Float32;
+        }
     }
     let unit = rep == Representation::Binary;
     let mut dense_rows = false;
@@ -3357,6 +3373,25 @@ fn encode_batch_inner(
     )
 }
 
+/// Sparse weighted multi-spin pipeline for one storage width, row length, and
+/// acceptance lane. A spill build already walks long rows.
+fn weighted_msa_pipeline(i8: bool, dense_rows: bool, past_k: bool, f32_lane: bool) -> PipelineId {
+    match (past_k, dense_rows, i8, f32_lane) {
+        (true, _, true, false) => PipelineId::MsaWeightedI8Spill,
+        (true, _, true, true) => PipelineId::MsaWeightedI8SpillF32,
+        (true, _, false, false) => PipelineId::MsaWeightedSpill,
+        (true, _, false, true) => PipelineId::MsaWeightedSpillF32,
+        (false, true, true, false) => PipelineId::MsaWeightedI8Dense,
+        (false, true, true, true) => PipelineId::MsaWeightedI8DenseF32,
+        (false, true, false, false) => PipelineId::MsaWeightedDense,
+        (false, true, false, true) => PipelineId::MsaWeightedDenseF32,
+        (false, false, true, false) => PipelineId::MsaWeightedI8,
+        (false, false, true, true) => PipelineId::MsaWeightedI8F32,
+        (false, false, false, false) => PipelineId::MsaWeighted,
+        (false, false, false, true) => PipelineId::MsaWeightedF32,
+    }
+}
+
 /// [`encode_batch_inner`] with `wide_i8` false forcing every wide batch onto
 /// plain `int` coefficients, so tests compare the two storages, with the
 /// batch kernels' test `tuning`, and with `dense` saying whether the batch
@@ -3449,6 +3484,7 @@ fn encode_batch_storage(
         dense,
         in_flight,
         tuning.msa_float_lane,
+        tuning.msa_weighted_lane,
     )?;
     let matrix = storage == Storage::Dense;
     // A model past the SA thread-private frame runs the global build, which
@@ -3512,7 +3548,30 @@ fn encode_batch_storage(
     let seeds: Vec<u32> = problems.iter().map(|(_, p)| kernel_seed(p.seed)).collect();
     let num_betas = i32::try_from(rungs)
         .map_err(|_| SampleError::TooLarge(format!("{rungs} rungs exceed the kernel's index")))?;
-    let wide_accept = if wide {
+    // Sparse weighted MSA only. The colouring and the requested read count
+    // fix the lane for the whole dispatch. A matrix batch stays on the
+    // integer table. An explicit override wins over the class-size rule.
+    let weighted_lane = if kernel == Kernel::Msa && wide && !matrix {
+        tuning.msa_weighted_lane.unwrap_or_else(|| {
+            let counts = SelfFeedingTopology::colors_only(first, msa_four_color())
+                .colors
+                .counts;
+            crate::capacity::msa_weighted_lane(&counts, params.num_reads.max(1))
+        })
+    } else {
+        MsaLane::I32
+    };
+    let weighted_f32 = weighted_lane == MsaLane::F32;
+    // Float acceptance compares `exp(-beta * de)` with `de` in coefficient
+    // steps, so the uploaded beta carries `scale_milli / 1000`. The physical
+    // ladder still built the schedule above. Scale 1000 leaves it unchanged.
+    if weighted_f32 {
+        let scale = f64::from(wide_unit) / 1_000.0;
+        for value in &mut beta {
+            *value = (f64::from(*value) * scale) as f32;
+        }
+    }
+    let wide_accept = if wide && !weighted_f32 {
         let (index, rule) = match kernel {
             Kernel::Sa => (22, crate::wide_tables::AcceptRule::Metropolis),
             Kernel::Gibbs => (25, crate::wide_tables::AcceptRule::HeatBath),
@@ -3537,16 +3596,24 @@ fn encode_batch_storage(
     // takes the weighted spill build, on `int8_t` storage when `i8_scale` fits
     // and `int` otherwise. The default build keeps the one-chunk code alone.
     let sparse_id = match kernel {
-        Kernel::Msa if past_k && i8_scale.is_some() => PipelineId::MsaWeightedI8Spill,
-        Kernel::Msa if wide && past_k => PipelineId::MsaWeightedSpill,
+        Kernel::Msa if past_k && i8_scale.is_some() => {
+            weighted_msa_pipeline(true, dense_rows, true, weighted_f32)
+        }
+        Kernel::Msa if wide && past_k => {
+            weighted_msa_pipeline(false, dense_rows, true, weighted_f32)
+        }
         Kernel::Msa if float && past_k => PipelineId::MsaFloatSpill,
         Kernel::Sa if sa_global && i8_scale.is_some() => PipelineId::SaWideI8Global,
         Kernel::Sa if sa_global && wide => PipelineId::SaWideGlobal,
         Kernel::Sa if sa_global && float => PipelineId::SaFloatGlobal,
         Kernel::Sa if sa_global => PipelineId::SaGlobal,
         Kernel::Sa if i8_scale.is_some() => PipelineId::SaWideI8,
-        Kernel::Msa if dense_rows && i8_scale.is_some() => PipelineId::MsaWeightedI8Dense,
-        Kernel::Msa if i8_scale.is_some() => PipelineId::MsaWeightedI8,
+        Kernel::Msa if dense_rows && i8_scale.is_some() => {
+            weighted_msa_pipeline(true, true, false, weighted_f32)
+        }
+        Kernel::Msa if i8_scale.is_some() => {
+            weighted_msa_pipeline(true, false, false, weighted_f32)
+        }
         Kernel::Gibbs if gibbs_spill && i8_scale.is_some() => PipelineId::GibbsParallelWideI8Spill,
         Kernel::Gibbs if gibbs_spill && wide => PipelineId::GibbsParallelWideSpill,
         Kernel::Gibbs if gibbs_spill && float => PipelineId::GibbsParallelFloatSpill,
@@ -3556,8 +3623,10 @@ fn encode_batch_storage(
         Kernel::Sa if wide => PipelineId::SaWide,
         Kernel::Sa if float => PipelineId::SaFloat,
         Kernel::Sa => PipelineId::Sa,
-        Kernel::Msa if wide && dense_rows => PipelineId::MsaWeightedDense,
-        Kernel::Msa if wide => PipelineId::MsaWeighted,
+        Kernel::Msa if wide && dense_rows => {
+            weighted_msa_pipeline(false, true, false, weighted_f32)
+        }
+        Kernel::Msa if wide => weighted_msa_pipeline(false, false, false, weighted_f32),
         Kernel::Msa if float => PipelineId::MsaFloat,
         Kernel::Msa if unit && past_k && dense_rows => PipelineId::MsaUnitDenseSpill,
         Kernel::Msa if unit && past_k => PipelineId::MsaUnitSpill,
@@ -3576,9 +3645,9 @@ fn encode_batch_storage(
     // model. Every other dense batch, and a multi-spin batch that is not a
     // unit model, holds the narrowest matrix its coefficients fit: `int8_t`
     // storage needs no CSR rule here.
-    let (pipeline, i8_scale) = if matrix {
+    let (pipeline_id, i8_scale) = if matrix {
         let dense_i8 = dense_i8_scale;
-        let pipeline = device.pipeline(match kernel {
+        let pipeline_id = match kernel {
             Kernel::Sa if dense_i8.is_some() => PipelineId::SaMatrixWideI8,
             Kernel::Sa if wide => PipelineId::SaMatrixInt,
             Kernel::Sa if float => PipelineId::SaMatrixFloat,
@@ -3592,11 +3661,12 @@ fn encode_batch_storage(
             _ if dense_i8.is_some() => PipelineId::MsaMatrixI8,
             _ if wide => PipelineId::MsaMatrixInt,
             _ => PipelineId::MsaMatrixFloat,
-        })?;
-        (pipeline, dense_i8)
+        };
+        (pipeline_id, dense_i8)
     } else {
-        (device.pipeline(sparse_id)?, i8_scale)
+        (sparse_id, i8_scale)
     };
+    let pipeline = device.pipeline(pipeline_id)?;
     // The sparse pipeline's thread limit, read by the multi-spin width and by
     // the dense-matrix Gibbs kernel that is not wide (both keep the sparse RNG
     // streams). Every other batch never reads it, so a dense-matrix SA or
@@ -3992,6 +4062,7 @@ fn encode_batch_storage(
         packed_size,
         queue: device.queue.clone(),
         pipeline: pipeline.clone(),
+        pipeline_name: pipeline_id.name(),
         inputs,
         out,
         dims,
@@ -4232,6 +4303,8 @@ pub struct TunedRun {
     pub gpu_time_us: u64,
     /// The storage tier the anneal ran on.
     pub storage: crate::capacity::Storage,
+    /// Name of the pipeline that ran the anneal. Empty when the graph has no nodes.
+    pub pipeline: &'static str,
 }
 
 /// [`sample_ising`] with the batch kernels' test `tuning`, so tests can
@@ -4313,6 +4386,7 @@ fn run_planned(
             chunk_us: Vec::new(),
             gpu_time_us: 0,
             storage: crate::capacity::Storage::Threadgroup,
+            pipeline: "",
         });
     }
 
@@ -4353,6 +4427,7 @@ fn run_planned(
         chunk_us: batch.chunk_us(),
         gpu_time_us: batch.gpu_time_us(),
         storage: batch.storage,
+        pipeline: batch.pipeline_name,
     })
 }
 
@@ -6732,8 +6807,8 @@ mod tests {
     }
 
     /// A degree-40 weighted model with couplings in `-19..=19` units runs on
-    /// `msa_weighted_i8_dense`, and its reads equal those of the `int` dense
-    /// build.
+    /// `msa_weighted_i8_dense_f32`. Its largest colour class is at most 2, so
+    /// the lane is float. Its reads equal those of the `int` dense build.
     #[test]
     fn dense_rows_weighted_i8_matches_int() {
         let graph = weighted_unit_circulant(48, 40);
@@ -6779,11 +6854,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             msa_pipeline_name(&dev, &narrow.pipeline),
-            "msa_weighted_i8_dense"
+            "msa_weighted_i8_dense_f32"
         );
         assert_eq!(
             msa_pipeline_name(&dev, &plain.pipeline),
-            "msa_weighted_dense"
+            "msa_weighted_dense_f32"
         );
         assert!(narrow.i8_storage);
         assert!(!plain.i8_storage);

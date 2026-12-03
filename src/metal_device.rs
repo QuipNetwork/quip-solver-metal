@@ -90,6 +90,14 @@ fn float(source: &str) -> String {
     format!("{FLOAT_DEFINE}{source}")
 }
 
+/// Prepended to an integer weighted multi-spin variant that accepts with a
+/// 23-bit uniform and `exp` instead of the fixed-point table.
+const MSA_LANE_F32_DEFINE: &str = "#define QUIP_MSA_LANE_F32 1\n";
+
+fn msa_lane_f32(source: &str) -> String {
+    format!("{MSA_LANE_F32_DEFINE}{source}")
+}
+
 /// The dense-matrix SA kernel, appended to [`SA_SRC`] for its typedefs, RNG,
 /// and spin helpers; see `kernels/sa_dense.metal`.
 const SA_DENSE_SRC: &str = include_str!("../kernels/sa_dense.metal");
@@ -192,22 +200,35 @@ pub(crate) enum PipelineId {
     /// milli value divided by the batch's common divisor s) and host-built
     /// fixed-point Metropolis acceptance table at slot 25.
     MsaWeighted,
+    /// `MsaWeighted` with float acceptance on the integer field sums
+    /// (`QUIP_MSA_LANE_F32`). No acceptance table.
+    MsaWeightedF32,
     /// `MsaWeighted` for Float32 models: `float` coefficients and a
     /// per-lane `float` Metropolis test, no acceptance table.
     MsaFloat,
     /// `MsaWeighted` with `int8_t` coefficients in scale units.
     MsaWeightedI8,
+    /// `MsaWeightedI8` with float acceptance (`QUIP_MSA_LANE_F32`).
+    MsaWeightedI8F32,
     /// `MsaWeighted` for a model with a row past one chunk of
     /// `sampler::MSA_UNIT_MAX_DEG` neighbours (the `QUIP_MSA_DENSE` build).
     MsaWeightedDense,
+    /// `MsaWeightedDense` with float acceptance (`QUIP_MSA_LANE_F32`).
+    MsaWeightedDenseF32,
     /// `MsaWeightedDense` with `int8_t` coefficients in scale units.
     MsaWeightedI8Dense,
+    /// `MsaWeightedI8Dense` with float acceptance (`QUIP_MSA_LANE_F32`).
+    MsaWeightedI8DenseF32,
     /// `MsaWeightedDense` for a model of more nodes than threadgroup memory
     /// holds (the `QUIP_MSA_SPILL` build): words past `shared_spins` live in
     /// device memory.
     MsaWeightedSpill,
+    /// `MsaWeightedSpill` with float acceptance (`QUIP_MSA_LANE_F32`).
+    MsaWeightedSpillF32,
     /// `MsaWeightedSpill` with `int8_t` coefficients in scale units.
     MsaWeightedI8Spill,
+    /// `MsaWeightedI8Spill` with float acceptance (`QUIP_MSA_LANE_F32`).
+    MsaWeightedI8SpillF32,
     /// `MsaFloat` with spin words past `shared_spins` in device memory.
     MsaFloatSpill,
     /// `Msa` for a unit model with a row past one chunk of
@@ -281,7 +302,7 @@ struct Build {
 
 impl PipelineId {
     /// Every pipeline, in discriminant order.
-    pub(crate) const ALL: [Self; 52] = [
+    pub(crate) const ALL: [Self; 58] = [
         Self::Sa,
         Self::SaWide,
         Self::SaFloat,
@@ -304,12 +325,18 @@ impl PipelineId {
         Self::GibbsParallelWideI8Spill,
         Self::Msa,
         Self::MsaWeighted,
+        Self::MsaWeightedF32,
         Self::MsaFloat,
         Self::MsaWeightedI8,
+        Self::MsaWeightedI8F32,
         Self::MsaWeightedDense,
+        Self::MsaWeightedDenseF32,
         Self::MsaWeightedI8Dense,
+        Self::MsaWeightedI8DenseF32,
         Self::MsaWeightedSpill,
+        Self::MsaWeightedSpillF32,
         Self::MsaWeightedI8Spill,
+        Self::MsaWeightedI8SpillF32,
         Self::MsaFloatSpill,
         Self::MsaUnitDense,
         Self::MsaUnitSpill,
@@ -364,12 +391,18 @@ impl PipelineId {
             Self::GibbsParallelWideI8Spill => "gibbs_parallel_wide_i8_spill",
             Self::Msa => "msa",
             Self::MsaWeighted => "msa_weighted",
+            Self::MsaWeightedF32 => "msa_weighted_f32",
             Self::MsaFloat => "msa_float",
             Self::MsaWeightedI8 => "msa_weighted_i8",
+            Self::MsaWeightedI8F32 => "msa_weighted_i8_f32",
             Self::MsaWeightedDense => "msa_weighted_dense",
+            Self::MsaWeightedDenseF32 => "msa_weighted_dense_f32",
             Self::MsaWeightedI8Dense => "msa_weighted_i8_dense",
+            Self::MsaWeightedI8DenseF32 => "msa_weighted_i8_dense_f32",
             Self::MsaWeightedSpill => "msa_weighted_spill",
+            Self::MsaWeightedSpillF32 => "msa_weighted_spill_f32",
             Self::MsaWeightedI8Spill => "msa_weighted_i8_spill",
+            Self::MsaWeightedI8SpillF32 => "msa_weighted_i8_spill_f32",
             Self::MsaFloatSpill => "msa_float_spill",
             Self::MsaUnitDense => "msa_unit_dense",
             Self::MsaUnitSpill => "msa_unit_spill",
@@ -430,12 +463,22 @@ impl PipelineId {
             Self::GibbsParallelWideI8Spill => (gibbs_spill(&wide_i8(GIBBS_SRC)), GIBBS_PARALLEL),
             Self::Msa => (MSA_SRC.to_owned(), MSA),
             Self::MsaWeighted => (MSA_SRC.to_owned(), MSA_WEIGHTED),
+            Self::MsaWeightedF32 => (msa_lane_f32(MSA_SRC), MSA_WEIGHTED),
             Self::MsaFloat => (float(MSA_SRC), MSA_WEIGHTED),
             Self::MsaWeightedI8 => (wide_i8(MSA_SRC), MSA_WEIGHTED),
+            Self::MsaWeightedI8F32 => (msa_lane_f32(&wide_i8(MSA_SRC)), MSA_WEIGHTED),
             Self::MsaWeightedDense => (msa_dense(MSA_SRC), MSA_WEIGHTED),
+            Self::MsaWeightedDenseF32 => (msa_lane_f32(&msa_dense(MSA_SRC)), MSA_WEIGHTED),
             Self::MsaWeightedI8Dense => (wide_i8(&msa_dense(MSA_SRC)), MSA_WEIGHTED),
+            Self::MsaWeightedI8DenseF32 => {
+                (msa_lane_f32(&wide_i8(&msa_dense(MSA_SRC))), MSA_WEIGHTED)
+            }
             Self::MsaWeightedSpill => (msa_spill(MSA_SRC), MSA_WEIGHTED),
+            Self::MsaWeightedSpillF32 => (msa_lane_f32(&msa_spill(MSA_SRC)), MSA_WEIGHTED),
             Self::MsaWeightedI8Spill => (wide_i8(&msa_spill(MSA_SRC)), MSA_WEIGHTED),
+            Self::MsaWeightedI8SpillF32 => {
+                (msa_lane_f32(&wide_i8(&msa_spill(MSA_SRC))), MSA_WEIGHTED)
+            }
             Self::MsaFloatSpill => (float_spill(MSA_SRC), MSA_WEIGHTED),
             Self::MsaUnitDense => (msa_dense(MSA_SRC), MSA),
             Self::MsaUnitSpill => (msa_spill_only(MSA_SRC), MSA),
@@ -887,6 +930,30 @@ mod tests {
                 dev.pipeline(PipelineId::MsaWeightedI8Spill).unwrap(),
             ),
             (
+                "msa_weighted_f32",
+                dev.pipeline(PipelineId::MsaWeightedF32).unwrap(),
+            ),
+            (
+                "msa_weighted_i8_f32",
+                dev.pipeline(PipelineId::MsaWeightedI8F32).unwrap(),
+            ),
+            (
+                "msa_weighted_dense_f32",
+                dev.pipeline(PipelineId::MsaWeightedDenseF32).unwrap(),
+            ),
+            (
+                "msa_weighted_i8_dense_f32",
+                dev.pipeline(PipelineId::MsaWeightedI8DenseF32).unwrap(),
+            ),
+            (
+                "msa_weighted_spill_f32",
+                dev.pipeline(PipelineId::MsaWeightedSpillF32).unwrap(),
+            ),
+            (
+                "msa_weighted_i8_spill_f32",
+                dev.pipeline(PipelineId::MsaWeightedI8SpillF32).unwrap(),
+            ),
+            (
                 "msa_float_spill",
                 dev.pipeline(PipelineId::MsaFloatSpill).unwrap(),
             ),
@@ -1114,6 +1181,12 @@ mod tests {
             dev.pipeline(PipelineId::MsaWeightedI8Dense).unwrap(),
             dev.pipeline(PipelineId::MsaWeightedSpill).unwrap(),
             dev.pipeline(PipelineId::MsaWeightedI8Spill).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedF32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8F32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedDenseF32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8DenseF32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedSpillF32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8SpillF32).unwrap(),
             dev.pipeline(PipelineId::MsaFloatSpill).unwrap(),
             dev.pipeline(PipelineId::MsaFloat).unwrap(),
             dev.pipeline(PipelineId::MsaUnitDense).unwrap(),
@@ -1143,6 +1216,12 @@ mod tests {
             dev.pipeline(PipelineId::MsaWeightedI8Dense).unwrap(),
             dev.pipeline(PipelineId::MsaWeightedSpill).unwrap(),
             dev.pipeline(PipelineId::MsaWeightedI8Spill).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedF32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8F32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedDenseF32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8DenseF32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedSpillF32).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8SpillF32).unwrap(),
             dev.pipeline(PipelineId::MsaFloatSpill).unwrap(),
             dev.pipeline(PipelineId::MsaFloat).unwrap(),
             dev.pipeline(PipelineId::MsaUnitDense).unwrap(),

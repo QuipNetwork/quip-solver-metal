@@ -61,6 +61,13 @@ fn weighted_flat_accepts(h: u32) -> bool {
     (h >> 16) < MSA_ZERO_ACCEPT
 }
 
+/// Flat-move test of the weighted float lane. `u` is the 23-bit midpoint
+/// uniform `((h >> 9) + 0.5) / 2^23`. The cutoff 0.9375 is 61,440/65,536.
+fn weighted_f32_flat_accepts(h: u32) -> bool {
+    let u = ((h >> 9) as f32 + 0.5) / 8_388_608.0;
+    u < 0.9375
+}
+
 struct Xoshiro([u32; 4]);
 
 impl Xoshiro {
@@ -383,6 +390,8 @@ pub(crate) fn reference_msa(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capacity::MsaLane;
+    use crate::sampler::{energy_milli, sample_ising_tuned, Tuning};
 
     fn quarter_model() -> IsingGraph {
         let n = 12;
@@ -469,6 +478,11 @@ mod tests {
     fn wide_msa_runs_16384_rungs() {
         assert!(weighted_flat_accepts(0xEFFF_FFFF));
         assert!(!weighted_flat_accepts(0xF000_0000));
+        // The two hash words sit on opposite sides of the 23-bit flat cutoff.
+        assert_eq!(0xEFFF_FFFFu32 >> 9, 7_864_319);
+        assert_eq!(0xF000_0000u32 >> 9, 7_864_320);
+        assert!(weighted_f32_flat_accepts(0xEFFF_FFFF));
+        assert!(!weighted_f32_flat_accepts(0xF000_0000));
         if MetalDevice::device_count() == 0 {
             return;
         }
@@ -490,23 +504,59 @@ mod tests {
                     .max_total_threads_per_threadgroup() as usize,
             )
             .max(1);
-        let got: Vec<Vec<i8>> = sample_ising(&dev, &ring, &ring_params, Kernel::Msa)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.spins)
-            .collect();
+        let force_i32 = Tuning {
+            msa_weighted_lane: Some(MsaLane::I32),
+            ..Tuning::default()
+        };
+        let i32_run =
+            sample_ising_tuned(&dev, &ring, &ring_params, Kernel::Msa, force_i32).unwrap();
+        assert_eq!(i32_run.pipeline, "msa_weighted_i8");
+        let got: Vec<Vec<i8>> = i32_run.reads.iter().map(|r| r.spins.clone()).collect();
         let want = reference_msa(&ring, &ring_params, group);
         assert_eq!(
             got, want,
             "weighted I32 decisions differ from the flat-move reference"
         );
+        for read in &i32_run.reads {
+            assert_eq!(
+                read.energy_milli,
+                energy_milli(&read.spins, &ring.h, &ring.j, &ring.edges)
+            );
+        }
         let at_ground = got
             .iter()
-            .filter(|spins| {
-                crate::sampler::energy_milli(spins, &ring.h, &ring.j, &ring.edges) == -3_000
-            })
+            .filter(|spins| energy_milli(spins, &ring.h, &ring.j, &ring.edges) == -3_000)
             .count();
         assert!(at_ground >= 48, "{at_ground}/64 reads at -3000 milli");
+        // An even ring of 12 has colour classes of 6. At 64 reads that product
+        // is above 4, so automatic mode is the integer lane.
+        let auto =
+            sample_ising_tuned(&dev, &ring, &ring_params, Kernel::Msa, Tuning::default()).unwrap();
+        assert_eq!(auto.pipeline, i32_run.pipeline);
+        assert_eq!(
+            auto.reads
+                .iter()
+                .map(|read| &read.spins)
+                .collect::<Vec<_>>(),
+            i32_run
+                .reads
+                .iter()
+                .map(|read| &read.spins)
+                .collect::<Vec<_>>()
+        );
+        let force_f32 = Tuning {
+            msa_weighted_lane: Some(MsaLane::F32),
+            ..Tuning::default()
+        };
+        let f32_run =
+            sample_ising_tuned(&dev, &ring, &ring_params, Kernel::Msa, force_f32).unwrap();
+        assert_eq!(f32_run.pipeline, "msa_weighted_i8_f32");
+        for read in &f32_run.reads {
+            assert_eq!(
+                read.energy_milli,
+                energy_milli(&read.spins, &ring.h, &ring.j, &ring.edges)
+            );
+        }
         let n = 64;
         let edges: Vec<(usize, usize)> = (0..n).map(|v| (v, (v + 1) % n)).collect();
         // Include a 0.127 coupler so gcd is 1 milli (plain `msa_weighted` path).
@@ -529,11 +579,16 @@ mod tests {
             beta_range: Some((0.1, 4.0)),
             ..Default::default()
         };
-        let got: Vec<Vec<i8>> = sample_ising(&dev, &graph, &p, Kernel::Msa)
-            .expect("16384-rung weighted MSA must succeed")
-            .into_iter()
-            .map(|r| r.spins)
-            .collect();
+        let forced = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, force_i32)
+            .expect("16384-rung weighted MSA must succeed");
+        assert_eq!(forced.pipeline, "msa_weighted");
+        for read in &forced.reads {
+            assert_eq!(
+                read.energy_milli,
+                energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
+            );
+        }
+        let got: Vec<Vec<i8>> = forced.reads.iter().map(|r| r.spins.clone()).collect();
         let group = crate::sampler::MSA_THREADS
             .min(
                 dev.pipeline(crate::metal_device::PipelineId::MsaWeighted)

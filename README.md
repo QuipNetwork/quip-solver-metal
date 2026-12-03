@@ -298,6 +298,13 @@ divisor and a local field of at most 268,435,000 of those units. The CSR
 degree must be at most 20. The miner rejects any other model as over capacity
 so the coordinator routes it elsewhere.
 
+The sparse weighted kernel selects its acceptance arithmetic from the coloring
+and the read count. It uses float acceptance when the largest color class
+times the logical word count is 4 or less. It uses integer acceptance when
+that product is greater than 4. Float acceptance keeps the integer coefficients
+and compares a 23-bit uniform with the exponential of the energy change.
+The direct Float32 path stores real coefficients and stays separate.
+
 The 2026-09-15 runs used Apple M4 Max with 40 GPU cores and
 `tests/fixtures/advantage2-system1.edges`, the Advantage2 System 1 working
 graph. The fixture has 4577 nodes, 41515 edges, and eight greedy classes.

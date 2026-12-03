@@ -32,8 +32,8 @@
 //! correct one without touching the routing.
 
 use crate::sampler::{
-    max_storage_reads, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES, MSA_SPARSE_MAX_DEG,
-    MSA_THREADS, MSA_UNIT_MAX_DEG, SIMD_WIDTH,
+    max_storage_reads, msa_words, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES,
+    MSA_SPARSE_MAX_DEG, MSA_THREADS, MSA_UNIT_MAX_DEG, SIMD_WIDTH,
 };
 use crate::streaming::{batch_size_for_reads, STREAM_IN_FLIGHT};
 use quip_solver_core::IsingGraph;
@@ -1400,6 +1400,43 @@ pub fn advertised_nodes_for(
     }
 }
 
+/// Acceptance arithmetic for sparse weighted multi-spin.
+///
+/// [`MsaLane::F32`] keeps integer coefficients and compares a 23-bit uniform
+/// with the exponential of the energy change. [`MsaLane::I32`] uses the
+/// fixed-point acceptance table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsaLane {
+    /// Integer table acceptance.
+    I32,
+    /// Float exponential acceptance on integer field sums.
+    F32,
+}
+
+/// Largest colour class times logical words at or below which sparse weighted
+/// multi-spin uses float acceptance. CUDA's `MSA_THREADS_PER_NONCE / MSA_LANES`.
+const MSA_F32_LANE_LIMIT: usize = 4;
+
+/// Weighted acceptance lane for a colouring and a read count.
+///
+/// `counts` is `topology.colors.counts`. The largest class times
+/// [`msa_words`] selects [`MsaLane::F32`] at or below [`MSA_F32_LANE_LIMIT`].
+/// A negative count is not a class size.
+#[must_use]
+pub fn msa_weighted_lane(counts: &[i32], reads: usize) -> MsaLane {
+    let largest = counts
+        .iter()
+        .copied()
+        .max()
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or(0);
+    if largest.saturating_mul(msa_words(reads)) <= MSA_F32_LANE_LIMIT {
+        MsaLane::F32
+    } else {
+        MsaLane::I32
+    }
+}
+
 /// Saturating sum of buffer sizes.
 fn sum(sizes: &[usize]) -> usize {
     sizes.iter().fold(0, |total, &b| total.saturating_add(b))
@@ -2533,5 +2570,28 @@ mod tests {
             );
             assert_eq!(advertised_couplers(kernel, &tiny), 0);
         }
+    }
+
+    #[test]
+    fn weighted_lane_follows_class_size_and_reads() {
+        let f32_cases = [(0, 64), (1, 64), (4, 64), (2, 128), (1, 256), (4, 8)];
+        let i32_cases = [(5, 64), (3, 128), (3, 65), (1, 1024)];
+        for (class, reads) in f32_cases {
+            assert_eq!(
+                msa_weighted_lane(&[class], reads),
+                MsaLane::F32,
+                "class {class} reads {reads}"
+            );
+        }
+        for (class, reads) in i32_cases {
+            assert_eq!(
+                msa_weighted_lane(&[class], reads),
+                MsaLane::I32,
+                "class {class} reads {reads}"
+            );
+        }
+        // The largest class decides, not the first entry.
+        assert_eq!(msa_weighted_lane(&[1, 5], 64), MsaLane::I32);
+        assert_eq!(msa_weighted_lane(&[1, 4], 64), MsaLane::F32);
     }
 }

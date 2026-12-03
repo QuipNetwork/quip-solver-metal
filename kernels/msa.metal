@@ -45,6 +45,12 @@ using namespace metal;
 // the one-chunk code. In the QUIP_MSA_DENSE build, which the host selects for
 // a model with a denser row, such a row takes `weighted_accept_dense`, which
 // walks it with `weighted_lane_fields` (after quip-solver-cuda 1ac73d5).
+// The QUIP_MSA_LANE_F32 build keeps those integer coefficients and sums and
+// still visits every node. It draws the same `lane_hash`. A lane accepts when
+// its 23-bit midpoint uniform `((h >> 9) + 0.5) / 8388608` is below
+// `exp(-beta * de)`, where `de` is `2 * g` in coefficient steps and the
+// schedule beta is already `beta * scale_milli / 1000`. A flat move accepts
+// `u < 0.9375`. The host sends no acceptance table on that build.
 // The QUIP_FLOAT build of `msa_anneal_weighted` (the float lane, after
 // quip-solver-cuda's QUIP_MSA_COEF_F32 lane) reads `float` coefficients,
 // sums each lane's local field in `float`, and walks every CSR row with
@@ -353,11 +359,13 @@ struct WeightedCouplings {
 typedef float weighted_coef_t;
 typedef float weighted_field_t;
 #else
-// One model per word with `int` couplings and fields in scale units, plus the
-// batch's fixed -ln(u) acceptance table (NEGLOG_LEN entries) and the
-// problem's own (beta_fixed, cut) per rung, which follow the table in the
-// same buffer. Metropolis accepts when
-// de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]).
+// One model per word with `int` couplings and fields in scale units. The
+// integer lane also carries the batch's fixed -ln(u) acceptance table
+// (NEGLOG_LEN entries) and the problem's own (beta_fixed, cut) per rung,
+// which follow the table in the same buffer. Metropolis accepts when
+// de < 0, or de == 0 and k < MSA_ZERO_ACCEPT, or
+// de <= cut && long(de) * beta_fixed < table[k]. QUIP_MSA_LANE_F32 keeps the
+// integer coefficients and omits the table.
 #ifdef QUIP_WIDE_I8
 // The QUIP_WIDE_I8 build holds `h` and `J` as `int8_t` in scale units and
 // widens them to `int` on every read, so the fields and the acceptance test
@@ -365,8 +373,10 @@ typedef float weighted_field_t;
 struct WeightedCouplings {
     device const int8_t* j;
     device const int8_t* h;
+#ifndef QUIP_MSA_LANE_F32
     device const long* wide_accept;
     device const long* rungs;   // this problem's (beta_fixed, cut) pairs
+#endif
     inline int field(int var) const { return int(h[var]); }
     inline int coupling(int p) const { return int(j[p]); }
     inline bool visits_every_node() const { return true; }
@@ -377,8 +387,10 @@ typedef int weighted_field_t;
 struct WeightedCouplings {
     device const int* j;
     device const int* h;
+#ifndef QUIP_MSA_LANE_F32
     device const long* wide_accept;
     device const long* rungs;   // this problem's (beta_fixed, cut) pairs
+#endif
     inline int field(int var) const { return h[var]; }
     inline int coupling(int p) const { return j[p]; }
     inline bool visits_every_node() const { return true; }
@@ -779,6 +791,26 @@ inline uint msa_draw_base(uint word_seed, int rung, int sweep, int spin) {
         ^ (uint(spin) * 0xc2b2ae35u);
 }
 
+#ifdef QUIP_MSA_LANE_F32
+// 23-bit midpoint uniform. Division by 2^23 is exact in float, and 0.9375
+// is 61440/65536, so index 7,864,319 accepts a flat move and 7,864,320 rejects.
+inline float lane_uniform_23(uint h) {
+    return (float(h >> 9) + 0.5f) / 8388608.0f;
+}
+
+// `beta` is the schedule value, already scaled by scale_milli/1000. `de` is
+// the uphill cost in coefficient steps.
+inline bool weighted_f32_accept(int de, float beta, uint h) {
+    float u = lane_uniform_23(h);
+    if (de < 0) {
+        return true;
+    }
+    if (de == 0) {
+        return u < 0.9375f;
+    }
+    return u < precise::exp(-beta * float(de));
+}
+#else
 // Accept de < 0. A flat move accepts when k < MSA_ZERO_ACCEPT. A positive
 // cost keeps the fixed-point Metropolis test. k = h >> 16 is the I32 table
 // index. cut keeps long(de) * beta_fixed inside the table's range
@@ -793,6 +825,7 @@ inline bool weighted_metropolis(int de, long beta_fixed, int cut, device const l
     }
     return de <= cut && long(de) * beta_fixed < table[k];
 }
+#endif
 
 // `flip_mask` for a row denser than MSA_ROW_CHUNK: the same fields and
 // threshold test as the one-chunk code. Integer sums are exact in any order,
@@ -808,29 +841,40 @@ inline uint weighted_accept_dense(
     WeightedCouplings couplings,
     device const int* my_csr_col_ind,
     Spins state,
-    int var, int pstart, int pend, int beta_idx,
+    int var, int pstart, int pend,
+#ifdef QUIP_MSA_LANE_F32
+    float beta,
+#else
+    int beta_idx,
+#endif
     uint word_seed, int rung, int sweep
 ) {
     uint bi = state.get(var);
     uint draw_base = msa_draw_base(word_seed, rung, sweep, var);
+#ifndef QUIP_MSA_LANE_F32
     ulong rung_off = ulong(beta_idx) * 2ul;
     long beta_fixed = couplings.rungs[rung_off];
     int cut = int(couplings.rungs[rung_off + 1ul]);
+#endif
 
     int field[MSA_LANES];
     weighted_lane_fields(field, couplings, my_csr_col_ind, state, var, pstart, pend);
     uint accept = 0u;
     for (int lane = 0; lane < MSA_LANES; ++lane) {
         int de = ((bi >> uint(lane)) & 1u) ? 2 * field[lane] : -2 * field[lane];
+#ifdef QUIP_MSA_LANE_F32
+        bool ok = weighted_f32_accept(de, beta, lane_hash(draw_base, lane));
+#else
         bool ok = weighted_metropolis(de, beta_fixed, cut, couplings.wide_accept,
             lane_hash(draw_base, lane));
+#endif
         accept |= uint(ok) << uint(lane);
     }
     return accept;
 }
 
 // The weighted overload sums each lane's local field in scale units and flips where
-// `de = -2 s field` passes `weighted_metropolis`. The draw is
+// `de = -2 s field` passes the lane's acceptance test. The draw is
 // `lane_hash(msa_draw_base(word_seed, rung, sweep, var), lane)`, so it does
 // not depend on the thread, the colour-class size, or the chunk. The host
 // bounds each field by WIDE_MAX_FIELD, so `2 * field` stays inside `int`.
@@ -847,8 +891,13 @@ inline uint flip_mask(
     int pend = my_csr_row_ptr[var + 1];
 #ifdef QUIP_MSA_DENSE
     if (pend - pstart > MSA_ROW_CHUNK) {
+#ifdef QUIP_MSA_LANE_F32
+        return weighted_accept_dense(couplings, my_csr_col_ind, state,
+                                     var, pstart, pend, two_beta * 0.5f, word_seed, rung, sweep);
+#else
         return weighted_accept_dense(couplings, my_csr_col_ind, state,
                                      var, pstart, pend, beta_idx, word_seed, rung, sweep);
+#endif
     }
 #endif
     int h = couplings.field(var);
@@ -865,9 +914,13 @@ inline uint flip_mask(
     uint bi = state.get(var);
 
     uint draw_base = msa_draw_base(word_seed, rung, sweep, var);
+#ifdef QUIP_MSA_LANE_F32
+    float beta = two_beta * 0.5f;
+#else
     ulong rung_off = ulong(beta_idx) * 2ul;
     long beta_fixed = couplings.rungs[rung_off];
     int cut = int(couplings.rungs[rung_off + 1ul]);
+#endif
 
     uint accept = 0u;
     for (int lane = 0; lane < MSA_LANES; ++lane) {
@@ -878,8 +931,12 @@ inline uint flip_mask(
             field += ((sw[q] >> uint(lane)) & 1u) ? -jj[q] : jj[q];
         }
         int de = ((bi >> uint(lane)) & 1u) ? 2 * field : -2 * field;
+#ifdef QUIP_MSA_LANE_F32
+        bool ok = weighted_f32_accept(de, beta, lane_hash(draw_base, lane));
+#else
         bool ok = weighted_metropolis(de, beta_fixed, cut, couplings.wide_accept,
             lane_hash(draw_base, lane));
+#endif
         accept |= uint(ok) << uint(lane);
     }
     return accept;
@@ -1188,6 +1245,7 @@ kernel void msa_anneal(
 // and buffer 25 the fixed -ln(u) table plus (beta_fixed, cut) per problem
 // and rung. Buffer 9 holds num_betas betas per problem.
 // The QUIP_FLOAT build reads `float` coefficients and binds no buffer 25.
+// The QUIP_MSA_LANE_F32 build keeps integer coefficients and binds no buffer 25.
 // Energies are left to the host.
 kernel void msa_anneal_weighted(
     device const int* csr_row_ptr [[buffer(0)]],
@@ -1223,7 +1281,7 @@ kernel void msa_anneal_weighted(
     constant int& beta_count [[buffer(22)]],
     device uint* persistent_state [[buffer(23)]],
     device uint* persistent_rng [[buffer(24)]],
-#ifndef QUIP_FLOAT
+#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_LANE_F32)
     device const long* wide_accept [[buffer(25)]],
 #endif
     constant int& shared_spins [[buffer(26)]],             // K, read by the QUIP_MSA_SPILL build
@@ -1250,7 +1308,7 @@ kernel void msa_anneal_weighted(
     uint base_seed = seeds[problem_id];
     uint word_seed = (base_seed ? base_seed : 1u) ^ (w * 2654435761u);
     uint init_seed = word_seed ^ (tid * 2246822519u);
-#ifdef QUIP_FLOAT
+#if defined(QUIP_FLOAT) || defined(QUIP_MSA_LANE_F32)
     WeightedCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
                                 &csr_h_vals[problem_id * uint(N)]};
 #else
