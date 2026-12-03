@@ -1449,11 +1449,41 @@ impl FallbackBatch for sampler::EncodedBatch {
     }
 }
 
+/// The command queue and stall watchdog of the fallback batch path. The
+/// queue is separate from the device queue the slot pools use, so a wedged
+/// fallback buffer never sits ahead of a slot dispatch.
+struct FallbackLane {
+    device: metal::Device,
+    queue: metal::CommandQueue,
+    stall: StallPolicy,
+}
+
+impl FallbackLane {
+    fn new(device: &metal::Device, stall: StallPolicy) -> Self {
+        Self {
+            device: device.clone(),
+            queue: device.new_command_queue(),
+            stall,
+        }
+    }
+
+    /// Encode `job` as a one-problem batch on this lane's queue.
+    fn encode(
+        &self,
+        device: &MetalDevice,
+        job: &StreamJob,
+    ) -> Result<sampler::EncodedBatch, SampleError> {
+        let mut batch = sampler::encode_batch(device, &[&job.graph], &job.params, Kernel::Msa, 1)?;
+        batch.set_queue(&self.queue);
+        Ok(batch)
+    }
+}
+
 /// Run one job on the batch path. `reserved_bytes` covers the slot pools and
 /// screen banks. Add the free-list bytes before admission.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the runner's device services and the stall watchdog"
+    reason = "the runner's device services and the fallback lane"
 )]
 fn run_fallback(
     device: &MetalDevice,
@@ -1463,20 +1493,21 @@ fn run_fallback(
     out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
-    stall: StallPolicy,
+    lane: &mut FallbackLane,
 ) -> Result<(), SampleError> {
     let batch = admit_batch(
         &job,
         reserved_bytes.saturating_add(device.buffer_pool.allocated_bytes()),
         sampler::host_device_limits().usable_bytes(),
     )
-    .and_then(|()| sampler::encode_batch(device, &[&job.graph], &job.params, Kernel::Msa, 1));
-    finish_fallback(batch, job, origin, out, gov, cancel, stall)
+    .and_then(|()| lane.encode(device, &job));
+    finish_fallback(batch, job, origin, out, gov, cancel, lane)
 }
 
 /// Run an encoded fallback batch chunk by chunk and answer its job. A chunk
 /// that does not retire within the stall watchdog's cutoff refuses the job
-/// as `DeviceBusy` and leaves the batch on the GPU.
+/// as `DeviceBusy` and leaves the batch on the GPU. The lane then moves to a
+/// new queue, so later fallback batches do not wait behind it.
 fn finish_fallback<B: FallbackBatch>(
     batch: Result<B, SampleError>,
     job: StreamJob,
@@ -1484,14 +1515,13 @@ fn finish_fallback<B: FallbackBatch>(
     out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
-    stall: StallPolicy,
+    lane: &mut FallbackLane,
 ) -> Result<(), SampleError> {
     let mut device_access_time_us = 0;
     let mut stalled = None;
     let result = (|| {
         let mut batch = batch?;
-        let mut watchdog = Watchdog::new(stall);
-        watchdog.start();
+        let mut watchdog = Watchdog::new(lane.stall);
         let total_sweeps = crate::streaming::total_sweeps(&job.params);
         for _ in 0..batch.chunk_count() {
             if out.is_closed() || abandoned(cancel, &job, &origin) {
@@ -1501,8 +1531,15 @@ fn finish_fallback<B: FallbackBatch>(
             if !batch.commit_next(|| out.is_closed() || abandoned(cancel, &job, &origin)) {
                 break;
             }
+            // Each chunk gets the whole cutoff from its commit, so a yield
+            // gate pause never counts toward it.
+            watchdog.start();
             if let Err(waited) = watchdog.wait_retired(&batch, total_sweeps) {
                 stalled = Some(waited);
+                // The chunks that completed still occupied the device.
+                device_access_time_us = batch.gpu_time_us();
+                gov.record_gpu_busy_us(device_access_time_us);
+                lane.queue = lane.device.new_command_queue();
                 return Ok(Vec::new());
             }
         }
@@ -1652,7 +1689,7 @@ fn admit_unit(
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
     window: &mut Instant,
-    stall: StallPolicy,
+    lane: &mut FallbackLane,
 ) -> UnitAdmission {
     let empty = pools
         .as_ref()
@@ -1695,7 +1732,7 @@ fn admit_unit(
                     .fold(screen_bytes, usize::saturating_add)
             });
             let started = Instant::now();
-            let result = run_fallback(device, job, origin, reserved, out, gov, cancel, stall);
+            let result = run_fallback(device, job, origin, reserved, out, gov, cancel, lane);
             // Fallback time belongs to the governor, not cascade load.
             *window += started.elapsed();
             if let Err(error) = result {
@@ -1869,6 +1906,7 @@ pub(crate) fn run(
     cancel: &CancelToken,
     stall: StallPolicy,
 ) {
+    let mut lane = FallbackLane::new(&device.device, stall);
     let mut config = *settings.lock().unwrap_or_else(|p| p.into_inner());
     let mut controller = store
         .lock()
@@ -1989,7 +2027,7 @@ pub(crate) fn run(
                     gov,
                     cancel,
                     &mut window,
-                    stall,
+                    &mut lane,
                 ) {
                     UnitAdmission::Done => {}
                     UnitAdmission::Held(prepared) => {
@@ -2191,7 +2229,7 @@ pub(crate) fn run(
                 gov,
                 cancel,
                 &mut window,
-                stall,
+                &mut lane,
             ) {
                 UnitAdmission::Done => {}
                 UnitAdmission::Held(prepared) => {
@@ -4627,70 +4665,140 @@ mod tests {
         ));
     }
 
+    /// A one-chunk fallback batch that retires after `retire_after` status
+    /// checks, or never.
+    struct FakeFallback {
+        polls: std::cell::Cell<usize>,
+        retire_after: Option<usize>,
+    }
+
+    impl FakeFallback {
+        fn new(retire_after: Option<usize>) -> Self {
+            Self {
+                polls: std::cell::Cell::new(0),
+                retire_after,
+            }
+        }
+    }
+
+    impl Pending for FakeFallback {
+        fn retired(&self) -> bool {
+            self.polls.set(self.polls.get() + 1);
+            self.retire_after
+                .is_some_and(|after| self.polls.get() > after)
+        }
+        fn gpu_time_us(&self) -> u64 {
+            0
+        }
+    }
+
+    impl Chunked for FakeFallback {
+        fn chunk_count(&self) -> usize {
+            1
+        }
+        fn commit_next(&mut self, _cancelled: impl FnMut() -> bool) -> bool {
+            true
+        }
+    }
+
+    impl FallbackBatch for FakeFallback {
+        fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus> {
+            None
+        }
+        fn harvest(&self, _graph: &IsingGraph) -> Result<Vec<SamplerResult>, SampleError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Never throttles, or always does: an always-throttled yield gate
+    /// pauses for `THROTTLE_MAX_PAUSE` before each commit.
+    struct FallbackGovernor {
+        throttled: bool,
+    }
+
+    impl GpuGovernor for FallbackGovernor {
+        fn should_throttle(&self) -> bool {
+            self.throttled
+        }
+        fn budget_scale(&self) -> f64 {
+            1.0
+        }
+        fn record_gpu_busy_us(&self, _: u64) {}
+    }
+
+    fn fast_stall() -> StallPolicy {
+        StallPolicy {
+            secs_per_sweep: 0.0004,
+            floor_secs: Some(0.05),
+        }
+    }
+
     /// A fallback batch whose chunk never retires refuses its job as
-    /// `DeviceBusy` once the stall watchdog's cutoff passes.
+    /// `DeviceBusy` once the stall watchdog's cutoff passes, and the next
+    /// fallback batch runs on a new queue, apart from the slot queue.
     #[test]
     fn fallback_rejects_a_wedged_batch_as_busy() {
-        struct Wedged;
-        impl Pending for Wedged {
-            fn retired(&self) -> bool {
-                false
-            }
-            fn gpu_time_us(&self) -> u64 {
-                0
-            }
+        if MetalDevice::device_count() == 0 {
+            return;
         }
-        impl Chunked for Wedged {
-            fn chunk_count(&self) -> usize {
-                1
-            }
-            fn commit_next(&mut self, _cancelled: impl FnMut() -> bool) -> bool {
-                true
-            }
-        }
-        impl FallbackBatch for Wedged {
-            fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus> {
-                None
-            }
-            fn harvest(&self, _graph: &IsingGraph) -> Result<Vec<SamplerResult>, SampleError> {
-                Err(SampleError::Driver("a wedged batch has no reads".into()))
-            }
-        }
-        struct Governor;
-        impl GpuGovernor for Governor {
-            fn should_throttle(&self) -> bool {
-                false
-            }
-            fn budget_scale(&self) -> f64 {
-                1.0
-            }
-            fn record_gpu_busy_us(&self, _: u64) {}
-        }
+        let device = MetalDevice::open(0).unwrap();
+        let lane = FallbackLane::new(&device.device, fast_stall());
+        // Kept alive so a new queue cannot reuse its address.
+        let wedged_queue = lane.queue.clone();
+        assert!(!std::ptr::eq(&*wedged_queue, &*device.queue));
         let (out, mut replies) = tokio::sync::mpsc::channel(1);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let input = job(0, 1);
         std::thread::spawn(move || {
-            let stall = StallPolicy {
-                secs_per_sweep: 0.0004,
-                floor_secs: Some(0.05),
-            };
+            let mut lane = lane;
             let result = finish_fallback(
-                Ok(Wedged),
+                Ok(FakeFallback::new(None)),
                 input,
                 Origin::Stream,
                 &out,
-                &Governor,
+                &FallbackGovernor { throttled: false },
                 &CancelToken::default(),
-                stall,
+                &mut lane,
             );
-            let _ = done_tx.send(result.is_ok());
+            let _ = done_tx.send((result.is_ok(), lane));
         });
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+        let (ok, lane) = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(ok);
         let reply = replies.try_recv().unwrap();
         assert!(matches!(
             reply.outcome,
             StreamOutcome::Completed(Err(quip_solver_core::SampleError::DeviceBusy))
         ));
+        assert!(!std::ptr::eq(&*lane.queue, &*wedged_queue));
+        assert!(!std::ptr::eq(&*lane.queue, &*device.queue));
+        let next = lane.encode(&device, &job(1, 1)).unwrap();
+        assert!(std::ptr::eq(next.queue(), &*lane.queue));
+    }
+
+    /// A governor pause longer than the floor before a healthy chunk does not
+    /// count toward the cutoff: the chunk's reads are answered.
+    #[test]
+    fn fallback_pause_before_commit_does_not_trip_the_watchdog() {
+        if MetalDevice::device_count() == 0 {
+            return;
+        }
+        let device = MetalDevice::open(0).unwrap();
+        let mut lane = FallbackLane::new(&device.device, fast_stall());
+        let (out, mut replies) = tokio::sync::mpsc::channel(1);
+        let started = Instant::now();
+        finish_fallback(
+            Ok(FakeFallback::new(Some(1))),
+            job(0, 1),
+            Origin::Stream,
+            &out,
+            &FallbackGovernor { throttled: true },
+            &CancelToken::default(),
+            &mut lane,
+        )
+        .unwrap();
+        assert!(started.elapsed() > Duration::from_secs_f64(0.05));
+        let reply = replies.try_recv().unwrap();
+        assert!(matches!(reply.outcome, StreamOutcome::Completed(Ok(_))));
     }
 
     #[test]
@@ -4719,7 +4827,7 @@ mod tests {
             &out,
             &Governor,
             &CancelToken::default(),
-            StallPolicy::default(),
+            &mut FallbackLane::new(&device.device, StallPolicy::default()),
         )
         .unwrap();
         let reply = replies.try_recv().unwrap();

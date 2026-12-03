@@ -1861,6 +1861,12 @@ impl EncodedBatch {
         self.queue = queue.clone();
     }
 
+    /// The queue the batch commits its chunks on.
+    #[cfg(test)]
+    pub(crate) fn queue(&self) -> &metal::CommandQueueRef {
+        &self.queue
+    }
+
     /// Block until the last chunk retires. Earlier chunks are ordered ahead of
     /// it on the same queue, so waiting on the tail waits for all of them.
     pub(crate) fn wait_until_completed(&self) {
