@@ -718,6 +718,10 @@ fn common_shared(shape: &ModelShape) -> Vec<usize> {
     vec![shape.nodes.saturating_mul(4)]
 }
 
+/// Bytes of one model's kernel seed in the batch's seed buffer
+/// (`encode_batch`): one `u32` per problem.
+const SEED_BYTES: usize = 4;
+
 /// The `f32` beta ladder of one model (`encode_batch`).
 fn beta_ladder_bytes(shape: &ModelShape) -> usize {
     shape.betas.saturating_mul(BETA_BYTES)
@@ -788,7 +792,7 @@ fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     let csr = csr_buffers(shape);
     let mut per_instance = Vec::new();
     per_instance.extend(output_buffers(shape));
-    per_instance.push(beta_ladder_bytes(shape));
+    per_instance.extend([beta_ladder_bytes(shape), SEED_BYTES]);
     let mut shared = common_shared(shape);
     if kernel == Kernel::Msa {
         // Charge the full sparse coupling bytes even if the pool reuses a
@@ -835,7 +839,7 @@ fn dense_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
         dense.nodes.saturating_mul(dense.precision.coef_bytes()),
     ];
     per_instance.extend(output_buffers(&dense));
-    per_instance.push(beta_ladder_bytes(&dense));
+    per_instance.extend([beta_ladder_bytes(&dense), SEED_BYTES]);
     per_instance.extend(persistent_buffers(kernel, &dense));
     let mut shared = common_shared(&dense);
     if kernel != Kernel::Sa {
@@ -1407,8 +1411,8 @@ mod tests {
                 "{kernel:?}"
             );
         }
-        // The footprint charges each model's rungs, and a wide batch's
-        // table once.
+        // The footprint charges each model's rungs and its one `u32` seed,
+        // and a wide batch's table once.
         for (precision, per_rung, table) in [
             (Precision::Binary, 4, 0),
             (Precision::Float32, 4, 0),
@@ -1426,6 +1430,34 @@ mod tests {
                 ..shape
             };
             for kernel in KERNELS {
+                // Every per-model buffer of each tier: its storage, outputs,
+                // carry-over, 64 rungs, and the 4-byte seed.
+                let csr = csr_buffers(&shape);
+                let csr_per_model = if kernel == Kernel::Msa {
+                    sum(&csr[2..])
+                } else {
+                    sum(&csr)
+                };
+                let common = sum(&output_buffers(&shape))
+                    + sum(&persistent_buffers(kernel, &shape))
+                    + 64 * per_rung
+                    + 4;
+                let threadgroup = threadgroup_sizes(kernel, &shape).per_instance_total();
+                assert_eq!(
+                    threadgroup,
+                    csr_per_model + common,
+                    "{precision:?} {kernel:?}"
+                );
+                assert_eq!(
+                    spill_sizes(kernel, &shape).per_instance_total(),
+                    threadgroup,
+                    "{precision:?} {kernel:?}"
+                );
+                assert_eq!(
+                    dense_sizes(kernel, &shape).per_instance_total(),
+                    precision.dense_bytes(1_000) + 1_000 * precision.coef_bytes() + common,
+                    "{precision:?} {kernel:?}"
+                );
                 let base = runnable_footprint(kernel, &shape, &ROOMY).unwrap();
                 let more = runnable_footprint(kernel, &longer, &ROOMY).unwrap();
                 let plain = runnable_footprint(kernel, &ordinary, &ROOMY).unwrap();
