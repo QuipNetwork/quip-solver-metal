@@ -77,6 +77,16 @@ pub enum MsaPath {
 }
 
 impl MsaPath {
+    const fn cli_name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::WeightedI32 => "weighted-i32",
+            Self::WeightedF32 => "weighted-f32",
+            Self::F32 => "f32",
+            Self::Dense => "dense",
+        }
+    }
+
     fn tuning(self, shared_spins_cap: Option<usize>) -> Tuning {
         let mut tuning = Tuning {
             shared_spins_cap,
@@ -84,12 +94,81 @@ impl MsaPath {
         };
         match self {
             Self::Auto => {}
-            Self::WeightedI32 => tuning.msa_weighted_lane = Some(MsaLane::I32),
-            Self::WeightedF32 => tuning.msa_weighted_lane = Some(MsaLane::F32),
+            Self::WeightedI32 => {
+                tuning.msa_weighted_lane = Some(MsaLane::I32);
+                tuning.force_sparse = true;
+            }
+            Self::WeightedF32 => {
+                tuning.msa_weighted_lane = Some(MsaLane::F32);
+                tuning.force_sparse = true;
+            }
             Self::F32 => tuning.msa_float_lane = true,
             Self::Dense => tuning.force_dense = true,
         }
         tuning
+    }
+
+    /// Refuse an incompatible forced `--msa-path` before opening output or
+    /// running the GPU.
+    fn check_compatible(self, graph: &IsingGraph) -> Result<(), BenchError> {
+        match self {
+            Self::Auto | Self::F32 => Ok(()),
+            Self::WeightedI32 | Self::WeightedF32 => {
+                let name = self.cli_name();
+                let rep = crate::sampler::kernel_representation(graph, Kernel::Msa)
+                    .map_err(BenchError::Args)?;
+                if rep == crate::representation::Representation::Float32 {
+                    return Err(BenchError::Args(format!(
+                        "--msa-path {name} requires exact milli or unit coefficients; \
+                         this model uses Float32"
+                    )));
+                }
+                let deg = crate::sampler::max_csr_degree(&crate::sampler::physical_graph(graph));
+                if deg > crate::sampler::MSA_SPARSE_MAX_DEG {
+                    return Err(BenchError::Args(format!(
+                        "--msa-path {name} requires CSR degree at most {}; \
+                         this model has max degree {deg}",
+                        crate::sampler::MSA_SPARSE_MAX_DEG
+                    )));
+                }
+                Ok(())
+            }
+            Self::Dense => {
+                let physical = crate::sampler::physical_graph(graph);
+                if !crate::topology::dense_candidate(&physical) {
+                    return Err(BenchError::Args(
+                        "--msa-path dense requires a model without repeated couplers or self-loops"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Confirm the resolved pipeline matches a forced `--msa-path`.
+    fn matches_resolved(self, storage: crate::capacity::Storage, pipeline: &str) -> bool {
+        if pipeline.is_empty() {
+            return true;
+        }
+        match self {
+            Self::Auto => true,
+            Self::WeightedI32 => {
+                storage != crate::capacity::Storage::Dense
+                    && pipeline.starts_with("msa_weighted")
+                    && !pipeline.ends_with("_f32")
+            }
+            Self::WeightedF32 => {
+                storage != crate::capacity::Storage::Dense
+                    && pipeline.starts_with("msa_weighted")
+                    && pipeline.ends_with("_f32")
+            }
+            Self::F32 => matches!(
+                pipeline,
+                "msa_float" | "msa_float_spill" | "msa_matrix_float"
+            ),
+            Self::Dense => storage == crate::capacity::Storage::Dense,
+        }
     }
 }
 
@@ -534,14 +613,24 @@ fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
             "--msa-path and --msa-shared-spins require the msa kernel".into(),
         ));
     }
+    if args.repeats == 0 {
+        return Err(BenchError::Args("--repeats must be at least 1".into()));
+    }
+    let total_runs = args
+        .warmup
+        .checked_add(args.repeats)
+        .ok_or_else(|| BenchError::Args("--warmup + --repeats overflows u64".into()))?;
     check_reads(kernel, args.reads)?;
     let model = load_model(args)?;
+    let msa_path = args.msa_path.unwrap_or(MsaPath::Auto);
+    if kernel == Kernel::Msa {
+        msa_path.check_compatible(&model.graph)?;
+    }
     let sweeps = if args.sweeps.is_empty() {
         vec![1024]
     } else {
         args.sweeps.clone()
     };
-    std::fs::create_dir_all(&args.out).map_err(|e| BenchError::Io(e.to_string()))?;
     let device = MetalDevice::open(args.device).map_err(|e| BenchError::Device(e.to_string()))?;
     let device_name = device.device.name().to_owned();
     let width = crate::streaming::stream_width(&device, kernel);
@@ -553,12 +642,12 @@ fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
             "--nonces {nonces} exceeds the device's stream width of {width}"
         )));
     }
+    std::fs::create_dir_all(&args.out).map_err(|e| BenchError::Io(e.to_string()))?;
     let load = Load {
-        tuning: args
-            .msa_path
-            .unwrap_or(MsaPath::Auto)
-            .tuning(args.msa_shared_spins),
+        tuning: msa_path.tuning(args.msa_shared_spins),
         nonces,
+        msa_path,
+        total_runs,
     };
     sweeps
         .iter()
@@ -572,6 +661,8 @@ fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
 struct Load {
     tuning: Tuning,
     nonces: usize,
+    msa_path: MsaPath,
+    total_runs: u64,
 }
 
 /// Warm up, then measure `args.repeats` loads of `model` at `num_sweeps`,
@@ -605,16 +696,20 @@ fn run_cell(
         .out
         .join(format!("{backend}_n{}_s{num_sweeps}.jsonl", cfg.nodes));
     // Each writer streams its repeats into its own temporary file beside the
-    // cell and publishes it only once every repeat succeeded, so a failed or
-    // interrupted run leaves an earlier file of the cell intact, and
-    // concurrent runs of one cell never share a file.
+    // cell with mode 0666 (subject to the process umask) and publishes it
+    // atomically only once every repeat succeeded, so a failed or interrupted
+    // run leaves an earlier file of the cell intact, and concurrent runs of
+    // one cell never share a file.
     let io = |e: std::io::Error| BenchError::Io(e.to_string());
-    let mut file = tempfile::Builder::new()
-        .prefix(&format!(".{backend}_n{}_s{num_sweeps}.", cfg.nodes))
-        .suffix(".jsonl.partial")
-        .tempfile_in(&args.out)
-        .map_err(io)?;
-    for i in 0..(args.warmup + args.repeats) {
+    let prefix = format!(".{backend}_n{}_s{num_sweeps}.", cfg.nodes);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(".jsonl.partial");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder.tempfile_in(&args.out).map_err(io)?;
+    for i in 0..load.total_runs {
         let start = Instant::now();
         let run = sample_load_tuned(
             device,
@@ -625,6 +720,16 @@ fn run_cell(
             load.nonces,
         )
         .map_err(|e| BenchError::Device(e.to_string()))?;
+        if args.kernel == BenchKernel::Msa
+            && !load.msa_path.matches_resolved(run.storage, run.pipeline)
+        {
+            return Err(BenchError::Device(format!(
+                "--msa-path {} resolved to incompatible pipeline {} ({:?})",
+                load.msa_path.cli_name(),
+                run.pipeline,
+                run.storage
+            )));
+        }
         let model_total_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if i < args.warmup {
             continue;
@@ -672,6 +777,11 @@ fn run_cell(
                 "count",
                 Source::Tracing,
             ));
+            if !run.pipeline.is_empty() {
+                record
+                    .metrics
+                    .push(Metric::new("pipeline", 1.0, run.pipeline, Source::Tracing));
+            }
         }
         let line = serde_json::to_string(&record).map_err(|e| BenchError::Io(e.to_string()))?;
         writeln!(file, "{line}").map_err(io)?;
@@ -809,7 +919,7 @@ mod tests {
         type Cells = (&'static [u64], f64, usize);
         // Arguments, then the cells, or the refusal message.
         let one = "--repeats 1 --warmup 0";
-        let rows: [(String, Result<Cells, String>); 6] = [
+        let rows: [(String, Result<Cells, String>); 10] = [
             (
                 format!("--sweeps 64 --sweeps 128 {one}"),
                 Ok((&[64, 128], 8.0, width)),
@@ -834,9 +944,30 @@ mod tests {
                 "--reads 2048".to_owned(),
                 Err("outside 1..=1024".to_owned()),
             ),
+            (
+                "--repeats 0 --warmup 0 --sweeps 64".to_owned(),
+                Err("--repeats".to_owned()),
+            ),
+            (
+                "--repeats 1 --warmup 18446744073709551615 --sweeps 64".to_owned(),
+                Err("--warmup".to_owned()),
+            ),
+            (
+                format!("--precision float --msa-path weighted-i32 --sweeps 64 {one}"),
+                Err("weighted-i32".to_owned()),
+            ),
+            (
+                format!("--precision float --msa-path weighted-f32 --sweeps 64 {one}"),
+                Err("weighted-f32".to_owned()),
+            ),
         ];
         for (extra, expected) in rows {
-            let result = run_bench(&BenchAction::Run(parse(&extra, dir.path())));
+            let out_dir = if expected.is_ok() {
+                dir.path().to_path_buf()
+            } else {
+                dir.path().join("uncreated")
+            };
+            let result = run_bench(&BenchAction::Run(parse(&extra, &out_dir)));
             let (sweeps, samples, models) = match expected {
                 Ok(cells) => cells,
                 Err(message) => {
@@ -844,6 +975,10 @@ mod tests {
                     assert!(
                         matches!(&err, BenchError::Args(m) if m.contains(&message)),
                         "{extra}: {err}"
+                    );
+                    assert!(
+                        !out_dir.exists(),
+                        "{extra}: created output directory before refusing"
                     );
                     continue;
                 }
@@ -873,8 +1008,55 @@ mod tests {
                     (models as f64, "count", super::Source::Tracing),
                     "{extra}"
                 );
+                // Every JSONL record carries the resolved pipeline name in a
+                // metric accepted by CUDA's reader, and the published file
+                // uses ordinary umask-controlled permissions (not 0600).
+                let pipeline = record
+                    .metrics
+                    .iter()
+                    .find(|m| m.name == "pipeline")
+                    .expect("resolved pipeline metric");
+                assert!(!pipeline.unit.is_empty(), "{extra}: empty pipeline name");
+                assert_eq!(pipeline.source, super::Source::Tracing, "{extra}");
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let probe = dir.path().join("umask-probe");
+                    std::fs::File::create(&probe).unwrap();
+                    let want = std::fs::metadata(&probe).unwrap().permissions().mode() & 0o777;
+                    let _ = std::fs::remove_file(&probe);
+                    let got = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(got, want, "{extra}: cell file mode {got:o} != {want:o}");
+                }
             }
         }
+        // A dense-eligible weighted model forced onto `weighted-f32` stays on
+        // the sparse weighted F32 pipeline and records it in JSONL, while a
+        // degree > 62 model is refused before opening output.
+        let dense_ok = run_bench(&BenchAction::Run(parse(
+            &format!("--nodes 16 --degree 14 --precision int32 --msa-path weighted-f32 --nonces 1 --sweeps 64 {one}"),
+            dir.path(),
+        )))
+        .unwrap();
+        let dense_rec = &records(&dense_ok[0])[0];
+        let dense_pipe = dense_rec
+            .metrics
+            .iter()
+            .find(|m| m.name == "pipeline")
+            .unwrap();
+        assert!(
+            dense_pipe.unit.starts_with("msa_weighted") && dense_pipe.unit.ends_with("_f32"),
+            "got pipeline {}",
+            dense_pipe.unit
+        );
+        let over_deg = run_bench(&BenchAction::Run(parse(
+            &format!("--nodes 80 --degree 70 --precision int32 --msa-path weighted-f32 --nonces 1 --sweeps 64 {one}"),
+            dir.path(),
+        )))
+        .unwrap_err();
+        assert!(
+            matches!(&over_deg, BenchError::Args(m) if m.contains("weighted-f32")),
+            "{over_deg}"
+        );
         // One model plans its command buffers as the single-model path does,
         // with no second batch sharing the dispatch budget. Gibbs plans at a
         // fixed rate, so a second batch halves each chunk.

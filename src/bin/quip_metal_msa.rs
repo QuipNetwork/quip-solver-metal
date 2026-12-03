@@ -35,8 +35,8 @@ struct Cli {
     yielding: bool,
     #[command(flatten)]
     stall: StallPolicy,
-    /// Turn off the Apple Neural Engine and run every job on the Metal GPU,
-    /// as `enable_ane = false` in the backend TOML does.
+    /// Start with the Apple Neural Engine disabled, as `enable_ane = false`
+    /// in the backend TOML does.
     #[arg(long)]
     no_ane: bool,
     /// Advertise at most this many nodes. Default: the largest count the

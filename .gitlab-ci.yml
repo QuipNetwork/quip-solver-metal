@@ -102,6 +102,7 @@ test:
     - cargo build --bins
     - cargo build --release --bins
     - cargo test -- --test-threads=1 -Z unstable-options --ensure-time
+    - cargo test --manifest-path crates/ane-miner/Cargo.toml -- --test-threads=1 -Z unstable-options --ensure-time
 
 .build:
   stage: build
@@ -130,6 +131,7 @@ build-macos-arm64:
     - cp target/release/quip-metal-msa-descent dist/quip-metal-msa-descent-darwin-arm64
     - cp target/release/quip-metal-flow-loops dist/quip-metal-flow-loops-darwin-arm64
     - cp target/release/quip-metal-dipolar dist/quip-metal-dipolar-darwin-arm64
+    - cp target/release/quip-metal-bench dist/quip-metal-bench-darwin-arm64
 
 # On a tag: upload the built binaries to the generic package registry, then cut
 # a Release linking them as downloadable assets. `build-macos-arm64` is not
@@ -174,4 +176,5 @@ release:
         --assets-link "{\"name\":\"quip-metal-otsuka-darwin-arm64\",\"url\":\"${base}/quip-metal-otsuka-darwin-arm64\"}" \
         --assets-link "{\"name\":\"quip-metal-msa-descent-darwin-arm64\",\"url\":\"${base}/quip-metal-msa-descent-darwin-arm64\"}" \
         --assets-link "{\"name\":\"quip-metal-flow-loops-darwin-arm64\",\"url\":\"${base}/quip-metal-flow-loops-darwin-arm64\"}" \
-        --assets-link "{\"name\":\"quip-metal-dipolar-darwin-arm64\",\"url\":\"${base}/quip-metal-dipolar-darwin-arm64\"}"
+        --assets-link "{\"name\":\"quip-metal-dipolar-darwin-arm64\",\"url\":\"${base}/quip-metal-dipolar-darwin-arm64\"}" \
+        --assets-link "{\"name\":\"quip-metal-bench-darwin-arm64\",\"url\":\"${base}/quip-metal-bench-darwin-arm64\"}"

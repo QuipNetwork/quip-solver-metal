@@ -74,7 +74,7 @@ pub struct TierCurve {
     pub tier: &'static str,
     /// Reads per job the tier serves.
     pub reads: usize,
-    /// The degrees of [`CURVE_DEGREES`] that the tier runs, in order.
+    /// The probed node degrees that the tier runs, in ascending order.
     pub slowdown: Vec<CurvePoint>,
 }
 
