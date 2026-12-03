@@ -15,6 +15,7 @@ use quip_solver_core::quip_proto::v1::{
 };
 use quip_solver_core::quip_protocol::{
     scoring::energy_milli,
+    session::PROTOCOL_VERSION,
     wire::{decode_i32_le, decode_spins_packed},
 };
 use tokio::net::UnixListener;
@@ -270,7 +271,7 @@ impl Session {
                 self.report.handshake_ok = hello
                     .capabilities
                     .as_ref()
-                    .is_some_and(|c| c.protocol_version == 2)
+                    .is_some_and(|c| c.protocol_version == PROTOCOL_VERSION)
                     && hello.session_token == "test-token";
                 self.report.hello = Some(hello);
             }

@@ -16,7 +16,7 @@ use quip_solver_metal::metal_device::MetalDevice;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 2"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,

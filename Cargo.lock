@@ -680,9 +680,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "ising-generators"
-version = "0.0.17"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2997d98d61331b741b1e1e19792c093a5b31c106b449b301ac4f2e1175b5144f"
+checksum = "3fe7982963a5a0c934db4f68d2952316622347627f120c6078cb7f0da5c58ada"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -952,9 +952,9 @@ checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quip-proto"
-version = "0.0.17"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1654ca26343653f6bd91d76a0af95b0e2893330f9ef02cbab3b1775e131ab72"
+checksum = "a0778de642a5a7d77ca947f4b5a3d7b36f136af69bb7d4076d03873451b25af4"
 dependencies = [
  "prost",
  "tonic",
@@ -962,9 +962,9 @@ dependencies = [
 
 [[package]]
 name = "quip-protocol"
-version = "0.0.17"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96e039be26873ad65c90fd3b2a407aa8c9d4e2a1c990a50641c56cd764c004e8"
+checksum = "9829261dccad41bfe8d12ffff0e00cb219f8a2e7208ab3ada5c8dbea30222848"
 dependencies = [
  "ising-generators",
  "quip-proto",
@@ -987,9 +987,9 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-conformance"
-version = "0.0.17"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1da9e14efe52ce2716166423e34467fc13efd9062ed39bc74e312e8f5a76cd9f"
+checksum = "b103fd4187853aaa495280905900c42ce9bc8de8bce19222de416502ad251301"
 dependencies = [
  "hyper-util",
  "ising-generators",
@@ -1006,9 +1006,9 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-core"
-version = "0.0.17"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "833f3bda3673633f4125299cda881adb89f87bc9dcf8903aa2516ba1236d54e2"
+checksum = "f871c165d2606b656cc3bff6af1e46d3d941a2d3a0bcd4348e64cb913afd5827"
 dependencies = [
  "base64",
  "clap",

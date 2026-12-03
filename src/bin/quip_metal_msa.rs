@@ -17,7 +17,7 @@ use quip_solver_metal::{host_identity, run_metal, EngineOverride, Kernel, MsaTag
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 2"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 struct Cli {
     #[arg(long, hide = true,
         conflicts_with_all = ["quip_coordinator", "capabilities", "check", "solve"])]

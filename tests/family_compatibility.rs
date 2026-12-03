@@ -34,7 +34,9 @@ use quip_solver_core::quip_proto::v1::{
     coord_msg, ising_problem, Backend, Cancel, Capabilities, CoefficientEncoding, EdgeList,
     FamilyBinding, FamilyDescriptor, GeneratorAlgorithm, IsingProblem, Job, JobKind,
 };
-use quip_solver_core::quip_protocol::wire::{decode_spins_packed, encode_i32_le};
+use quip_solver_core::quip_protocol::wire::{
+    decode_spins_packed, encode_i32_le, encode_spins_packed,
+};
 use quip_solver_core::BackendIdentity;
 use quip_solver_metal::{host_identity, Kernel};
 use serde_json::{json, Map, Value};
@@ -367,7 +369,7 @@ async fn the_otsuka_binary_passes_the_family_gate_for_twisted_ice_dimer() {
 
 /// The session SC-7 cases a production binary must pass, not skip.
 const SESSION_CASES: [&str; 5] = [
-    "hello-protocol-version-2",
+    "hello-protocol-version",
     "generators-list-family-iff-generated",
     "unknown-family",
     "credit-ledger-balanced",
@@ -529,6 +531,13 @@ fn assert_exact(s: &Session, id: &[u8], instance: &Instance, name: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_family_bound_explicit_job_is_solved_as_the_plain_model() {
+    // The packed wire codec that `assert_exact` decodes: one bit per spin,
+    // least significant first, a set bit for +1.
+    let alternating: Vec<i8> = (0..9).map(|i| if i % 2 == 0 { 1 } else { -1 }).collect();
+    let packed = encode_spins_packed(&alternating);
+    assert_eq!(packed, [0x55, 0x01]);
+    assert_eq!(decode_spins_packed(&packed, 9).unwrap(), alternating);
+
     let instance = canonical_instance();
     let mut forged = binding(&instance);
     forged.instance_digest[0] ^= 0xff;

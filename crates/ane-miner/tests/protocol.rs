@@ -106,7 +106,7 @@ fn capabilities_json_matches_ane_msa_identity() {
     assert_eq!(value["maxNodes"], 16_384);
     assert_eq!(value["maxEdges"], 163_840);
     assert_eq!(value["streamWidth"], 1);
-    assert_eq!(value["protocolVersion"], 2);
+    assert_eq!(value["protocolVersion"], 3);
     assert_eq!(
         value["supportedKinds"],
         serde_json::json!(["ISING_SAMPLE", "ISING_GENERATE"])
@@ -121,13 +121,13 @@ fn capabilities_json_matches_ane_msa_identity() {
 }
 
 #[test]
-fn version_includes_protocol_two() {
+fn version_includes_protocol_three() {
     let out = run_args(&["--version"]);
     assert!(out.status.success(), "--version failed: {:?}", out.status);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("protocol 2"),
-        "--version must name protocol 2: {text}"
+        text.contains("protocol 3"),
+        "--version must name protocol 3: {text}"
     );
 }
 
@@ -290,7 +290,7 @@ async fn standalone_ane_passes_supported_coordinator_protocol() {
     assert!(session.report.handshake_ok);
     session
         .send(coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 2,
+            protocol_version: quip_solver_core::quip_protocol::session::PROTOCOL_VERSION,
         }))
         .await;
     session
@@ -300,6 +300,7 @@ async fn standalone_ane_passes_supported_coordinator_protocol() {
             heartbeat_s: 15,
             reconnect_window_s: 60,
             backend_toml: format!("num_sweeps = {CONFIGURED_SWEEPS}\n"),
+            ..Default::default()
         }))
         .await;
     session

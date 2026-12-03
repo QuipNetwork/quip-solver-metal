@@ -37,9 +37,25 @@ cargo build --release
 ```
 
 The solver contract (`quip-proto`, `quip-protocol`, `quip-solver-core`) comes
-from crates.io at version 0.0.15, published from
+from crates.io at version 0.0.18-rc2, published from
 [quip-solver-core](https://gitlab.com/quip.network/quip-solver-core). It
-speaks protocol version 2, so the coordinator must also speak version 2.
+speaks protocol version 3. A miner refuses a coordinator that answers with
+version 2, so update the coordinator before you deploy the miners.
+
+A version 3 coordinator can send a beta range and a schedule kind. The session
+takes each value from the first source that has it:
+
+1. The job, for one model.
+2. `Configure`, for the session. These defaults also apply to `ISING_GENERATE`
+   salts.
+3. The range that the miner derives from the coefficients of the model, and a
+   geometric schedule.
+
+A range is valid when both ends are finite and `0 < hot <= cold`. The session
+rejects a job with a range or schedule that is not valid as `MALFORMED`. A
+`Configure` with one ends the session with `Fatal` and exit 64. Two jobs of the
+SA, Gibbs and MSA binaries can share a launch when their resolved ranges and
+schedule kinds are equal. Jobs that differ run in separate launches.
 
 The miners accept `ISING_GENERATE` salt leases. The session draws each salt's
 problem from the lease and runs it through the same stream as a plain job.

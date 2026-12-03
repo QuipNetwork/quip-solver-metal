@@ -4,7 +4,8 @@
 //! Metal GPU tests: needs a real device (Apple Silicon).
 
 use quip_solver_conformance::driver::{
-    drive_miner, DriverReport, Terminal, CONFIGURED_SWEEPS, GIBBS_SWEEP_MULTIPLIER,
+    drive_miner, drive_miner_bad_configure, drive_miner_bad_welcome, DriverReport, Terminal,
+    CONFIGURED_SWEEPS, GIBBS_SWEEP_MULTIPLIER,
 };
 use quip_solver_conformance::solve::{drive_solve, CaseOutcome};
 use quip_solver_core::quip_proto::v1::RejectReason;
@@ -14,13 +15,17 @@ use std::process::Command;
 
 /// The jobs the driver expects a `Result` for, and the only ones a
 /// conformant miner may answer with one. `job-seeded` carries warm-start
-/// states, which this miner ignores and answers cold.
-const SOLVABLE_JOBS: [&[u8]; 5] = [
+/// states, which this miner ignores and answers cold. The three `job-ladder`
+/// jobs run on the session range, their own range, and a linear schedule.
+const SOLVABLE_JOBS: [&[u8]; 8] = [
     b"job-1",
     b"job-2",
     b"job-hash",
     b"job-sparse",
     b"job-seeded",
+    b"job-ladder-default",
+    b"job-ladder",
+    b"job-ladder-linear",
 ];
 
 /// Grade one driven session against every axis of the miner protocol.
@@ -49,8 +54,8 @@ fn assert_conformant(bin: &str, report: &DriverReport, expected_meta_sweeps: u32
         report.job_request_credits
     );
 
-    // Results: one per solvable job (job-1, job-2, job-hash, job-sparse), no
-    // unexpected ones, each carrying solutions and a SamplerMeta whose
+    // Results: one per solvable job (job-1, job-2, job-hash, job-sparse and
+    // the ladder jobs), no unexpected ones, each carrying solutions and a SamplerMeta whose
     // reported energy survives the driver's own re-score and whose sweeps
     // echo the resolved budget ("Servicing a job").
     for id in SOLVABLE_JOBS {
@@ -132,6 +137,21 @@ fn assert_conformant(bin: &str, report: &DriverReport, expected_meta_sweeps: u32
         "{bin}: Capabilities disagrees with the Hello identity"
     );
 
+    // Beta ladder (protocol 3): a later Configure sets the session range
+    // (0.5, 4.0) and a job overrides it with (0.25, 8.0). A reversed range
+    // (4.0, 0.5) and schedule kind 99 are MALFORMED, and an empty Configure
+    // clears the range again without a second Ready or JobRequest.
+    assert!(
+        report.speaks_beta_ladder(),
+        "{bin}: Hello does not advertise protocol 3"
+    );
+    assert!(
+        report.ladder_conformant(),
+        "{bin}: beta ladder not conformant: results {:?}, rejects {:?}",
+        report.result_job_ids(),
+        report.rejects
+    );
+
     // Every dispatched job refunds exactly one credit, however it ends.
     assert!(
         report.credit_ledger_balanced(),
@@ -192,59 +212,61 @@ fn ensure_built(package_bins: &[&str]) {
     }
 }
 
-#[tokio::test]
-async fn quip_metal_sa_passes_conformance() {
-    ensure_built(&["quip-metal-sa"]);
-    let miner = profile_bin("quip-metal-sa");
-    let socket = format!(
-        "/tmp/quip-metal-sa-conf-{}-{}.sock",
+/// A socket path unique to this process, binary and script.
+fn socket(bin: &str, script: &str) -> String {
+    format!(
+        "unix:///tmp/{bin}-{script}-{}-{}.sock",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
+    )
+}
+
+/// Drive the full session script, then the two refusal scripts: a version 2
+/// `Welcome` and a `Configure` with a reversed beta range each end in `Fatal`
+/// and exit 64, and the bad `Configure` gets no `Ready`.
+async fn assert_session_conformant(bin: &str, expected_meta_sweeps: u32) {
+    ensure_built(&[bin]);
+    let miner = profile_bin(bin);
+    let report = drive_miner(&miner, &socket(bin, "conf")).await;
+    assert_conformant(bin, &report, expected_meta_sweeps);
+
+    let report = drive_miner_bad_welcome(&miner, &socket(bin, "welcome")).await;
+    assert!(
+        report.bad_welcome_conformant(),
+        "{bin}: a version 2 Welcome must end in Fatal and exit 64:\n{}",
+        report.summary()
     );
-    let report = drive_miner(&miner, &format!("unix://{socket}")).await;
-    assert_conformant("quip-metal-sa", &report, CONFIGURED_SWEEPS);
+    let report = drive_miner_bad_configure(&miner, &socket(bin, "configure")).await;
+    assert!(
+        report.bad_configure_conformant(),
+        "{bin}: a reversed Configure range must end in Fatal and exit 64:\n{}",
+        report.summary()
+    );
+}
+
+#[tokio::test]
+async fn quip_metal_sa_passes_conformance() {
+    assert_session_conformant("quip-metal-sa", CONFIGURED_SWEEPS).await;
 }
 
 #[tokio::test]
 async fn quip_metal_gibbs_passes_conformance() {
-    ensure_built(&["quip-metal-gibbs"]);
-    let miner = profile_bin("quip-metal-gibbs");
-    let socket = format!(
-        "/tmp/quip-metal-gibbs-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner(&miner, &format!("unix://{socket}")).await;
-    assert_conformant(
+    assert_session_conformant(
         "quip-metal-gibbs",
-        &report,
         CONFIGURED_SWEEPS * GIBBS_SWEEP_MULTIPLIER,
-    );
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn quip_metal_msa_passes_conformance() {
-    ensure_built(&["quip-metal-msa"]);
-    let miner = profile_bin("quip-metal-msa");
-    let socket = format!(
-        "/tmp/quip-metal-msa-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner(&miner, &format!("unix://{socket}")).await;
     // MSA always screens, but StreamResult has no completed-sweeps field.
     // The session builds SamplerMeta from the requested budget even when the
     // resident runner returns probe reads. Keep the exact metadata contract.
-    assert_conformant("quip-metal-msa", &report, CONFIGURED_SWEEPS);
+    assert_session_conformant("quip-metal-msa", CONFIGURED_SWEEPS).await;
 }
 
 /// Grade a kernel against the `--solve` gate, and require the linear-schedule
@@ -258,7 +280,10 @@ async fn assert_solve_conformant(bin: &str, limit_cases: &[&str]) {
         "{bin}: --solve not conformant:\n{}",
         report.summary()
     );
-    for case in ["linear-schedule"].iter().chain(limit_cases) {
+    for case in ["linear-schedule", "reversed-beta-range"]
+        .iter()
+        .chain(limit_cases)
+    {
         assert_eq!(
             report.outcome(case),
             Some(&CaseOutcome::Passed),
@@ -315,7 +340,7 @@ fn capabilities_and_version_and_check() {
             s.contains(&format!("\"algorithm\":\"{algo}\"")),
             "{bin}: {s}"
         );
-        assert!(s.contains("\"protocolVersion\":2"), "{bin}: {s}");
+        assert!(s.contains("\"protocolVersion\":3"), "{bin}: {s}");
         assert!(s.contains("\"ISING_GENERATE\""), "{bin}: {s}");
         let caps: serde_json::Value = serde_json::from_str(&s).unwrap();
         for feature in ["linear-schedule", "exact-coefficients"] {
@@ -336,8 +361,8 @@ fn capabilities_and_version_and_check() {
         assert!(out.status.success());
         let version = String::from_utf8(out.stdout).unwrap();
         assert!(
-            version.trim_end().ends_with("protocol 2"),
-            "{bin}: --version must end with protocol 2: {version}"
+            version.trim_end().ends_with("protocol 3"),
+            "{bin}: --version must end with protocol 3: {version}"
         );
 
         // --check opens the GPU and compiles kernels.
