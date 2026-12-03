@@ -133,25 +133,50 @@ pub fn stall_cutoff(floor: Duration, longest_gap: Duration) -> Duration {
 
 /// Total sweeps one job anneals: the built schedule length times its sweeps
 /// per beta, as [`sampler::build_beta_schedule`] builds it.
-fn total_sweeps(params: &quip_solver_core::SampleParams) -> usize {
+pub(crate) fn total_sweeps(params: &quip_solver_core::SampleParams) -> usize {
     let per = params.sweeps_per_beta.max(1);
     (params.num_sweeps / per).max(1).saturating_mul(per)
 }
 
 /// The device side of a committed batch, as the stall watchdog sees it.
-trait Pending {
+pub(crate) trait Pending {
     /// True once the batch's committed chunk has retired.
     fn retired(&self) -> bool;
+    /// GPU time of the chunks run so far, microseconds.
+    fn gpu_time_us(&self) -> u64;
+}
+
+/// A batch that commits its chunks one at a time.
+pub(crate) trait Chunked: Pending {
+    /// Number of chunks in the batch.
+    fn chunk_count(&self) -> usize;
+    /// Commit the next chunk unless `cancelled`. False when nothing was
+    /// committed.
+    fn commit_next(&mut self, cancelled: impl FnMut() -> bool) -> bool;
 }
 
 impl Pending for sampler::EncodedBatch {
     fn retired(&self) -> bool {
         Self::retired(self)
     }
+
+    fn gpu_time_us(&self) -> u64 {
+        Self::gpu_time_us(self)
+    }
+}
+
+impl Chunked for sampler::EncodedBatch {
+    fn chunk_count(&self) -> usize {
+        Self::chunk_count(self)
+    }
+
+    fn commit_next(&mut self, cancelled: impl FnMut() -> bool) -> bool {
+        Self::commit_next(self, cancelled)
+    }
 }
 
 /// Tracks chunk completions while the stream holds jobs.
-struct Watchdog {
+pub(crate) struct Watchdog {
     policy: StallPolicy,
     /// The last chunk completion, or when the stream last committed work
     /// while it held none.
@@ -160,7 +185,7 @@ struct Watchdog {
 }
 
 impl Watchdog {
-    fn new(policy: StallPolicy) -> Self {
+    pub(crate) fn new(policy: StallPolicy) -> Self {
         Self {
             policy,
             last_progress: Instant::now(),
@@ -169,7 +194,7 @@ impl Watchdog {
     }
 
     /// Restart the clock when an idle stream commits work.
-    fn start(&mut self) {
+    pub(crate) fn start(&mut self) {
         self.last_progress = Instant::now();
     }
 
@@ -184,10 +209,33 @@ impl Watchdog {
     fn cutoff(&self, total_sweeps: usize) -> Duration {
         stall_cutoff(self.policy.floor(total_sweeps), self.longest_gap)
     }
+
+    /// Wait for `batch`'s committed chunk to retire and record the
+    /// completion. `Err` carries the time since the last completion once it
+    /// passes the cutoff for `total_sweeps`.
+    pub(crate) fn wait_retired(
+        &mut self,
+        batch: &impl Pending,
+        total_sweeps: usize,
+    ) -> Result<(), Duration> {
+        let cutoff = self.cutoff(total_sweeps);
+        loop {
+            if batch.retired() {
+                self.progress();
+                return Ok(());
+            }
+            let waited = self.last_progress.elapsed();
+            if waited >= cutoff {
+                return Err(waited);
+            }
+            std::thread::sleep((cutoff - waited).min(STALL_POLL));
+        }
+    }
 }
 
 /// Wait for `head`'s committed chunk to retire. When the watchdog fires
-/// first, refuse every held job, in `head` and in `behind`, as `DeviceBusy`,
+/// first, refuse every held job, in `head`, in `behind`, and in
+/// `ctx.pending`, as `DeviceBusy`,
 /// and return `None`: the coordinator gets the credits back and the stream
 /// starts over on fresh batches.
 ///
@@ -197,23 +245,14 @@ fn await_head<B: Pending>(
     watchdog: &mut Watchdog,
     head: InFlight<B>,
     behind: &mut std::collections::VecDeque<InFlight<B>>,
-    out: &Sender<StreamResult>,
+    ctx: &mut StreamCtx<'_>,
 ) -> Option<InFlight<B>> {
     let held_sweeps = behind
         .iter()
         .map(|batch| batch.total_sweeps)
         .fold(head.total_sweeps, usize::max);
-    let cutoff = watchdog.cutoff(held_sweeps);
-    let stalled = loop {
-        if head.encoded.retired() {
-            watchdog.progress();
-            return Some(head);
-        }
-        let waited = watchdog.last_progress.elapsed();
-        if waited >= cutoff {
-            break waited;
-        }
-        std::thread::sleep((cutoff - waited).min(STALL_POLL));
+    let Err(stalled) = watchdog.wait_retired(&head.encoded, held_sweeps) else {
+        return Some(head);
     };
     tracing::error!(
         ?stalled,
@@ -222,10 +261,37 @@ fn await_head<B: Pending>(
     );
     for batch in std::iter::once(head).chain(behind.drain(..)) {
         for job in batch.jobs {
-            send_reject(out, job, SampleError::DeviceBusy);
+            send_reject(ctx.out, job, SampleError::DeviceBusy);
         }
     }
+    // A job the stream already dequeued, such as one waiting to run alone,
+    // holds a credit too.
+    if let Some(job) = ctx.pending.take() {
+        send_reject(ctx.out, job, SampleError::DeviceBusy);
+    }
+    ctx.solo_next = false;
     None
+}
+
+/// Account the retired `head` after the result receiver closes, then give
+/// each batch behind it until the watchdog's cutoff to retire. A wedged batch
+/// is left on the GPU, so it cannot hold the stream open.
+fn drain_closed<B: Pending>(
+    watchdog: &mut Watchdog,
+    head: InFlight<B>,
+    behind: std::collections::VecDeque<InFlight<B>>,
+    gov: &dyn GpuGovernor,
+) {
+    gov.record_gpu_busy_us(head.encoded.gpu_time_us());
+    for batch in behind {
+        match watchdog.wait_retired(&batch.encoded, batch.total_sweeps) {
+            Ok(()) => gov.record_gpu_busy_us(batch.encoded.gpu_time_us()),
+            Err(stalled) => tracing::error!(
+                ?stalled,
+                "a Metal batch did not complete after the stream closed; leaving it"
+            ),
+        }
+    }
 }
 
 /// Backend-facing read cap for `MetalSampler::max_reads` (mirrors CUDA).
@@ -781,7 +847,7 @@ pub fn run_stream(
                 inflight.push_back(next);
             }
         }
-        let Some(mut current) = await_head(&mut watchdog, current, &mut inflight, ctx.out) else {
+        let Some(mut current) = await_head(&mut watchdog, current, &mut inflight, &mut ctx) else {
             // The wedged command buffers stay on the old queue. New batches
             // commit on a fresh one, so they do not wait behind them.
             ctx.queue = Some(device.device.new_command_queue());
@@ -792,11 +858,7 @@ pub fn run_stream(
             continue;
         };
         if ctx.out.is_closed() {
-            ctx.gov.record_gpu_busy_us(current.encoded.gpu_time_us());
-            for batch in inflight {
-                batch.encoded.wait_until_completed();
-                ctx.gov.record_gpu_busy_us(batch.encoded.gpu_time_us());
-            }
+            drain_closed(&mut watchdog, current, inflight, ctx.gov);
             return;
         }
         if current.commit_next(ctx.cancel) {
@@ -1457,33 +1519,72 @@ mod tests {
         }
     }
 
-    /// A batch whose chunk never retires trips the watchdog: every held job,
-    /// in the head batch and behind it, is refused as `DeviceBusy`.
-    #[test]
-    fn stall_watchdog_rejects_held_jobs() {
-        struct Wedged;
-        impl Pending for Wedged {
-            fn retired(&self) -> bool {
-                false
-            }
+    /// A batch whose committed chunk has retired, or never will.
+    struct Fake {
+        retired: bool,
+    }
+
+    const WEDGED: Fake = Fake { retired: false };
+    const RETIRED: Fake = Fake { retired: true };
+
+    impl Pending for Fake {
+        fn retired(&self) -> bool {
+            self.retired
         }
-        let held = |ids: &[&[u8]]| InFlight {
-            encoded: Wedged,
+        fn gpu_time_us(&self) -> u64 {
+            0
+        }
+    }
+
+    fn held(encoded: Fake, ids: &[&[u8]]) -> InFlight<Fake> {
+        InFlight {
+            encoded,
             jobs: ids.iter().map(|id| job(id, ring4(), 16, 64, 1)).collect(),
             solo: false,
             total_sweeps: 64,
-        };
-        let mut watchdog = Watchdog::new(StallPolicy {
+        }
+    }
+
+    fn fast_stall() -> StallPolicy {
+        StallPolicy {
             secs_per_sweep: 0.0004,
             floor_secs: Some(0.05),
-        });
+        }
+    }
+
+    /// A batch whose chunk never retires trips the watchdog: every held job,
+    /// in the head batch, behind it, and the solo job the stream already
+    /// dequeued, is refused as `DeviceBusy`.
+    #[test]
+    fn stall_watchdog_rejects_held_jobs() {
+        let mut watchdog = Watchdog::new(fast_stall());
+        let (_job_tx, mut job_rx) = tokio::sync::mpsc::channel(1);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
-        let mut behind = std::collections::VecDeque::from([held(&[b"c"])]);
+        let mut pending = Some(job(b"d", ring4(), 16, 64, 1));
+        let cancel = CancelToken::default();
+        let mut ctx = StreamCtx {
+            jobs: &mut job_rx,
+            out: &out_tx,
+            pending: &mut pending,
+            kernel: Kernel::Sa,
+            gov: &NoGovernor,
+            cancel: &cancel,
+            solo_next: true,
+            queue: None,
+        };
+        let mut behind = std::collections::VecDeque::from([held(WEDGED, &[b"c"])]);
         let started = Instant::now();
-        let head = await_head(&mut watchdog, held(&[b"a", b"b"]), &mut behind, &out_tx);
+        let head = await_head(
+            &mut watchdog,
+            held(WEDGED, &[b"a", b"b"]),
+            &mut behind,
+            &mut ctx,
+        );
         assert!(head.is_none());
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(behind.is_empty());
+        assert!(!ctx.solo_next);
+        assert!(pending.is_none());
         drop(out_tx);
         let mut rejected = Vec::new();
         while let Some(result) = out_rx.blocking_recv() {
@@ -1493,28 +1594,47 @@ mod tests {
             ));
             rejected.push(result.job_id);
         }
-        assert_eq!(rejected, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        assert_eq!(
+            rejected,
+            [b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+        );
     }
 
     /// A retired chunk passes the watchdog and keeps its batch.
     #[test]
     fn stall_watchdog_passes_a_retired_batch() {
-        struct Retired;
-        impl Pending for Retired {
-            fn retired(&self) -> bool {
-                true
-            }
-        }
         let mut watchdog = Watchdog::new(StallPolicy::default());
+        let (_job_tx, mut job_rx) = tokio::sync::mpsc::channel(1);
         let (out_tx, _out_rx) = tokio::sync::mpsc::channel(1);
-        let batch = InFlight {
-            encoded: Retired,
-            jobs: vec![job(b"a", ring4(), 16, 64, 1)],
-            solo: false,
-            total_sweeps: 64,
+        let mut pending = None;
+        let cancel = CancelToken::default();
+        let mut ctx = StreamCtx {
+            jobs: &mut job_rx,
+            out: &out_tx,
+            pending: &mut pending,
+            kernel: Kernel::Sa,
+            gov: &NoGovernor,
+            cancel: &cancel,
+            solo_next: false,
+            queue: None,
         };
         let mut behind = std::collections::VecDeque::new();
-        assert!(await_head(&mut watchdog, batch, &mut behind, &out_tx).is_some());
+        let head = await_head(&mut watchdog, held(RETIRED, &[b"a"]), &mut behind, &mut ctx);
+        assert!(head.is_some());
+    }
+
+    /// After the receiver closes, a wedged batch behind a retired head does
+    /// not hold the stream open past the watchdog's cutoff.
+    #[test]
+    fn closed_stream_leaves_a_wedged_batch_after_the_cutoff() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut watchdog = Watchdog::new(fast_stall());
+            let behind = std::collections::VecDeque::from([held(WEDGED, &[b"b"])]);
+            drain_closed(&mut watchdog, held(RETIRED, &[b"a"]), behind, &NoGovernor);
+            let _ = done_tx.send(());
+        });
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)), Ok(()));
     }
 
     #[test]

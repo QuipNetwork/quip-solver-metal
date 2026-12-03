@@ -494,7 +494,8 @@ pub struct MetalSampler {
     lease_round: std::sync::atomic::AtomicU64,
     /// Stage F for chain-topology leases, built by the first such lease.
     prefilter: std::sync::Mutex<Option<frustration::Prefilter>>,
-    /// The batched stream's no-completion watchdog.
+    /// The no-completion watchdog of the batched stream and the MSA
+    /// fallback batches.
     stall: streaming::StallPolicy,
 }
 
@@ -989,6 +990,7 @@ impl quip_solver_core::Sampler for MetalSampler {
                 &out,
                 &self.gov,
                 &cancel,
+                self.stall,
             );
         } else {
             streaming::run_stream(

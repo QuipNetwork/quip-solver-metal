@@ -11,7 +11,9 @@ use crate::metal_device::MetalDevice;
 use crate::sampler::{self, Kernel, SampleError};
 use crate::screen::{self, Screener, Verdict};
 use crate::slots::{Edges, PreparedInputs, SlotPool};
-use crate::streaming::{batch_size_for_reads, scale_budget, GpuGovernor};
+use crate::streaming::{
+    batch_size_for_reads, scale_budget, Chunked, GpuGovernor, StallPolicy, Watchdog,
+};
 use crate::topology::SelfFeedingTopology;
 use quip_solver_core::quip_protocol::lease::TopologyView;
 use quip_solver_core::{
@@ -1429,8 +1431,30 @@ fn admit_batch(
     Ok(())
 }
 
+/// What the fallback route needs from a batch beyond committing its chunks.
+trait FallbackBatch: Chunked {
+    /// The first chunk that did not complete, if any.
+    fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus>;
+    /// The reads of the batch's one problem.
+    fn harvest(&self, graph: &IsingGraph) -> Result<Vec<SamplerResult>, SampleError>;
+}
+
+impl FallbackBatch for sampler::EncodedBatch {
+    fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus> {
+        Self::failed_status(self)
+    }
+
+    fn harvest(&self, graph: &IsingGraph) -> Result<Vec<SamplerResult>, SampleError> {
+        Ok(sampler::harvest_batch(self, &[graph])?.remove(0))
+    }
+}
+
 /// Run one job on the batch path. `reserved_bytes` covers the slot pools and
 /// screen banks. Add the free-list bytes before admission.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the runner's device services and the stall watchdog"
+)]
 fn run_fallback(
     device: &MetalDevice,
     job: StreamJob,
@@ -1439,15 +1463,36 @@ fn run_fallback(
     out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
+    stall: StallPolicy,
+) -> Result<(), SampleError> {
+    let batch = admit_batch(
+        &job,
+        reserved_bytes.saturating_add(device.buffer_pool.allocated_bytes()),
+        sampler::host_device_limits().usable_bytes(),
+    )
+    .and_then(|()| sampler::encode_batch(device, &[&job.graph], &job.params, Kernel::Msa, 1));
+    finish_fallback(batch, job, origin, out, gov, cancel, stall)
+}
+
+/// Run an encoded fallback batch chunk by chunk and answer its job. A chunk
+/// that does not retire within the stall watchdog's cutoff refuses the job
+/// as `DeviceBusy` and leaves the batch on the GPU.
+fn finish_fallback<B: FallbackBatch>(
+    batch: Result<B, SampleError>,
+    job: StreamJob,
+    origin: Origin,
+    out: &Sender<StreamResult>,
+    gov: &dyn GpuGovernor,
+    cancel: &CancelToken,
+    stall: StallPolicy,
 ) -> Result<(), SampleError> {
     let mut device_access_time_us = 0;
+    let mut stalled = None;
     let result = (|| {
-        admit_batch(
-            &job,
-            reserved_bytes.saturating_add(device.buffer_pool.allocated_bytes()),
-            sampler::host_device_limits().usable_bytes(),
-        )?;
-        let mut batch = sampler::encode_batch(device, &[&job.graph], &job.params, Kernel::Msa, 1)?;
+        let mut batch = batch?;
+        let mut watchdog = Watchdog::new(stall);
+        watchdog.start();
+        let total_sweeps = crate::streaming::total_sweeps(&job.params);
         for _ in 0..batch.chunk_count() {
             if out.is_closed() || abandoned(cancel, &job, &origin) {
                 break;
@@ -1456,7 +1501,10 @@ fn run_fallback(
             if !batch.commit_next(|| out.is_closed() || abandoned(cancel, &job, &origin)) {
                 break;
             }
-            batch.wait_until_completed();
+            if let Err(waited) = watchdog.wait_retired(&batch, total_sweeps) {
+                stalled = Some(waited);
+                return Ok(Vec::new());
+            }
         }
         device_access_time_us = batch.gpu_time_us();
         gov.record_gpu_busy_us(device_access_time_us);
@@ -1468,7 +1516,7 @@ fn run_fallback(
         if out.is_closed() || abandoned(cancel, &job, &origin) {
             return Ok(Vec::new());
         }
-        let mut reads = sampler::harvest_batch(&batch, &[&job.graph])?.remove(0);
+        let mut reads = batch.harvest(&job.graph)?;
         reads.truncate(job.params.num_reads.max(1));
         Ok(reads)
     })();
@@ -1479,6 +1527,12 @@ fn run_fallback(
     };
     let outcome = if out.is_closed() || abandoned(cancel, &job, &origin) {
         Answer::Cancelled
+    } else if let Some(stalled) = stalled {
+        tracing::error!(
+            ?stalled,
+            "fallback Metal batch did not complete; refusing its job"
+        );
+        Answer::Failed(quip_solver_core::SampleError::DeviceBusy)
     } else {
         match result {
             Ok(reads) => Answer::Reads(reads),
@@ -1598,6 +1652,7 @@ fn admit_unit(
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
     window: &mut Instant,
+    stall: StallPolicy,
 ) -> UnitAdmission {
     let empty = pools
         .as_ref()
@@ -1640,7 +1695,7 @@ fn admit_unit(
                     .fold(screen_bytes, usize::saturating_add)
             });
             let started = Instant::now();
-            let result = run_fallback(device, job, origin, reserved, out, gov, cancel);
+            let result = run_fallback(device, job, origin, reserved, out, gov, cancel, stall);
             // Fallback time belongs to the governor, not cascade load.
             *window += started.elapsed();
             if let Err(error) = result {
@@ -1812,6 +1867,7 @@ pub(crate) fn run(
     out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
+    stall: StallPolicy,
 ) {
     let mut config = *settings.lock().unwrap_or_else(|p| p.into_inner());
     let mut controller = store
@@ -1933,6 +1989,7 @@ pub(crate) fn run(
                     gov,
                     cancel,
                     &mut window,
+                    stall,
                 ) {
                     UnitAdmission::Done => {}
                     UnitAdmission::Held(prepared) => {
@@ -2134,6 +2191,7 @@ pub(crate) fn run(
                 gov,
                 cancel,
                 &mut window,
+                stall,
             ) {
                 UnitAdmission::Done => {}
                 UnitAdmission::Held(prepared) => {
@@ -2311,6 +2369,7 @@ mod tests {
     }
     use crate::cascade::stage_array;
     use crate::slots::SlotJob;
+    use crate::streaming::Pending;
     use crate::{IsingGraph, MetalSampler, SampleParams};
     use quip_solver_core::Sampler;
 
@@ -2377,6 +2436,7 @@ mod tests {
             &out,
             &gov,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         let mut seen = [false; 3];
         for _ in 0..3 {
@@ -2477,6 +2537,7 @@ mod tests {
             &out,
             &gov,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         // A full running top-N must screen the salt with no read-back: if
         // the harvest branch that checks `offer_top10` before releasing the
@@ -3333,6 +3394,7 @@ mod tests {
                 &out,
                 &gov,
                 &CancelToken::default(),
+                StallPolicy::default(),
             );
         });
         (runner, outcomes)
@@ -3635,6 +3697,7 @@ mod tests {
                 &out,
                 &gov,
                 &CancelToken::default(),
+                StallPolicy::default(),
             );
         });
         let started = Instant::now();
@@ -4262,6 +4325,7 @@ mod tests {
             &out,
             &gov,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         let mut completed = gov.completed.into_inner();
         completed.push(count - out.capacity());
@@ -4451,6 +4515,7 @@ mod tests {
             &out,
             &governor,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         let result = results.try_recv().unwrap();
         assert!(matches!(result.outcome, StreamOutcome::Completed(Ok(_))));
@@ -4562,6 +4627,72 @@ mod tests {
         ));
     }
 
+    /// A fallback batch whose chunk never retires refuses its job as
+    /// `DeviceBusy` once the stall watchdog's cutoff passes.
+    #[test]
+    fn fallback_rejects_a_wedged_batch_as_busy() {
+        struct Wedged;
+        impl Pending for Wedged {
+            fn retired(&self) -> bool {
+                false
+            }
+            fn gpu_time_us(&self) -> u64 {
+                0
+            }
+        }
+        impl Chunked for Wedged {
+            fn chunk_count(&self) -> usize {
+                1
+            }
+            fn commit_next(&mut self, _cancelled: impl FnMut() -> bool) -> bool {
+                true
+            }
+        }
+        impl FallbackBatch for Wedged {
+            fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus> {
+                None
+            }
+            fn harvest(&self, _graph: &IsingGraph) -> Result<Vec<SamplerResult>, SampleError> {
+                Err(SampleError::Driver("a wedged batch has no reads".into()))
+            }
+        }
+        struct Governor;
+        impl GpuGovernor for Governor {
+            fn should_throttle(&self) -> bool {
+                false
+            }
+            fn budget_scale(&self) -> f64 {
+                1.0
+            }
+            fn record_gpu_busy_us(&self, _: u64) {}
+        }
+        let (out, mut replies) = tokio::sync::mpsc::channel(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let input = job(0, 1);
+        std::thread::spawn(move || {
+            let stall = StallPolicy {
+                secs_per_sweep: 0.0004,
+                floor_secs: Some(0.05),
+            };
+            let result = finish_fallback(
+                Ok(Wedged),
+                input,
+                Origin::Stream,
+                &out,
+                &Governor,
+                &CancelToken::default(),
+                stall,
+            );
+            let _ = done_tx.send(result.is_ok());
+        });
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+        let reply = replies.try_recv().unwrap();
+        assert!(matches!(
+            reply.outcome,
+            StreamOutcome::Completed(Err(quip_solver_core::SampleError::DeviceBusy))
+        ));
+    }
+
     #[test]
     fn fallback_passes_reserved_slot_memory_to_admission() {
         if MetalDevice::device_count() == 0 {
@@ -4588,6 +4719,7 @@ mod tests {
             &out,
             &Governor,
             &CancelToken::default(),
+            StallPolicy::default(),
         )
         .unwrap();
         let reply = replies.try_recv().unwrap();
@@ -4703,6 +4835,7 @@ mod tests {
             &out,
             &gov,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         let mut dropped: Vec<u64> = outcomes
             .try_iter()
