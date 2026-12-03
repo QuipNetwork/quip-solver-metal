@@ -167,16 +167,16 @@ inline uint sit_out_node(uint word_seed, int beta_idx, int sweep, int n) {
     return mulhi(splitmix32(z), uint(n));
 }
 
-// One geometric draw M with P(M >= m) = exp(-2 beta m), capped at
-// MSA_MAX_FIELD: the threshold of one lane of the dense-matrix unit kernel
+// One geometric draw M with P(M >= m) = exp(-2 beta m), capped at `max_field`:
+// the threshold of one lane of the dense-matrix unit kernel
 // (`kernels/msa_dense.metal`), drawn from that lane's own hash.
-inline int geometric_draw(uint u, float two_beta) {
+inline int geometric_draw(uint u, float two_beta, int max_field) {
     if (two_beta <= 0.0f) {
-        return MSA_MAX_FIELD;
+        return max_field;
     }
     float x = min((float(u) + 1.0f) * 2.3283064365386963e-10f, 1.0f);
     float m = floor(-log(x) / two_beta);
-    return int(clamp(m, 0.0f, float(MSA_MAX_FIELD)));
+    return int(clamp(m, 0.0f, float(max_field)));
 }
 
 // ==============================================================================
@@ -537,7 +537,8 @@ struct SplitSpins {
 // local field, `h` and then the CSR slots [pstart, pend) in order,
 // MSA_CHUNK slots per chunk. Each chunk prefetches its couplings and
 // neighbour words once, then adds them to the 32 lane fields, which stay in
-// registers. Slots past `pend` read node 0 with a zero coupling.
+// registers. Slots past `pend` skip the neighbour load and use a zero
+// coupling, since node 0 may be in this colour class.
 template <typename Spins>
 inline void weighted_lane_fields(
     thread weighted_field_t* field,
@@ -558,7 +559,7 @@ inline void weighted_lane_fields(
             int p = base + q;
             bool ok = p < pend;
             jj[q] = ok ? couplings.coupling(p) : weighted_field_t(0);
-            sw[q] = state.get(ok ? my_csr_col_ind[p] : 0);
+            sw[q] = ok ? state.get(my_csr_col_ind[p]) : 0u;
         }
         for (int lane = 0; lane < MSA_LANES; ++lane) {
             weighted_field_t f = field[lane];
@@ -730,10 +731,13 @@ inline int count_satisfied(
         uint x[MSA_UNIT_MAX_DEG + 1];
         #pragma unroll
         for (int q = 0; q < MSA_UNIT_MAX_DEG; ++q) {
-            uint sj = state.get(nb[q]);
-            uint l = neg[q] ^ bi ^ sj;
-            x[q] = nz[q] ? l : 0u;
-            d += int(nz[q]);
+            if (nz[q]) {
+                uint sj = state.get(nb[q]);
+                x[q] = neg[q] ^ bi ^ sj;
+                d += 1;
+            } else {
+                x[q] = 0u;
+            }
         }
         if (first) {
             x[MSA_UNIT_MAX_DEG] = (h != 0) ? ((h < 0) ? ~bi : bi) : 0u;
@@ -778,9 +782,9 @@ inline uint flip_mask(
     }
 #endif
 
-    // Prefetch every neighbour index and coupling before
-    // touching threadgroup memory. Slots past the degree read
-    // node 0 with a zero coupling and contribute nothing.
+    // Prefetch every neighbour index and coupling before touching threadgroup
+    // memory. Padded and zero-bond slots skip the spin load, since node 0 may
+    // be in this colour class.
     int nb[MSA_UNIT_MAX_DEG];
     uint neg[MSA_UNIT_MAX_DEG];
     bool nz[MSA_UNIT_MAX_DEG];
@@ -799,11 +803,14 @@ inline uint flip_mask(
     int d = 0;
     #pragma unroll
     for (int q = 0; q < MSA_UNIT_MAX_DEG; ++q) {
-        uint sj = state.get(nb[q]);
-        // Set on the replicas where bond q is satisfied.
-        uint l = neg[q] ^ bi ^ sj;
-        x[q] = nz[q] ? l : 0u;
-        d += int(nz[q]);
+        if (nz[q]) {
+            // Set on the replicas where bond q is satisfied.
+            uint sj = state.get(nb[q]);
+            x[q] = neg[q] ^ bi ^ sj;
+            d += 1;
+        } else {
+            x[q] = 0u;
+        }
     }
     // A field is one more bond to a spin pinned at +1.
     x[MSA_UNIT_MAX_DEG] = (h != 0) ? ((h < 0) ? ~bi : bi) : 0u;
@@ -814,10 +821,11 @@ inline uint flip_mask(
     return metropolis_lanes(planes, d, q1, q2, rng);
 }
 
-// Per-lane hash of a word update's draw: a splitmix32 finaliser of
-// `(draw, lane)`, so the 32 lanes draw independently (CUDA 66d4b30: shared
-// draws let replicas collapse into one minimum) while the RNG stream
-// advances once per word update.
+// Per-lane hash of a word update's draw or keyed spin base: a splitmix32
+// finaliser of `(draw, lane)`, so the 32 lanes draw independently (CUDA
+// 66d4b30: shared draws let replicas collapse into one minimum). The float
+// and dense paths advance an RNG stream once per word update; the integer
+// weighted sparse path passes `msa_draw_base` without a stream.
 inline uint lane_hash(uint draw, int lane) {
     uint z = (draw ^ uint(lane)) + 0x9e3779b9u;
     z = (z ^ (z >> 16)) * 0x85ebca6bu;

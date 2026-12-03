@@ -4,9 +4,11 @@
 //! The dense-matrix multi-spin kernel (`kernels/msa_dense.metal`): each
 //! update reads one row of an `N * N` coupling matrix instead of a CSR row.
 //! Float paths keep one update rule, so a model both paths hold returns the
-//! same reads. Integer weighted sparse visits every node and accepts a flat
-//! move 15 times in 16; the dense matrix keeps the earlier rule, so those
-//! reads are rescored against the graph.
+//! same reads. Unit models draw a per-lane geometric threshold on the dense
+//! matrix and bit-sliced Bernoulli masks on CSR, so they agree in distribution
+//! rather than spin for spin. Integer weighted sparse visits every node and
+//! accepts a flat move 15 times in 16; the dense matrix keeps the earlier
+//! rule, so those reads are rescored against the graph.
 //!
 //! ```sh
 //! cargo test --release --test msa_dense
@@ -434,16 +436,19 @@ fn dense_and_sparse_unit_agree_in_distribution() {
         ring.j.iter().map(|v| v * 0.25).collect(),
         ring.edges.to_vec(),
     );
-    // The ring plus 20 free spins on zero couplers to node 0. Node 0's row of
-    // 22 passes one 20-neighbour chunk, so the weighted lane takes its
-    // long-row build. A zero coupler adds no energy, so the ring keeps its
-    // distribution.
+    // The ring plus 20 free spins on zero couplers to both node 0 and node 2.
+    // Nodes 0 and 2 are non-adjacent and share colour 0, each with degree 22
+    // (one full 20-neighbour block plus a partial 2-neighbour final block),
+    // so the sparse unit and Float32 long-row walks update node 2 concurrently
+    // with node 0 while padding 18 slots. Zero couplers add no energy, so the
+    // ring keeps its distribution.
     let mut hub_edges = ring.edges.to_vec();
     hub_edges.extend((4..24).map(|v| (0, v)));
+    hub_edges.extend((4..24).map(|v| (2, v)));
     let mut hub_h = ring.h.to_vec();
     hub_h.resize(24, 0.0);
     let mut hub_j = ring.j.to_vec();
-    hub_j.resize(24, 0.0);
+    hub_j.resize(hub_edges.len(), 0.0);
     let hub = IsingGraph::new(hub_h, hub_j, hub_edges);
     // `graph` plus one disconnected spin with field 200.001. The milli gcd is
     // then 1, so the coefficients leave the i8 range and the batch keeps
@@ -557,7 +562,37 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             0.5,
             -5_000,
             Storage::Threadgroup,
+            Some("msa_float"),
+            256,
+            56..=149,
+            730..=906,
             None,
+            None,
+        ),
+        (
+            "Float32 MSA long row",
+            Kernel::Msa,
+            float,
+            &hub,
+            0.5,
+            -5_000,
+            Storage::Threadgroup,
+            Some("msa_float"),
+            256,
+            56..=149,
+            730..=906,
+            None,
+            None,
+        ),
+        (
+            "sparse unit long row",
+            Kernel::Msa,
+            csr,
+            &hub,
+            0.5,
+            -5_000,
+            Storage::Threadgroup,
+            Some("msa_unit_dense"),
             256,
             56..=149,
             730..=906,
@@ -838,6 +873,74 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             );
         }
     }
+
+    // Dense unit acceptance across the 63/64 satisfied-bond boundary. On a
+    // complete ferromagnet K_n (J = -1, h = 0), every spin in an aligned
+    // state has n - 1 satisfied bonds. A draw capped at 63 makes the aligned
+    // state absorbing for n = 65 (degree 64) while n = 64 (degree 63) still
+    // escapes. At fixed beta = 0.03, both have an exact closed-form Boltzmann
+    // aligned fraction (~0.195 for K_64, ~0.217 for K_65) and mix quickly.
+    let ferromagnet_beta = 0.03_f64;
+    for n in [64_usize, 65_usize] {
+        let mut edges = Vec::with_capacity(n * (n - 1) / 2);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                edges.push((i, j));
+            }
+        }
+        let fm = IsingGraph::new(vec![0.0; n], vec![-1.0; edges.len()], edges);
+        let e0 = -((n * (n - 1) / 2) as f64);
+        let aligned_milli = -i64::try_from(n * (n - 1) / 2).unwrap() * 1_000;
+        let mut z = 0.0_f64;
+        let mut binom = 1.0_f64;
+        for k in 0..=n {
+            let m = (n as f64) - 2.0 * (k as f64);
+            let e = -(m * m - n as f64) / 2.0;
+            z += binom * (-ferromagnet_beta * (e - e0)).exp();
+            if k < n {
+                binom *= (n - k) as f64 / (k + 1) as f64;
+            }
+        }
+        let expected_p = 2.0 / z;
+        let reads = 256_usize;
+        let mut aligned_counts = Vec::new();
+        for seed in 0..8 {
+            let p = SampleParams {
+                num_reads: reads,
+                num_sweeps: 512,
+                sweeps_per_beta: 4,
+                beta_range: Some((ferromagnet_beta, ferromagnet_beta)),
+                seed,
+                ..SampleParams::default()
+            };
+            let out = sample_ising_tuned(&dev, &fm, &p, Kernel::Msa, dense(Tuning::default()))
+                .expect("ferromagnet samples");
+            assert_eq!(out.storage, Storage::Dense, "K_{n}");
+            assert_eq!(out.pipeline, "msa_matrix_bits_unit", "K_{n}");
+            let aligned = out
+                .reads
+                .iter()
+                .filter(|r| {
+                    let host = energy_milli(&r.spins, &fm.h, &fm.j, &fm.edges);
+                    assert_eq!(r.energy_milli, host, "K_{n} seed {seed}");
+                    host == aligned_milli
+                })
+                .count();
+            aligned_counts.push(aligned);
+        }
+        let pooled: usize = aligned_counts.iter().sum();
+        let within = |count: usize, total: usize, sds: f64| {
+            let t = total as f64;
+            (count as f64 - t * expected_p).abs()
+                <= sds * (t * expected_p * (1.0 - expected_p)).sqrt()
+        };
+        assert!(
+            aligned_counts.iter().all(|&c| within(c, reads, 6.0)) && within(pooled, 8 * reads, 4.0),
+            "K_{n} dense unit aligned reads {aligned_counts:?} (pooled {pooled}/{}) \
+             outside exact Boltzmann p = {expected_p:.4}",
+            8 * reads
+        );
+    }
 }
 
 /// `params` on a cold fixed schedule, so a field of 0 and a field of 1 flip
@@ -1072,8 +1175,9 @@ const MAX_READS: usize = 256;
 /// GPU time of the dense kernel on complete models, for the planning rate in
 /// `docs/perf/2026-11-12-msa-dense.md`. Each shape runs 256 reads with the
 /// production chunk plan and reports the measured column rate of one
-/// threadgroup and the longest chunk. The large shapes run a few sweeps,
-/// one sweep per chunk, through a model at the old whole-sweep cap.
+/// threadgroup and the longest chunk. The large shapes run a few sweeps
+/// (split into colour-class parts when a sweep exceeds the chunk budget)
+/// through a model at the old whole-sweep cap.
 #[cfg(feature = "measurements")]
 #[test]
 #[ignore = "minutes of device time: run with --release --ignored --nocapture"]

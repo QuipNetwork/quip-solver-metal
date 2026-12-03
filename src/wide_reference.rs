@@ -151,7 +151,7 @@ fn field(c: &Csr, var: usize, spins: &[i32]) -> i32 {
 
 // Heat-bath rule: set +1 when f < -cut, set -1 when f > cut, and otherwise
 // set +1 when 2 * i64::from(f) * beta_fixed < -table[r] with r = rng & (NEGLOG_LEN - 1).
-// |f| <= cut guarantees |2 * f * beta_fixed| <= |table[0]| << i64::MAX.
+// |f| <= cut guarantees |2 * f * beta_fixed| <= |table[0]|, far below i64::MAX.
 fn heat_bath_spin(f: i32, beta_fixed: i64, cut: i64, table: &[i64], rng: &mut Xoshiro) -> i32 {
     if i64::from(f) < -cut {
         1

@@ -251,7 +251,7 @@ kernel void sa_matrix_anneal(
 
 #ifdef QUIP_WIDE
                 // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
-                // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0] << i64::MAX
+                // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0], far below i64::MAX
                 // (Metal has no 64-bit multiply overflow trap).
                 bool flip_spin = de <= 0;
                 if (!flip_spin && de <= cut) {

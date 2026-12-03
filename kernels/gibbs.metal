@@ -259,7 +259,7 @@ inline int8_t metropolis_update(
 #ifdef QUIP_WIDE
 // Heat-bath rule: set +1 when f < -cut, set -1 when f > cut, and otherwise
 // set +1 when 2 * long(f) * beta_fixed < -table[r] with r = rng & (NEGLOG_LEN - 1).
-// |f| <= cut guarantees |2 * long(f) * beta_fixed| <= |table[0]| << i64::MAX
+// |f| <= cut guarantees |2 * long(f) * beta_fixed| <= |table[0]|, far below i64::MAX
 // (Metal has no 64-bit multiply overflow trap).
 // The host binds update_mode 0 (heat-bath) for every Gibbs dispatch, so the
 // wide build has no Metropolis arm.

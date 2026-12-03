@@ -111,25 +111,26 @@ const ONE_CHUNK: f64 = 1e18;
 fn a_spilled_run_matches_an_all_threadgroup_run() {
     let dev = MetalDevice::open(0).unwrap();
     let p = params(64, 64, 4, 7);
-    for (path, degree) in [
-        (Path::Int, 20),
-        (Path::Int8, 20),
-        (Path::Float, 20),
-        (Path::Int, 40),
+    for (path, nodes, degree) in [
+        (Path::Int, 5_000, 20),
+        (Path::Int8, 5_000, 20),
+        (Path::Float, 5_000, 20),
+        (Path::Int, 5_000, 40),
+        (Path::Int8, 6_200, 40),
     ] {
-        let graph = circulant(5_000, degree, path);
+        let graph = circulant(nodes, degree, path);
         let whole = Tuning {
             planning_rate: Some(ONE_CHUNK),
             ..Tuning::default()
         };
-        // K = 5,000: every word in threadgroup memory.
+        // K = nodes: every word in threadgroup memory.
         let all = run(&dev, &graph, &p, whole);
-        assert_eq!(all.plan.len(), 1, "{path:?} degree {degree}");
+        assert_eq!(all.plan.len(), 1, "{path:?} n={nodes} degree {degree}");
         assert_eq!(all.reads.len(), 64);
         for (cap, rate, exact) in [
             (1_000, Some(ONE_CHUNK), false),
             (0, Some(ONE_CHUNK), false),
-            (4_999, Some(ONE_CHUNK), false),
+            (nodes - 1, Some(ONE_CHUNK), false),
             // Spilled and split into one-sweep windows: the threadgroup
             // prefix persists across every chunk.
             (1_000, Some(1.0), false),
@@ -183,7 +184,7 @@ fn a_unit_model_past_threadgroup_memory_spills() {
 fn a_long_rung_splits_into_sweep_windows() {
     let dev = MetalDevice::open(0).unwrap();
     let p = params(64, 16, 4, 5);
-    for path in [Path::Int, Path::Float] {
+    for path in [Path::Int, Path::Float, Path::Unit] {
         let graph = circulant(1_000, 20, path);
         let unsplit = run(
             &dev,

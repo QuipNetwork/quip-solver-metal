@@ -125,14 +125,10 @@ const MSA_SRC: &str = include_str!("../kernels/msa.metal");
 /// spin stores, and coefficient types; see `kernels/msa_dense.metal`.
 const MSA_DENSE_SRC: &str = include_str!("../kernels/msa_dense.metal");
 
-/// Prepended to a dense-matrix multi-spin variant whose matrix holds two bit
-/// planes per 32 columns (a unit model).
+/// Prepended to the dense-matrix multi-spin variant whose matrix holds two bit
+/// planes per 32 columns (a unit model, accepting with a per-lane geometric
+/// threshold capped at the node's bond count).
 const MSA_MATRIX_BITS_DEFINE: &str = "#define QUIP_MSA_MATRIX_BITS 1\n";
-
-/// Prepended to the bit-matrix variant that accepts with a geometric
-/// threshold per lane instead of the weighted lane's fixed-point acceptance
-/// table.
-const MSA_MATRIX_UNIT_DEFINE: &str = "#define QUIP_MSA_MATRIX_UNIT 1\n";
 
 /// The dense-matrix kernel source after the `defines` of its variant.
 fn msa_matrix(defines: &str) -> String {
@@ -241,13 +237,10 @@ pub(crate) enum PipelineId {
     /// `Msa` for a unit model that is both past one chunk and past
     /// threadgroup memory.
     MsaUnitDenseSpill,
-    /// Dense-matrix multi-spin (`kernels/msa_dense.metal`) for a unit model
-    /// the unit kernel would run: a bit matrix and a geometric threshold per
-    /// lane.
+    /// Dense-matrix multi-spin (`kernels/msa_dense.metal`) for a unit model:
+    /// a bit matrix and a per-lane geometric threshold capped at the node's
+    /// bond count.
     MsaMatrixBitsUnit,
-    /// Dense-matrix multi-spin for a unit model the weighted lane would run:
-    /// a bit matrix and the fixed-point acceptance table.
-    MsaMatrixBits,
     /// Dense-matrix multi-spin with an `int8_t` matrix in scale units.
     MsaMatrixI8,
     /// Dense-matrix multi-spin with an `int` matrix in scale units.
@@ -302,7 +295,7 @@ struct Build {
 
 impl PipelineId {
     /// Every pipeline, in discriminant order.
-    pub(crate) const ALL: [Self; 58] = [
+    pub(crate) const ALL: [Self; 57] = [
         Self::Sa,
         Self::SaWide,
         Self::SaFloat,
@@ -342,7 +335,6 @@ impl PipelineId {
         Self::MsaUnitSpill,
         Self::MsaUnitDenseSpill,
         Self::MsaMatrixBitsUnit,
-        Self::MsaMatrixBits,
         Self::MsaMatrixI8,
         Self::MsaMatrixInt,
         Self::MsaMatrixFloat,
@@ -408,7 +400,6 @@ impl PipelineId {
             Self::MsaUnitSpill => "msa_unit_spill",
             Self::MsaUnitDenseSpill => "msa_unit_dense_spill",
             Self::MsaMatrixBitsUnit => "msa_matrix_bits_unit",
-            Self::MsaMatrixBits => "msa_matrix_bits",
             Self::MsaMatrixI8 => "msa_matrix_i8",
             Self::MsaMatrixInt => "msa_matrix_int",
             Self::MsaMatrixFloat => "msa_matrix_float",
@@ -483,11 +474,7 @@ impl PipelineId {
             Self::MsaUnitDense => (msa_dense(MSA_SRC), MSA),
             Self::MsaUnitSpill => (msa_spill_only(MSA_SRC), MSA),
             Self::MsaUnitDenseSpill => (msa_spill(MSA_SRC), MSA),
-            Self::MsaMatrixBitsUnit => (
-                msa_matrix(&format!("{MSA_MATRIX_BITS_DEFINE}{MSA_MATRIX_UNIT_DEFINE}")),
-                MSA_MATRIX,
-            ),
-            Self::MsaMatrixBits => (msa_matrix(MSA_MATRIX_BITS_DEFINE), MSA_MATRIX),
+            Self::MsaMatrixBitsUnit => (msa_matrix(MSA_MATRIX_BITS_DEFINE), MSA_MATRIX),
             Self::MsaMatrixI8 => (msa_matrix(&wide_i8_defines), MSA_MATRIX),
             Self::MsaMatrixInt => (msa_matrix(""), MSA_MATRIX),
             Self::MsaMatrixFloat => (msa_matrix(FLOAT_DEFINE), MSA_MATRIX),
@@ -632,7 +619,6 @@ impl MetalDevice {
             (PipelineId::GibbsMatrixWideI8, 128),
             (PipelineId::GibbsMatrixInt, 128),
             (PipelineId::MsaMatrixBitsUnit, crate::sampler::MSA_LANES),
-            (PipelineId::MsaMatrixBits, crate::sampler::MSA_LANES),
             (PipelineId::MsaMatrixI8, crate::sampler::MSA_LANES),
             (PipelineId::MsaMatrixInt, crate::sampler::MSA_LANES),
             (PipelineId::MsaMatrixFloat, crate::sampler::MSA_LANES),
@@ -974,10 +960,6 @@ mod tests {
                 dev.pipeline(PipelineId::MsaMatrixBitsUnit).unwrap(),
             ),
             (
-                "msa_matrix_bits",
-                dev.pipeline(PipelineId::MsaMatrixBits).unwrap(),
-            ),
-            (
                 "msa_matrix_i8",
                 dev.pipeline(PipelineId::MsaMatrixI8).unwrap(),
             ),
@@ -1064,7 +1046,6 @@ mod tests {
         PipelineId::GibbsMatrixInt,
         PipelineId::GibbsMatrixFloat,
         PipelineId::MsaMatrixBitsUnit,
-        PipelineId::MsaMatrixBits,
         PipelineId::MsaMatrixI8,
         PipelineId::MsaMatrixInt,
         PipelineId::MsaMatrixFloat,

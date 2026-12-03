@@ -229,8 +229,9 @@ const LIMIT_NODES: usize = 1_673;
 /// GPU time of the dense kernel on complete models, for the planning rate in
 /// `docs/perf/2026-11-12-gibbs-dense.md`. Each shape runs 256 reads with the
 /// production chunk plan and reports the measured column rate of one SIMD
-/// group and the longest chunk. The large shapes run a few sweeps, one sweep
-/// per chunk, up to the largest model the admission accepts.
+/// group and the longest chunk. The large shapes run a few sweeps (split into
+/// colour-class parts when a sweep exceeds the chunk budget) up to the old
+/// whole-sweep cap.
 #[test]
 #[ignore = "minutes of device time: run with --release --ignored --nocapture"]
 fn dense_rates() {

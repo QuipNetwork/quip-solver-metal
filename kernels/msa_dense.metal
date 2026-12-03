@@ -39,11 +39,11 @@
 //   `the_dense_path_matches_the_sparse_path` (tests/msa_dense.rs) pins it
 //   with a model whose fields round differently in another order.
 // - Every dense tier draws acceptance per lane via `lane_hash(draw, lane)`.
-//   Weighted and float tiers therefore stay bit-identical to the sparse
-//   weighted and float kernels. Dense unit (`QUIP_MSA_MATRIX_UNIT`) draws a
-//   geometric threshold per lane from that hash, while the sparse unit
-//   kernel reads bit-sliced Bernoulli masks (`metropolis_lanes`), so the two
-//   unit paths agree in distribution, not bit for bit.
+//   Float tiers stay bit-identical to the sparse float kernel. Dense unit
+//   (`QUIP_MSA_MATRIX_BITS`) draws a geometric threshold per lane from that
+//   hash, capped at the node's bond count `d`, while the sparse unit kernel
+//   reads bit-sliced Bernoulli masks (`metropolis_lanes`), so the two unit
+//   paths agree in distribution, not bit for bit.
 // Spin words [0, shared_spins) live in threadgroup memory and the rest in
 // `persistent_state`, as `SplitSpins` keeps them. The host scores every read.
 
@@ -132,7 +132,7 @@ kernel void msa_matrix_anneal(
     constant int& beta_count [[buffer(22)]],
     device uint* persistent_state [[buffer(23)]],          // [num_threadgroups * N] spin words
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * V * 4]
-#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_UNIT)
+#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_BITS)
     device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] -ln(u) table and (beta_fixed, cut) per problem and rung
 #endif
     constant int& shared_spins [[buffer(26)]],
@@ -210,7 +210,7 @@ kernel void msa_matrix_anneal(
     for (int beta_idx = beta_start; beta_idx < beta_end; beta_idx++) {
         float beta = beta_schedule[ladder + ulong(beta_idx)];
         float two_beta = 2.0f * beta;
-#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_UNIT)
+#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_BITS)
         ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
         long beta_fixed = wide_accept[rung_off];
         int cut = int(wide_accept[rung_off + 1ul]);
@@ -271,25 +271,13 @@ kernel void msa_matrix_anneal(
                         satisfied += int(popcount(nz & (neg ^ mine_word ^ sj)));
                         d += int(popcount(nz));
                     }
-#ifdef QUIP_MSA_MATRIX_UNIT
                     // Metropolis by threshold: flip where L <= (d + M) / 2,
-                    // with an independent geometric draw per lane.
-                    // Only a model of degree at most MSA_UNIT_MAX_DEG takes
-                    // this build, so d <= 21 and the draw's cap of
-                    // MSA_MAX_FIELD never binds.
-                    int m = geometric_draw(lane_hash(draw, int(lane)), two_beta);
+                    // with an independent geometric draw per lane capped at
+                    // this node's bond count `d` so any degree up to 2^24 is
+                    // exact.
+                    int m = geometric_draw(lane_hash(draw, int(lane)), two_beta, d);
                     int limit = (d + m) >> 1;
                     accept = limit >= d || satisfied <= limit;
-#else
-                    // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
-                    // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
-                    // long(de) * beta_fixed <= table[0] << i64::MAX
-                    // (Metal has no 64-bit multiply overflow trap).
-                    // s_i * field is d - 2L units, so de = -2 s_i field = 2000 (2L - d).
-                    int de = 2000 * (2 * satisfied - d);
-                    accept = de <= 0 || (de <= cut && long(de) * beta_fixed <
-                        wide_accept[lane_hash(draw, int(lane)) & uint(NEGLOG_LEN - 1)]);
-#endif
 #else
                     weighted_field_t field = weighted_field_t(my_h[var]);
                     int blocks = (n + 31) / 32;
@@ -319,7 +307,7 @@ kernel void msa_matrix_anneal(
 #else
                     // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
                     // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
-                    // long(de) * beta_fixed <= table[0] << i64::MAX
+                    // long(de) * beta_fixed <= table[0], far below i64::MAX
                     // (Metal has no 64-bit multiply overflow trap).
                     int de = mine ? 2 * field : -2 * field;
                     accept = de <= 0 || (de <= cut && long(de) * beta_fixed <
