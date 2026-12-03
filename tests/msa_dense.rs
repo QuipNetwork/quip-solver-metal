@@ -593,12 +593,19 @@ fn dense_and_sparse_unit_agree_in_distribution() {
         h.push(200.001);
         IsingGraph::new(h, graph.j.to_vec(), graph.edges.to_vec())
     };
-    // The ring plus `k` free spins, which join the class of nodes 0 and 2.
-    // That class of `k + 2` nodes takes the byte layouts of the weighted
-    // lanes: one byte past 32 nodes, two past 256, four past 512.
+    // The ring plus `k` uncoupled spins, which join the class of nodes 0
+    // and 2. That class of `k + 2` nodes takes the byte layouts of the
+    // weighted lanes: one byte past 32 nodes, two past 256, four past 512.
+    // Spin 4 carries the field FREE_FIELD and the others none, so spin 4 is
+    // +1 with probability 1 / (1 + exp(2 * beta * FREE_FIELD)) whatever the
+    // ring does.
+    const FREE: usize = 4;
+    const FREE_FIELD: f64 = 0.5;
+    const FREE_FIELD_MILLI: i64 = 500;
     let padded = |k: usize| {
         let mut h = ring.h.to_vec();
         h.resize(4 + k, 0.0);
+        h[FREE] = FREE_FIELD;
         IsingGraph::new(h, ring.j.to_vec(), ring.edges.to_vec())
     };
     let (padded_60, padded_300, padded_600) = (padded(60), padded(300), padded(600));
@@ -632,6 +639,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
         per_seed,
         pooled,
         split,
+        free,
     ) in [
         (
             "sparse MSA",
@@ -645,6 +653,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             1_024,
             315..=503,
             3_095..=3_449,
+            None,
             None,
         ),
         (
@@ -660,6 +669,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             None,
+            None,
         ),
         (
             "sparse SA",
@@ -673,6 +683,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
             None,
         ),
         (
@@ -688,6 +699,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             None,
+            None,
         ),
         (
             "weighted I32",
@@ -702,6 +714,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             Some(ReplicaSplit::Lanes),
+            None,
         ),
         (
             "weighted F32",
@@ -716,6 +729,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             Some(ReplicaSplit::Lanes),
+            None,
         ),
         (
             "weighted F32, coefficients x0.25",
@@ -729,6 +743,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
             None,
         ),
         (
@@ -744,6 +759,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             None,
+            None,
         ),
         (
             "weighted F32 spill",
@@ -757,6 +773,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
             None,
         ),
         (
@@ -772,6 +789,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             None,
+            None,
         ),
         (
             "weighted F32 int spill",
@@ -785,6 +803,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
             None,
         ),
         (
@@ -800,6 +819,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             Some(ReplicaSplit::Bytes(1)),
+            Some(FREE),
         ),
         (
             "weighted I32 two bytes",
@@ -814,6 +834,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             Some(ReplicaSplit::Bytes(2)),
+            Some(FREE),
         ),
         (
             "weighted I32 four bytes",
@@ -828,6 +849,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             Some(ReplicaSplit::Bytes(4)),
+            Some(FREE),
         ),
         (
             "weighted F32 four bytes",
@@ -842,10 +864,12 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             56..=149,
             730..=906,
             Some(ReplicaSplit::Bytes(4)),
+            Some(FREE),
         ),
     ] {
         let mut total = 0;
         let mut counts = Vec::new();
+        let mut free_ups = Vec::new();
         for seed in 0..8 {
             let p = SampleParams {
                 num_reads: reads,
@@ -883,6 +907,33 @@ fn dense_and_sparse_unit_agree_in_distribution() {
                     "{label} seed {seed}: replicas that start together stay together"
                 );
             }
+            if let Some(v) = free {
+                // The uncoupled spin's flips depend only on its own spin and
+                // its draw. Lanes of one byte that start with the same spin
+                // and share a draw would flip as one for every sweep, so
+                // some such pair of word 0 must end apart.
+                let start = initial_words(seed, u32::try_from(v + 1).unwrap())[v];
+                let diverged = out
+                    .reads
+                    .chunks(8)
+                    .take(4)
+                    .enumerate()
+                    .any(|(byte, lanes)| {
+                        let mut ends: BTreeMap<i8, BTreeSet<i8>> = BTreeMap::new();
+                        for (i, read) in lanes.iter().enumerate() {
+                            let lane = byte * 8 + i;
+                            ends.entry(lane_spin(start, lane))
+                                .or_default()
+                                .insert(read.spins[v]);
+                        }
+                        ends.values().any(|end| end.len() > 1)
+                    });
+                assert!(
+                    diverged,
+                    "{label} seed {seed}: replicas of one byte that start with the same spin {v} never part"
+                );
+                free_ups.push(out.reads.iter().filter(|read| read.spins[v] == 1).count());
+            }
             assert_eq!(out.reads.len(), reads, "{label}");
             let ground = out
                 .reads
@@ -890,7 +941,10 @@ fn dense_and_sparse_unit_agree_in_distribution() {
                 .filter(|read| {
                     let host = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
                     assert_eq!(read.energy_milli, host, "{label} seed {seed}");
-                    host == ground_milli
+                    // The uncoupled spin's own energy, `FREE_FIELD * s`.
+                    let free_milli =
+                        free.map_or(0, |v| FREE_FIELD_MILLI * i64::from(read.spins[v]));
+                    host - free_milli == ground_milli
                 })
                 .count();
             counts.push(ground);
@@ -904,6 +958,22 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             pooled.contains(&total),
             "{label}: {total} pooled ground reads outside {pooled:?}"
         );
+        if free.is_some() {
+            // The exact single-spin probability of +1, within six standard
+            // deviations per seed and four pooled.
+            let up = 1.0 / (1.0 + (2.0 * beta * FREE_FIELD).exp());
+            let within = |count: usize, n: usize, sds: f64| {
+                let n = n as f64;
+                (count as f64 - n * up).abs() <= sds * (n * up * (1.0 - up)).sqrt()
+            };
+            let pooled_ups: usize = free_ups.iter().sum();
+            assert!(
+                free_ups.iter().all(|&count| within(count, reads, 6.0))
+                    && within(pooled_ups, 8 * reads, 4.0),
+                "{label}: uncoupled spin at +1 in {free_ups:?} of {reads} reads per seed, \
+                 expected probability {up:.6}"
+            );
+        }
     }
 }
 
