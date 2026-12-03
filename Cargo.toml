@@ -29,6 +29,10 @@ path = "src/bin/quip_metal_msa.rs"
 name = "quip-metal-otsuka"
 path = "src/bin/quip_metal_otsuka.rs"
 
+[[bin]]
+name = "quip-metal-msa-descent"
+path = "src/bin/quip_metal_msa_descent.rs"
+
 # The solver contract (quip-proto, quip-protocol, quip-solver-core) is
 # published to crates.io, from quip.network/quip-solver-core. The other miner
 # repositories consume the same published versions, so all backends resolve
@@ -63,6 +67,8 @@ long-tests = []
 
 [dev-dependencies]
 quip-solver-conformance = "0.0.17"
+# Hashes of the descent parity fixture, the version the core crate already locks.
+blake3 = "=1.8.5"
 tonic = "=0.12.3"
 tokio-stream = { version = "=0.1.19", features = ["net"] }
 tempfile = "3.27.0"

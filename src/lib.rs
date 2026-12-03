@@ -1,11 +1,13 @@
 //! Metal Ising samplers.
 //!
-//! Four binaries share this library:
+//! Five binaries share this library:
 //! - `quip-metal-sa` — Metropolis simulated annealing on one Apple GPU
 //! - `quip-metal-msa` — multi-spin annealing on selected Metal and ANE engines
 //! - `quip-metal-gibbs` — single-site heat-bath Gibbs on one Apple GPU
 //! - `quip-metal-otsuka` — the Otsuka cluster anneal on twisted-ice-dimer
 //!   family jobs, and Metal SA on every other job
+//! - `quip-metal-msa-descent` — multi-spin annealing on the Metal GPU, then
+//!   the `msa-nat-loop/1` host descent ([`descent`])
 //!
 //! Kernels take **explicit per-job** CSR buffers from the host (no kernel-side
 //! nonce economy / rotating slots). Solution energies are always scored with
@@ -50,6 +52,7 @@ compile_error!(
 
 pub mod capacity;
 pub mod cluster;
+pub mod descent;
 pub mod probe;
 pub mod sampler;
 
@@ -1224,16 +1227,29 @@ pub fn run_metal<A: KernelTag>(
     stall: streaming::StallPolicy,
 ) -> ExitCode {
     run(id, common, || {
-        let inner = combined::CombinedSampler::new(A::KERNEL, device, utilization, yielding)
-            .with_engines(engines)
-            .with_stall(stall);
-        if common.check {
-            inner.check()?;
-        }
-        Ok(TaggedSampler::<A> {
-            inner,
-            _kernel: std::marker::PhantomData,
-        })
+        open_tagged::<A>(device, utilization, yielding, engines, stall, common.check)
+    })
+}
+
+/// The engine router of tag `A` with `engines` and `stall`. The engines open
+/// on first use, unless `check` opens them now.
+pub(crate) fn open_tagged<A: KernelTag>(
+    device: usize,
+    utilization: u32,
+    yielding: bool,
+    engines: EngineOverride,
+    stall: streaming::StallPolicy,
+    check: bool,
+) -> Result<TaggedSampler<A>, quip_solver_core::OpenError> {
+    let inner = combined::CombinedSampler::new(A::KERNEL, device, utilization, yielding)
+        .with_engines(engines)
+        .with_stall(stall);
+    if check {
+        inner.check()?;
+    }
+    Ok(TaggedSampler::<A> {
+        inner,
+        _kernel: std::marker::PhantomData,
     })
 }
 
