@@ -595,7 +595,11 @@ impl MetalDevice {
     }
 }
 
-fn check_threadgroup_width(entry: &str, maximum: usize, dispatch: usize) -> Result<(), MetalError> {
+pub(crate) fn check_threadgroup_width(
+    entry: &str,
+    maximum: usize,
+    dispatch: usize,
+) -> Result<(), MetalError> {
     if dispatch > maximum {
         return Err(MetalError::Driver(format!(
             "{entry} dispatch needs {dispatch} threads per threadgroup, but the pipeline admits {maximum}"
@@ -604,7 +608,7 @@ fn check_threadgroup_width(entry: &str, maximum: usize, dispatch: usize) -> Resu
     Ok(())
 }
 
-fn compile_pipeline(
+pub(crate) fn compile_pipeline(
     device: &Device,
     source: &str,
     entry: &str,
