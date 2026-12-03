@@ -1153,15 +1153,24 @@ impl<A: KernelTag> quip_solver_core::Sampler for TaggedSampler<A> {
     }
 }
 
+/// Engine settings a binary's command line sets before the first job.
+/// `None` keeps the default; backend TOML can still change the setting later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineOverride {
+    /// `Some(false)` turns the ANE off, as `enable_ane = false` does.
+    pub enable_ane: Option<bool>,
+}
+
 /// Run one miner identity with the selected engines. Session engines open on
-/// first use, after backend configuration arrives. `--check` opens the default
-/// engines: Metal for every algorithm, plus ANE for MSA.
+/// first use, after backend configuration arrives. `--check` opens the enabled
+/// engines: Metal for every algorithm, plus ANE for MSA unless `engines` turns
+/// it off.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use quip_solver_core::CommonArgs;
-/// use quip_solver_metal::{host_identity, run_metal, Kernel, SaTag};
+/// use quip_solver_metal::{host_identity, run_metal, EngineOverride, Kernel, SaTag};
 ///
 /// let common = CommonArgs {
 ///     quip_coordinator: None,
@@ -1173,7 +1182,7 @@ impl<A: KernelTag> quip_solver_core::Sampler for TaggedSampler<A> {
 ///     sweeps_per_beta: None,
 /// };
 /// let identity = host_identity(Kernel::Sa, None).unwrap();
-/// let _code = run_metal::<SaTag>(identity, &common, 0, 100, false);
+/// let _code = run_metal::<SaTag>(identity, &common, 0, 100, false, EngineOverride::default());
 /// ```
 pub fn run_metal<A: KernelTag>(
     id: BackendIdentity,
@@ -1181,9 +1190,11 @@ pub fn run_metal<A: KernelTag>(
     device: usize,
     utilization: u32,
     yielding: bool,
+    engines: EngineOverride,
 ) -> ExitCode {
     run(id, common, || {
-        let inner = combined::CombinedSampler::new(A::KERNEL, device, utilization, yielding);
+        let inner = combined::CombinedSampler::new(A::KERNEL, device, utilization, yielding)
+            .with_engines(engines);
         if common.check {
             inner.check()?;
         }

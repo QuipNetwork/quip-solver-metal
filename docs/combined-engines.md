@@ -13,11 +13,12 @@ enable_metal = true
 | `quip-metal-sa` | Uses Metal. `enable_ane` has no effect on jobs. |
 | `quip-metal-gibbs` | Uses Metal. `enable_ane` has no effect on jobs. |
 
-To use only Metal, set `enable_ane = false`. To use only ANE for MSA, set `enable_metal = false`.
+To use only Metal, set `enable_ane = false`, or start `quip-metal-msa` with `--no-ane`. The flag sets `enable_ane = false` before the first job. To use only ANE for MSA, set `enable_metal = false`.
 Disabling Metal for SA or Gibbs is invalid because those algorithms have no ANE engine. Disabling both engines is also invalid.
 
 The miner keeps one coordinator connection and one identity. Each job goes to one engine and returns at most one result.
 For one `--solve` job, Metal takes priority when it can run the job. ANE handles jobs that cannot use Metal.
+In a stream, a model of 6,016 nodes or fewer goes to ANE first and spills to Metal. A larger model goes to Metal first and spills to ANE.
 Metal keeps its batched stream. The router reserves at most one job for ANE.
 A bounded queue lets ready Metal work pass a job that must wait for ANE.
 

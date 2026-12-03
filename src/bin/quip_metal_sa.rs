@@ -7,7 +7,7 @@
 
 use clap::Parser;
 use quip_solver_core::CommonArgs;
-use quip_solver_metal::{host_identity, run_metal, Kernel, SaTag};
+use quip_solver_metal::{host_identity, run_metal, EngineOverride, Kernel, SaTag};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -62,5 +62,6 @@ fn main() -> ExitCode {
         cli.device,
         cli.utilization,
         cli.yielding,
+        EngineOverride::default(),
     )
 }

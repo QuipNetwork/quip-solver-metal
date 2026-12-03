@@ -12,7 +12,7 @@
 
 use clap::Parser;
 use quip_solver_core::CommonArgs;
-use quip_solver_metal::{host_identity, run_metal, Kernel, MsaTag};
+use quip_solver_metal::{host_identity, run_metal, EngineOverride, Kernel, MsaTag};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -32,6 +32,10 @@ struct Cli {
     /// Yield to other GPU users under thermal/display pressure.
     #[arg(long, default_value_t = false)]
     yielding: bool,
+    /// Turn off the Apple Neural Engine and run every job on the Metal GPU,
+    /// as `enable_ane = false` in the backend TOML does.
+    #[arg(long)]
+    no_ane: bool,
     /// Advertise at most this many nodes. Default: the largest count the
     /// capacity model and the one-sweep limit admit on this host. A value
     /// past that limit is a configuration error.
@@ -73,12 +77,31 @@ fn main() -> ExitCode {
         cli.device,
         cli.utilization,
         cli.yielding,
+        engines(&cli),
     )
+}
+
+/// The engine settings the command line sets before the first job.
+fn engines(cli: &Cli) -> EngineOverride {
+    EngineOverride {
+        enable_ane: cli.no_ane.then_some(false),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_ane_flag_disables_ane() {
+        let parsed = Cli::try_parse_from(["quip-metal-msa", "--solve", "--no-ane"]);
+        assert_eq!(
+            parsed.map(|cli| engines(&cli).enable_ane).ok(),
+            Some(Some(false))
+        );
+        let parsed = Cli::try_parse_from(["quip-metal-msa", "--solve"]);
+        assert_eq!(parsed.map(|cli| engines(&cli).enable_ane).ok(), Some(None));
+    }
 
     #[test]
     fn capacity_probe_conflicts_with_ane_worker() {

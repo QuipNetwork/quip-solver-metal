@@ -65,6 +65,17 @@ impl CombinedSampler {
         }
     }
 
+    /// Apply command-line engine settings before the first job.
+    pub(crate) fn with_engines(self, engines: crate::EngineOverride) -> Self {
+        if let Some(value) = engines.enable_ane {
+            self.settings
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .enable_ane = value;
+        }
+        self
+    }
+
     fn metal(&self) -> Result<&MetalSampler, SampleError> {
         let result = self.metal.get_or_init(|| {
             let device = crate::metal_device::MetalDevice::open(self.device)
@@ -374,8 +385,8 @@ fn eligibility(
     let n = graph.h.len();
     // An MSA model past the unit kernel's nodes runs on the batch path's
     // spill build, which the resident runner bounds by its capacity
-    // footprint. Metal takes such a model only when the ANE cannot.
-    let spill = kernel == Kernel::Msa && n > crate::sampler::kernel_max_nodes(kernel);
+    // footprint.
+    let spill = past_msa_frame(kernel, n);
     // Every kernel runs a model past its frame on a spill build that the
     // capacity footprint bounds.
     let mut metal = cfg.enable_metal
@@ -451,7 +462,23 @@ fn eligibility(
             }
         }
     }
-    [metal && !(spill && ane), ane]
+    [metal, ane]
+}
+
+/// An MSA model past the unit kernel's threadgroup frame.
+fn past_msa_frame(kernel: Kernel, n: usize) -> bool {
+    kernel == Kernel::Msa && n > crate::sampler::kernel_max_nodes(kernel)
+}
+
+/// The order the stream router tries engines in (0 is Metal, 1 is the ANE).
+/// A model within the unit frame tries the ANE first and spills overflow to
+/// Metal. Past the frame the Metal GPU is faster, so it goes first.
+fn stream_order(kernel: Kernel, n: usize) -> [usize; 2] {
+    if past_msa_frame(kernel, n) {
+        [0, 1]
+    } else {
+        [1, 0]
+    }
 }
 
 trait StreamEngine: Sync {
@@ -697,7 +724,8 @@ impl Router<'_> {
                             eligible
                         }
                     };
-                    let selected = [1, 0].into_iter().find(|&engine| {
+                    let order = stream_order(self.kernel, job.graph.h.len());
+                    let selected = order.into_iter().find(|&engine| {
                         eligible[engine] && !dead[engine] && active[engine].len() < limits[engine]
                     });
                     if let Some(engine) = selected {
@@ -994,9 +1022,22 @@ mod tests {
             h.events.recv_timeout(Duration::from_secs(2)).unwrap(),
             (1, 0)
         );
-        let mut large = job(1);
-        large.graph = IsingGraph::new(vec![0.0; crate::sampler::MSA_MAX_NODES + 1], vec![], vec![]);
-        h.jobs.blocking_send(large).unwrap();
+        // A hub of 63 zero couplings: within the ANE's nonzero degree, but
+        // one dense-matrix sweep is past the Metal one-sweep limit.
+        let mut ane_only = job(1);
+        let edges: Vec<(usize, usize)> = (1..64).map(|v| (0, v)).collect();
+        ane_only.graph = IsingGraph::new(vec![0.0; 5_000], vec![0.0; edges.len()], edges);
+        assert_eq!(
+            eligibility(
+                Kernel::Msa,
+                &ane_only.graph,
+                &ane_only.params,
+                config(true, true),
+                &mut EdgeFactsCache::default()
+            ),
+            [false, true]
+        );
+        h.jobs.blocking_send(ane_only).unwrap();
         h.jobs.blocking_send(job(2)).unwrap();
         // The ANE remains blocked. The later small job must reach Metal.
         assert_eq!(
@@ -1181,7 +1222,54 @@ mod tests {
         sampler.apply_config("enable_metal = true");
         j.graph = IsingGraph::new(vec![0.0; crate::sampler::MSA_MAX_NODES + 1], vec![], vec![]);
         assert!(matches!(sampler.sample(&j.graph, &j.params),
-            Err(SampleError::DeviceFault(message)) if message == "selected ANE"));
+            Err(SampleError::DeviceFault(message)) if message == "selected Metal"));
+    }
+
+    #[test]
+    fn mid_size_unit_models_prefer_metal() {
+        let n = 10_000;
+        let edges: Vec<(usize, usize)> = (0..n).map(|u| (u, (u + 1) % n)).collect();
+        let mut j = job(1);
+        j.graph = IsingGraph::new(vec![1.0; n], vec![-1.0; edges.len()], edges);
+        assert_eq!(
+            eligibility(
+                Kernel::Msa,
+                &j.graph,
+                &j.params,
+                config(true, true),
+                &mut EdgeFactsCache::default()
+            ),
+            [true, true]
+        );
+        assert_eq!(stream_order(Kernel::Msa, n), [0, 1]);
+        assert_eq!(
+            stream_order(Kernel::Msa, crate::sampler::MSA_MAX_NODES),
+            [1, 0]
+        );
+        // The router hands the mid-size model to Metal while the ANE is idle.
+        let h = harness(Kernel::Msa, config(true, true), false, false);
+        h.jobs.blocking_send(j).unwrap();
+        assert_eq!(
+            h.events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (0, 1)
+        );
+        h.gates[0].store(true, Ordering::Release);
+        drop(h.jobs);
+        h.done.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn no_ane_flag_disables_ane() {
+        let sampler =
+            CombinedSampler::new(Kernel::Msa, 0, 100, false).with_engines(crate::EngineOverride {
+                enable_ane: Some(false),
+            });
+        let cfg = settings(&sampler.settings);
+        assert!(!cfg.enable_ane);
+        assert!(cfg.enable_metal);
+        let defaults =
+            CombinedSampler::new(Kernel::Msa, 0, 100, false).with_engines(Default::default());
+        assert!(settings(&defaults.settings).enable_ane);
     }
 
     #[test]
@@ -1377,11 +1465,11 @@ mod tests {
         );
         j.params.num_reads = 128;
         // Past the unit kernel's nodes, Metal takes the batch path's spill
-        // build, but only a model the ANE cannot take.
+        // build, and the ANE stays eligible.
         j.graph = IsingGraph::new(vec![0.0; crate::sampler::MSA_MAX_NODES + 1], vec![], vec![]);
         assert_eq!(
             eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [false, true]
+            [true, true]
         );
         assert_eq!(
             eligibility(
