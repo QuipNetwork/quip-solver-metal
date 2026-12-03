@@ -2403,6 +2403,9 @@ struct ValidBatch<'a> {
     /// holds a dense-matrix batch of such a model as a bit matrix; SA and
     /// Gibbs map it to the Int8 tier.
     unit: bool,
+    /// The acceptance arithmetic of a sparse weighted multi-spin batch,
+    /// which the admission priced. [`MsaLane::I32`] on every other batch.
+    weighted_lane: MsaLane,
 }
 
 /// Whether a batch may take dense-matrix storage ([`Storage::Dense`]).
@@ -2488,13 +2491,13 @@ fn validate_batch_within<'a>(
     in_flight: usize,
 ) -> Result<ValidBatch<'a>, SampleError> {
     validate_batch_inner(
-        graphs, params, kernel, limits, i8, node_cap, dense, in_flight, false, None,
+        graphs, params, kernel, limits, i8, node_cap, dense, in_flight, false, None, None,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "validate_batch_within plus the test-only MSA lane switches"
+    reason = "validate_batch_within plus the test-only MSA lane switches and cached colour counts"
 )]
 fn validate_batch_inner<'a>(
     graphs: &[&'a IsingGraph],
@@ -2507,6 +2510,7 @@ fn validate_batch_inner<'a>(
     in_flight: usize,
     msa_float_lane: bool,
     msa_weighted_lane: Option<MsaLane>,
+    colour_counts: Option<&[i32]>,
 ) -> Result<ValidBatch<'a>, SampleError> {
     let Some(&first) = graphs.first() else {
         // Was a `debug_assert!`, which is compiled out in release — an empty
@@ -2555,6 +2559,7 @@ fn validate_batch_inner<'a>(
     let unit = rep == Representation::Binary;
     let mut dense_rows = false;
     let mut over_budget = None;
+    let mut max_deg = 0;
     if kernel == Kernel::Msa {
         // The unit kernel and the weighted lanes walk at most `msa_max_degree`
         // neighbours. A denser node is capacity, not a driver fault: the
@@ -2562,7 +2567,7 @@ fn validate_batch_inner<'a>(
         // routes it there, and otherwise the coordinator routes the job to a
         // backend that walks CSR rows of any length. A unit model stays
         // `Binary` at every size the budget admits.
-        let max_deg = max_csr_degree(first);
+        max_deg = max_csr_degree(first);
         let budget = msa_max_degree(rep);
         if max_deg > budget {
             over_budget = Some(format!(
@@ -2580,6 +2585,29 @@ fn validate_batch_inner<'a>(
     let scale = batch_i8_scale(graphs, rep, i8.csr || i8.dense);
     let i8_scale = scale.filter(|_| i8.csr);
     let dense_i8_scale = scale.filter(|_| i8.dense && !unit);
+    // A wide multi-spin model that can stay on CSR storage takes the lane its
+    // largest colour class and read count select, or the override. Past
+    // `MSA_SPARSE_MAX_DEG` it runs dense, which keeps the integer table, so
+    // its colouring is not needed. `colour_counts` holds the cached
+    // topology's classes when the caller has them.
+    let csr_lane = if kernel == Kernel::Msa
+        && rep == Representation::Wide
+        && dense != DenseMode::Forced
+        && max_deg <= MSA_SPARSE_MAX_DEG
+    {
+        msa_weighted_lane.unwrap_or_else(|| {
+            let reads = params.num_reads.max(1);
+            match colour_counts {
+                Some(counts) => crate::capacity::msa_weighted_lane(counts, reads),
+                None => {
+                    let colours = SelfFeedingTopology::colors_only(first, msa_four_color()).colors;
+                    crate::capacity::msa_weighted_lane(&colours.counts, reads)
+                }
+            }
+        })
+    } else {
+        MsaLane::I32
+    };
     let shape = model_shape(
         first,
         params,
@@ -2587,6 +2615,7 @@ fn validate_batch_inner<'a>(
         unit,
         i8_scale.is_some(),
         dense_i8_scale.is_some(),
+        csr_lane,
     );
     if dense == DenseMode::Forced {
         if !crate::capacity::runnable_storages(kernel).contains(&Storage::Dense) {
@@ -2622,6 +2651,11 @@ fn validate_batch_inner<'a>(
         footprint,
         shape,
         unit,
+        weighted_lane: if footprint.storage == Storage::Dense {
+            MsaLane::I32
+        } else {
+            csr_lane
+        },
     })
 }
 
@@ -2777,6 +2811,7 @@ fn model_shape(
     unit: bool,
     i8_csr: bool,
     i8_dense: bool,
+    msa_lane: MsaLane,
 ) -> ModelShape {
     let scaled = crate::capacity::Precision::Int8Scaled;
     ModelShape {
@@ -2794,6 +2829,7 @@ fn model_shape(
         // `num_sweeps` bounds the beta schedule length from above.
         betas: params.num_sweeps,
         reads: params.num_reads,
+        msa_lane,
     }
 }
 
@@ -3460,6 +3496,15 @@ fn encode_batch_storage(
         DenseMode::Auto if tuning.force_sparse => DenseMode::Off,
         other => other,
     };
+    // A cached CSR topology of this graph already holds the colour classes
+    // that select the weighted multi-spin lane.
+    let four_color = kernel == Kernel::Msa && msa_four_color();
+    let cached_csr = graphs.first().and_then(|&graph| {
+        device
+            .topology_cache
+            .entry()
+            .filter(|entry| TopologyCache::holds(entry, graph, four_color))
+    });
     let ValidBatch {
         first,
         n,
@@ -3471,6 +3516,7 @@ fn encode_batch_storage(
         shape: _,
         footprint: _,
         unit,
+        weighted_lane,
     } = validate_batch_inner(
         graphs,
         params,
@@ -3485,6 +3531,9 @@ fn encode_batch_storage(
         in_flight,
         tuning.msa_float_lane,
         tuning.msa_weighted_lane,
+        cached_csr
+            .as_deref()
+            .map(|entry| &entry.topo.colors.counts[..]),
     )?;
     let matrix = storage == Storage::Dense;
     // A model past the SA thread-private frame runs the global build, which
@@ -3527,26 +3576,8 @@ fn encode_batch_storage(
     let staging_budget =
         usize::try_from(device.device.recommended_max_working_set_size()).unwrap_or(usize::MAX);
     let max_buffer = usize::try_from(device.device.max_buffer_length()).unwrap_or(usize::MAX);
-    let four_color = kernel == Kernel::Msa && msa_four_color();
-    // Sparse weighted MSA only. The cached topology's colour classes and the
-    // requested read count fix the lane for the whole dispatch. A matrix
-    // batch stays on the integer table. An explicit override wins over the
-    // class-size rule. The CSR upload below reuses this topology.
-    let weighted_topology = if kernel == Kernel::Msa && wide && !matrix {
-        Some(
-            device
-                .topology_cache
-                .get_or_build(device, first, four_color)?,
-        )
-    } else {
-        None
-    };
-    let weighted_lane = match &weighted_topology {
-        Some(cached) => tuning.msa_weighted_lane.unwrap_or_else(|| {
-            crate::capacity::msa_weighted_lane(&cached.topo.colors.counts, params.num_reads.max(1))
-        }),
-        None => MsaLane::I32,
-    };
+    // The admission chose the lane of a sparse weighted multi-spin batch and
+    // priced it. A matrix batch stays on the integer table.
     let weighted_f32 = weighted_lane == MsaLane::F32;
     // Every wide pipeline binds the acceptance table except weighted F32.
     let accept_table = wide && !weighted_f32;
@@ -3821,12 +3852,9 @@ fn encode_batch_storage(
         let inputs = upload_dense_inputs(device, graphs, n, kind)?;
         (cached, inputs)
     } else {
-        let cached = match weighted_topology {
-            Some(cached) => cached,
-            None => device
-                .topology_cache
-                .get_or_build(device, first, four_color)?,
-        };
+        let cached = device
+            .topology_cache
+            .get_or_build(device, first, four_color)?;
         let inputs = upload_inputs(device, &cached, graphs, kernel, rep, wide_unit, i8_scale)?;
         (cached, inputs)
     };
@@ -5939,6 +5967,100 @@ mod tests {
             err.to_sample_error(),
             quip_solver_core::SampleError::Capacity
         );
+
+        // A weighted multi-spin F32 batch binds no acceptance table. At 1,024
+        // rungs the I32 lane's largest buffer is the table plus every rung
+        // pair. A buffer limit at the F32 shape's largest buffer admits F32
+        // and refuses I32, through the whole admission. The ring's colour
+        // classes of two at 64 reads select F32 when nothing forces a lane.
+        let wide_ring = IsingGraph::new(
+            vec![0.25, 0.0, 0.0, 0.0],
+            vec![0.5; 4],
+            vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+        );
+        let p = SampleParams {
+            num_reads: 64,
+            num_sweeps: 1_024,
+            ..Default::default()
+        };
+        let roomy = crate::capacity::DeviceLimits {
+            memory_bytes: 1 << 40,
+            max_buffer_bytes: usize::MAX,
+        };
+        let f32_shape = validate_batch_inner(
+            &[&wide_ring],
+            &p,
+            Kernel::Msa,
+            &roomy,
+            I8Storage::ALL,
+            None,
+            DenseMode::Off,
+            1,
+            false,
+            Some(MsaLane::F32),
+            None,
+        )
+        .unwrap()
+        .shape;
+        let largest = |shape: &ModelShape| {
+            let no_buffer = crate::capacity::DeviceLimits {
+                max_buffer_bytes: 0,
+                ..roomy
+            };
+            match crate::capacity::footprint_in(
+                Kernel::Msa,
+                shape,
+                &no_buffer,
+                &[Storage::Threadgroup],
+            ) {
+                Err(crate::capacity::CapacityError::Buffer { needed, .. }) => needed,
+                other => panic!("expected a buffer refusal, got {other:?}"),
+            }
+        };
+        let f32_largest = largest(&f32_shape);
+        let i32_largest = largest(&ModelShape {
+            msa_lane: MsaLane::I32,
+            ..f32_shape
+        });
+        assert!(i32_largest > f32_largest, "{i32_largest} <= {f32_largest}");
+        let f32_fits = crate::capacity::DeviceLimits {
+            max_buffer_bytes: f32_largest,
+            ..roomy
+        };
+        for (forced, admitted) in [
+            (None, Some(MsaLane::F32)),
+            (Some(MsaLane::F32), Some(MsaLane::F32)),
+            (Some(MsaLane::I32), None),
+        ] {
+            let batch = validate_batch_inner(
+                &[&wide_ring],
+                &p,
+                Kernel::Msa,
+                &f32_fits,
+                I8Storage::ALL,
+                None,
+                DenseMode::Off,
+                1,
+                false,
+                forced,
+                None,
+            );
+            match admitted {
+                Some(lane) => {
+                    let batch = batch.unwrap();
+                    assert_eq!(batch.rep, Representation::Wide);
+                    assert_eq!(batch.weighted_lane, lane, "{forced:?}");
+                    assert_eq!(batch.shape.msa_lane, lane, "{forced:?}");
+                }
+                None => {
+                    let message = too_large_msg(batch.unwrap_err());
+                    assert!(
+                        message.contains(&format!("a {i32_largest} byte buffer exceeds")),
+                        "{forced:?}: {message}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

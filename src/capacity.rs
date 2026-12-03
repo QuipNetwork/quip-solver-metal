@@ -245,6 +245,10 @@ pub struct ModelShape {
     pub betas: usize,
     /// Reads per model, before rounding up to a whole SIMD group.
     pub reads: usize,
+    /// Acceptance arithmetic of a weighted multi-spin model on CSR storage.
+    /// [`MsaLane::F32`] binds no acceptance table on the threadgroup and
+    /// spill tiers. The dense tier and the other kernels ignore it.
+    pub msa_lane: MsaLane,
 }
 
 /// Bytes a model needs in one storage tier.
@@ -819,10 +823,11 @@ fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
         per_instance.extend(csr);
     }
     per_instance.extend(persistent_buffers(kernel, shape));
+    let float_accept = kernel == Kernel::Msa && shape.msa_lane == MsaLane::F32;
     Sizes {
         per_instance,
         shared,
-        accept_rungs: accept_rungs(shape),
+        accept_rungs: accept_rungs(shape).filter(|_| !float_accept),
     }
 }
 
@@ -1225,6 +1230,7 @@ pub fn max_model_in(
             dense_precision: precision,
             betas: ADVERTISED_BETAS,
             reads,
+            msa_lane: MsaLane::I32,
         };
         footprint_in(kernel, &shape, limits, tiers)
             .ok()
@@ -1299,6 +1305,7 @@ pub fn session_admits(kernel: Kernel, nodes: usize, edges: usize, limits: &Devic
                 dense_precision,
                 betas: ADVERTISED_BETAS,
                 reads,
+                msa_lane: MsaLane::I32,
             };
             crate::sampler::session_admits_shape(kernel, &shape, limits)
         })
@@ -1610,6 +1617,7 @@ mod tests {
             dense_precision: Precision::Binary,
             betas: 64,
             reads: 100,
+            msa_lane: MsaLane::I32,
         }
     }
 
@@ -1622,6 +1630,7 @@ mod tests {
             dense_precision: Precision::Int32,
             betas: 64,
             reads: 100,
+            msa_lane: MsaLane::I32,
         }
     }
 
@@ -1634,6 +1643,7 @@ mod tests {
             dense_precision: Precision::Int8,
             betas: 64,
             reads: 100,
+            msa_lane: MsaLane::I32,
         }
     }
 
@@ -1749,6 +1759,7 @@ mod tests {
             dense_precision: Precision::Int8,
             betas: 64,
             reads: 100,
+            msa_lane: MsaLane::I32,
         };
         let fp = footprint(Kernel::Gibbs, &shape, &ROOMY).unwrap();
         assert_eq!(fp.storage, Storage::Spill);
@@ -1776,6 +1787,7 @@ mod tests {
                 dense_precision: precision,
                 betas: 64,
                 reads: 100,
+                msa_lane: MsaLane::I32,
             };
             let fp = footprint(Kernel::Sa, &shape, &ROOMY).unwrap();
             assert_eq!(fp.storage, Storage::Spill, "{precision:?}");
@@ -1806,6 +1818,7 @@ mod tests {
             dense_precision: Precision::Int8,
             betas: 64,
             reads: 256,
+            msa_lane: MsaLane::I32,
         };
         let list = common_shared(&shape);
         let arrays = [shape.nodes * 4; 2];
@@ -1839,6 +1852,7 @@ mod tests {
             dense_precision: Precision::Binary,
             betas: 64,
             reads: 64,
+            msa_lane: MsaLane::I32,
         };
         // 32 words of two planes per row of 1,000 columns.
         assert_eq!(
@@ -1920,6 +1934,7 @@ mod tests {
             dense_precision: Precision::Int8,
             betas: 64,
             reads: 64,
+            msa_lane: MsaLane::I32,
         }
     }
 
@@ -2232,6 +2247,7 @@ mod tests {
             dense_precision: Precision::Int8,
             betas: 10_000_000,
             reads: 32,
+            msa_lane: MsaLane::I32,
         };
         let limits = DeviceLimits {
             memory_bytes: 1 << 40,
@@ -2265,6 +2281,7 @@ mod tests {
             dense_precision: Precision::Binary,
             betas: 64,
             reads: 100,
+            msa_lane: MsaLane::I32,
         };
         let kernel = Kernel::Sa;
         let tiling = models_per_buffer(kernel, shape.reads);
@@ -2327,6 +2344,7 @@ mod tests {
             dense_precision: Precision::Binary,
             betas: 64,
             reads,
+            msa_lane: MsaLane::I32,
         }
     }
 
@@ -2427,6 +2445,7 @@ mod tests {
             dense_precision: precision,
             betas: 64,
             reads: 256,
+            msa_lane: MsaLane::I32,
         }
     }
 

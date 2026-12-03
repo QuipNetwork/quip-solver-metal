@@ -803,8 +803,8 @@ inline float lane_uniform_23(uint h) {
 //
 // Rounding boundary: the integer field sum is exact, but float(de) is exact
 // only up to 2^24. The admitted fields reach WIDE_MAX_FIELD (268,435,000),
-// so 2*g can round to a float spacing of up to 64 steps, and precise::exp
-// rounds again. Where u lies within that error of the exact probability, an
+// so 2*g stays below 2^29, where adjacent floats are 32 steps apart. It
+// rounds to that spacing, and precise::exp rounds again. Where u lies within that error of the exact probability, an
 // uphill decision can differ from exact arithmetic. Example: g = 16,777,231
 // at beta 2^-25 rounds 2*g to 33,554,464, and midpoint index 3,085,993
 // (u = 0.36787909) then rejects where the exact cost accepts. CUDA casts

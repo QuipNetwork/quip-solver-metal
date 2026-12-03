@@ -588,34 +588,34 @@ mod tests {
             beta_range: Some((0.1, 4.0)),
             ..Default::default()
         };
-        let forced = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, force_i32)
-            .expect("16384-rung weighted MSA must succeed");
-        assert_eq!(forced.pipeline, "msa_weighted");
-        for read in &forced.reads {
-            assert_eq!(
-                read.energy_milli,
-                energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
-            );
-        }
-        let got: Vec<Vec<i8>> = forced.reads.iter().map(|r| r.spins.clone()).collect();
-        let group = crate::sampler::MSA_THREADS
-            .min(
-                dev.pipeline(crate::metal_device::PipelineId::MsaWeighted)
-                    .unwrap()
-                    .max_total_threads_per_threadgroup() as usize,
-            )
-            .max(1);
-        let want = reference_msa(&graph, &p, group);
-        assert_eq!(got, want);
-        let f32_forced = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, force_f32)
-            .expect("16384-rung weighted F32 MSA must succeed");
-        assert_eq!(f32_forced.pipeline, "msa_weighted_f32");
-        assert_eq!(f32_forced.reads.len(), 32);
-        for read in &f32_forced.reads {
-            assert_eq!(
-                read.energy_milli,
-                energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
-            );
+        // The integer lane must match the flat-move reference. The float lane
+        // has no host reference, so every read is rescored.
+        for (tuning, pipeline, reference) in [
+            (force_i32, "msa_weighted", true),
+            (force_f32, "msa_weighted_f32", false),
+        ] {
+            let run = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, tuning)
+                .expect("16384-rung weighted MSA must succeed");
+            assert_eq!(run.pipeline, pipeline);
+            assert_eq!(run.reads.len(), 32, "{pipeline}");
+            for read in &run.reads {
+                assert_eq!(
+                    read.energy_milli,
+                    energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+                    "{pipeline}"
+                );
+            }
+            if reference {
+                let got: Vec<Vec<i8>> = run.reads.iter().map(|r| r.spins.clone()).collect();
+                let group = crate::sampler::MSA_THREADS
+                    .min(
+                        dev.pipeline(crate::metal_device::PipelineId::MsaWeighted)
+                            .unwrap()
+                            .max_total_threads_per_threadgroup() as usize,
+                    )
+                    .max(1);
+                assert_eq!(got, reference_msa(&graph, &p, group));
+            }
         }
     }
 }

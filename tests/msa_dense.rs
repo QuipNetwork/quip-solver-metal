@@ -523,7 +523,7 @@ fn the_dense_path_matches_the_sparse_path() {
 /// SA and the direct Float32 MSA lane are the controls. The weighted rows
 /// force each acceptance lane and name the pipeline that must run: short
 /// rows on both lanes, then F32 with a non-unit kernel scale, a long row,
-/// and spilled spin words.
+/// and spilled spin words, on `int8_t` and on full-width `int` storage.
 #[test]
 fn dense_and_sparse_unit_agree_in_distribution() {
     let dev = MetalDevice::open(0).unwrap();
@@ -578,6 +578,19 @@ fn dense_and_sparse_unit_agree_in_distribution() {
     let mut hub_j = ring.j.to_vec();
     hub_j.resize(24, 0.0);
     let hub = IsingGraph::new(hub_h, hub_j, hub_edges);
+    // `graph` plus one disconnected spin with field 200.001. The milli gcd is
+    // then 1, so the coefficients leave the i8 range and the batch keeps
+    // full-width `int` storage, and the F32 beta carries 1/1000. The pinned
+    // spin's uphill cost of 400.002 at beta 0.5 never accepts, so it sits at
+    // -1 and adds -200,001 milli to every ground read while the ring keeps
+    // its distribution.
+    let pinned = |graph: &IsingGraph| {
+        let mut h = graph.h.to_vec();
+        h.push(200.001);
+        IsingGraph::new(h, graph.j.to_vec(), graph.edges.to_vec())
+    };
+    let wide_ring = pinned(&ring);
+    let wide_hub = pinned(&hub);
     let float = Tuning {
         msa_float_lane: true,
         ..csr
@@ -719,6 +732,32 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             -5_000,
             Storage::Spill,
             Some("msa_weighted_i8_spill_f32"),
+            256,
+            56..=149,
+            730..=906,
+        ),
+        (
+            "weighted F32 int long row",
+            Kernel::Msa,
+            weighted(MsaLane::F32),
+            &wide_hub,
+            0.5,
+            -205_001,
+            Storage::Threadgroup,
+            Some("msa_weighted_dense_f32"),
+            256,
+            56..=149,
+            730..=906,
+        ),
+        (
+            "weighted F32 int spill",
+            Kernel::Msa,
+            spilled,
+            &wide_ring,
+            0.5,
+            -205_001,
+            Storage::Spill,
+            Some("msa_weighted_spill_f32"),
             256,
             56..=149,
             730..=906,
