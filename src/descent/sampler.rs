@@ -108,15 +108,16 @@ pub fn family_tiles(
         .map_err(SampleError::Declined)
 }
 
-/// `backend_toml` with `enable_ane` forced to false, every other setting
-/// kept. A configuration without the key, or one that does not parse, is
-/// returned as sent, so the inner sampler judges it.
+/// `backend_toml` with `enable_ane = true` rewritten to false, every other
+/// setting kept. A configuration without a boolean true there, including a
+/// wrong-typed value, or one that does not parse, is returned as sent, so
+/// the inner sampler judges it.
 fn ane_off(backend_toml: &str) -> Cow<'_, str> {
     let Ok(mut table) = toml::from_str::<toml::Table>(backend_toml) else {
         return Cow::Borrowed(backend_toml);
     };
     match table.get_mut("enable_ane") {
-        Some(value) if *value != toml::Value::Boolean(false) => {
+        Some(value) if *value == toml::Value::Boolean(true) => {
             *value = toml::Value::Boolean(false);
         }
         _ => return Cow::Borrowed(backend_toml),
@@ -478,5 +479,20 @@ impl<S: Sampler> Sampler for MsaDescentSampler<S> {
     /// sets `enable_ane` reaches the inner sampler with it set to false.
     fn apply_config(&self, backend_toml: &str) {
         self.inner.apply_config(&ane_off(backend_toml));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ane_off;
+
+    /// A wrong-typed `enable_ane` is forwarded as sent, so the engine
+    /// configuration rejects it rather than run under a rewritten value.
+    #[test]
+    fn a_quoted_enable_ane_is_forwarded_and_rejected() {
+        let sent = "enable_ane = \"true\"\nutilization = 50\n";
+        let forwarded = ane_off(sent);
+        assert_eq!(forwarded, sent);
+        assert!(toml::from_str::<crate::MetalConfig>(&forwarded).is_err());
     }
 }
