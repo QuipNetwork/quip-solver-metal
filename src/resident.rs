@@ -5207,7 +5207,7 @@ mod tests {
             fast_stall(),
             || lane.queue = lane.device.new_command_queue(),
         );
-        assert!(result.is_ok());
+        result.unwrap();
         assert!(!std::ptr::eq(&*lane.queue, &*wedged_queue));
         assert!(!std::ptr::eq(&*lane.queue, &*device.queue));
         let next_group = vec![(job(2, 1), Origin::Stream)];
@@ -5222,7 +5222,7 @@ mod tests {
             StallPolicy::default(),
             || panic!("healthy job on replacement queue must not stall"),
         );
-        assert!(healthy.is_ok());
+        healthy.unwrap();
         let _ = hw_replies.try_recv().unwrap(); // wedged job 0
         let completed = hw_replies.try_recv().unwrap();
         assert_eq!(completed.job_id, 2usize.to_le_bytes());

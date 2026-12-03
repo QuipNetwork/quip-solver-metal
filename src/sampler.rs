@@ -7296,7 +7296,6 @@ mod tests {
         let tight = crate::capacity::DeviceLimits {
             memory_bytes: 64 * 1024 * 1024,
             max_buffer_bytes: 64 * 1024 * 1024,
-            ..*host_device_limits()
         };
         let batch = validate_batch_within(
             &[&g],
