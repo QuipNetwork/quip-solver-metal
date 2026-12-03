@@ -4,7 +4,8 @@
 //! Metal multi-spin coded annealing with host descent
 //! (`quip-metal-msa-descent`). macOS-only at runtime.
 //!
-//! The same device, kernel, and CLI as `quip-metal-msa`, with the ANE off.
+//! The same device, kernel, and CLI as `quip-metal-msa`, with the ANE off
+//! for the life of the process, whatever the coordinator configures.
 //! After each job the host runs the `msa-nat-loop/1` descent: natural-move
 //! greedy on every read, then the alternating greedy and worm schedule on
 //! the lowest raw read ([`quip_solver_metal::descent`]). It rejects
@@ -26,9 +27,6 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 2"))]
 struct Cli {
-    #[arg(long, hide = true,
-        conflicts_with_all = ["quip_coordinator", "capabilities", "check", "solve"])]
-    ane_worker: Option<u32>,
     #[command(flatten)]
     common: CommonArgs,
     /// Metal device index. Default 0 → miner id `metal-0`.
@@ -50,7 +48,7 @@ struct Cli {
     /// Print the largest model each connectivity and precision admits, then exit. Opens no device.
     /// The probe applies the memory model only. A running session also applies the one-sweep
     /// limit and `maxDegree`.
-    #[arg(long, conflicts_with_all = ["quip_coordinator", "capabilities", "check", "solve", "ane_worker"])]
+    #[arg(long, conflicts_with_all = ["quip_coordinator", "capabilities", "check", "solve"])]
     probe_capacity: bool,
     /// Print the probe as JSON. Only with `--probe-capacity`.
     #[arg(long, requires = "probe_capacity")]
@@ -66,11 +64,6 @@ fn main() -> ExitCode {
             cli.json,
         );
         return ExitCode::SUCCESS;
-    }
-    // Backend TOML can turn the ANE back on, and the ANE engine runs in a
-    // worker process of this executable.
-    if let Some(parent_pid) = cli.ane_worker {
-        return quip_solver_ane::worker_main(parent_pid);
     }
     if cli.common.miner_id.is_none() {
         cli.common.miner_id = Some(format!("metal-{}", cli.device));
@@ -115,14 +108,9 @@ mod tests {
     }
 
     #[test]
-    fn capacity_probe_conflicts_with_ane_worker() {
-        let error = Cli::try_parse_from([
-            "quip-metal-msa-descent",
-            "--probe-capacity",
-            "--ane-worker",
-            "1",
-        ])
-        .err();
+    fn capacity_probe_conflicts_with_solve() {
+        let error =
+            Cli::try_parse_from(["quip-metal-msa-descent", "--probe-capacity", "--solve"]).err();
         assert_eq!(
             error.map(|error| error.kind()),
             Some(clap::error::ErrorKind::ArgumentConflict)

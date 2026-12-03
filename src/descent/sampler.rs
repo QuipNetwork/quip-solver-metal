@@ -15,6 +15,7 @@
 //! check, the job logs a warning and returns the raw kernel reads. Only a
 //! cancelled watermark changes the outcome.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
@@ -107,6 +108,30 @@ pub fn family_tiles(
         .map_err(SampleError::Declined)
 }
 
+/// `backend_toml` with `enable_ane` forced to false, every other setting
+/// kept. A configuration without the key, or one that does not parse, is
+/// returned as sent, so the inner sampler judges it.
+fn ane_off(backend_toml: &str) -> Cow<'_, str> {
+    let Ok(mut table) = toml::from_str::<toml::Table>(backend_toml) else {
+        return Cow::Borrowed(backend_toml);
+    };
+    match table.get_mut("enable_ane") {
+        Some(value) if *value != toml::Value::Boolean(false) => {
+            *value = toml::Value::Boolean(false);
+        }
+        _ => return Cow::Borrowed(backend_toml),
+    }
+    match toml::to_string(&table) {
+        Ok(text) => Cow::Owned(text),
+        // A parsed table serializes. Should it not, keep the ANE off and
+        // drop the rest rather than forward `enable_ane = true`.
+        Err(error) => {
+            tracing::warn!(%error, "backend configuration not rewritten; only enable_ane = false applied");
+            Cow::Borrowed("enable_ane = false\n")
+        }
+    }
+}
+
 /// What the post-process thread needs to descend one job.
 struct Pending {
     graph: IsingGraph,
@@ -160,7 +185,7 @@ fn finish(
         tracing::info!(policy = POLICY_ID, job, why = %stop, "no tile recovery; greedy only");
     }
     let spins: Vec<Vec<i8>> = raw.iter().map(|r| r.spins.clone()).collect();
-    let threads = rayon::current_num_threads();
+    let threads = crate::streaming::score_threads();
     let out = match descend(&plan, &spins, pending.seed, threads, cancel) {
         Ok(out) => out,
         Err(DescentError::Cancelled) => return Err(Cancelled),
@@ -449,7 +474,9 @@ impl<S: Sampler> Sampler for MsaDescentSampler<S> {
         self.inner.max_reads()
     }
 
+    /// The ANE stays off for the life of the sampler: a configuration that
+    /// sets `enable_ane` reaches the inner sampler with it set to false.
     fn apply_config(&self, backend_toml: &str) {
-        self.inner.apply_config(backend_toml);
+        self.inner.apply_config(&ane_off(backend_toml));
     }
 }

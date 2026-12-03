@@ -726,3 +726,34 @@ fn descent_never_raises_the_best_energy() {
     assert_eq!(out.report.raw_best, raw_best);
     assert!(out.report.final_best <= raw_best);
 }
+
+/// A kernel stand-in that records each backend configuration it receives.
+struct RecordsConfig(std::sync::Arc<Mutex<Vec<String>>>);
+
+impl Sampler for RecordsConfig {
+    fn sample(&self, _: &IsingGraph, _: &SampleParams) -> Result<Vec<SamplerResult>, SampleError> {
+        Ok(Vec::new())
+    }
+
+    fn apply_config(&self, backend_toml: &str) {
+        self.0.lock().unwrap().push(backend_toml.to_owned());
+    }
+}
+
+/// A coordinator configuration cannot turn the ANE back on. Every other
+/// setting reaches the inner sampler unchanged.
+#[test]
+fn a_coordinator_config_keeps_the_ane_off_and_the_other_settings() {
+    let configs = std::sync::Arc::default();
+    let sampler = MsaDescentSampler::new(RecordsConfig(std::sync::Arc::clone(&configs)));
+    sampler.apply_config("enable_ane = true\nutilization = 50\nyielding = true\n");
+    sampler.apply_config("utilization = 70\n");
+    let seen = configs.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    let first: toml::Table = toml::from_str(&seen[0]).unwrap();
+    assert_eq!(first.get("enable_ane"), Some(&toml::Value::Boolean(false)));
+    assert_eq!(first.get("utilization"), Some(&toml::Value::Integer(50)));
+    assert_eq!(first.get("yielding"), Some(&toml::Value::Boolean(true)));
+    // A configuration without the key passes through as sent.
+    assert_eq!(seen[1], "utilization = 70\n");
+}

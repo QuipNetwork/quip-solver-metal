@@ -1124,11 +1124,44 @@ fn finish_batch(inflight: InFlight, out: &Sender<StreamResult>, cancel: &CancelT
     device_access_time_us
 }
 
+/// Host scoring threads per completed job, from `QUIP_SCORE_THREADS`.
+///
+/// Ported from quip-solver-cuda 02a9597, src/streaming.rs:349-367, where the
+/// single sampler thread scored every read serially and capped a fast
+/// kernel at about 20 jobs per second with the GPU idle between batches.
+/// Four is the default rather than `available_parallelism` because a CPU
+/// miner often shares the host.
+fn score_threads_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(4)
+}
+
+/// [`score_threads_from`] over the real environment, read once.
+pub(crate) fn score_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| score_threads_from(std::env::var("QUIP_SCORE_THREADS").ok().as_deref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
     use quip_solver_core::SampleParams;
+
+    #[test]
+    fn score_threads_default_and_parse() {
+        assert_eq!(score_threads_from(None), 4);
+        assert_eq!(score_threads_from(Some("2")), 2);
+        assert_eq!(
+            score_threads_from(Some("0")),
+            4,
+            "zero threads is not a thing"
+        );
+        assert_eq!(score_threads_from(Some("many")), 4);
+        assert_eq!(score_threads_from(Some("")), 4);
+    }
 
     fn params(num_reads: usize, num_sweeps: usize, sweeps_per_beta: usize) -> SampleParams {
         SampleParams {
