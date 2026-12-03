@@ -131,7 +131,7 @@ pub(super) struct RemoveOnDrop(Option<PathBuf>);
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         if let Some(path) = &self.0 {
-            // The bind may have failed before the file existed.
+            // The socket file may already have been removed before drop.
             if let Err(error) = std::fs::remove_file(path) {
                 assert!(
                     error.kind() == std::io::ErrorKind::NotFound || std::thread::panicking(),

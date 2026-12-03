@@ -178,10 +178,23 @@ fn otsuka() -> Bin {
     }
 }
 
+/// `quip-metal-msa-descent`, which lists charged-ice revision 1 in
+/// `acceptedFamilies` and `quip-metal-msa-descent/1` as `solverId`.
+fn msa_descent() -> Bin {
+    Bin {
+        name: "quip-metal-msa-descent",
+        path: env!("CARGO_BIN_EXE_quip-metal-msa-descent"),
+        identity: quip_solver_metal::host_msa_descent_identity(None).unwrap(),
+    }
+}
+
 /// A coordinator socket under `CARGO_TARGET_TMPDIR`. The name drops the
 /// `quip-metal-` prefix to stay under the `sun_path` limit.
 fn socket(name: &str) -> String {
-    let short = name.strip_prefix("quip-metal-").unwrap_or(name);
+    let short = match name {
+        "quip-metal-msa-descent" => "msad",
+        other => other.strip_prefix("quip-metal-").unwrap_or(other),
+    };
     local_session::scratch_socket(&format!("{short}-family"))
 }
 
@@ -323,23 +336,29 @@ fn the_otsuka_command_line_declares_twisted_ice_dimer() {
 
 #[tokio::test]
 async fn the_otsuka_session_advertises_what_the_command_line_prints() {
-    let bin = otsuka();
-    let caps = command_line_capabilities(bin.path);
-    let report = drive_miner(bin.path, &socket(bin.name)).await;
-    assert!(report.handshake_ok, "handshake failed");
-    let hello = report
-        .hello
-        .as_ref()
-        .and_then(|hello| hello.capabilities.as_ref())
-        .expect("Hello carries capabilities");
-    let answered = report
-        .capabilities_received
-        .as_ref()
-        .expect("a GetCapabilities answer");
-    for (source, session) in [("Hello", hello), ("GetCapabilities", answered)] {
-        assert_eq!(session.backend(), Backend::Metal, "{source}");
-        assert_eq!(session.algorithm(), bin.identity.algorithm, "{source}");
-        assert_eq!(session_json(session), caps, "{source}");
+    for bin in [otsuka(), msa_descent()] {
+        let caps = command_line_capabilities(bin.path);
+        let report = drive_miner(bin.path, &socket(bin.name)).await;
+        assert!(report.handshake_ok, "{}: handshake failed", bin.name);
+        let hello = report
+            .hello
+            .as_ref()
+            .and_then(|hello| hello.capabilities.as_ref())
+            .expect("Hello carries capabilities");
+        let answered = report
+            .capabilities_received
+            .as_ref()
+            .expect("a GetCapabilities answer");
+        for (source, session) in [("Hello", hello), ("GetCapabilities", answered)] {
+            assert_eq!(session.backend(), Backend::Metal, "{} {source}", bin.name);
+            assert_eq!(
+                session.algorithm(),
+                bin.identity.algorithm,
+                "{} {source}",
+                bin.name
+            );
+            assert_eq!(session_json(session), caps, "{} {source}", bin.name);
+        }
     }
 }
 

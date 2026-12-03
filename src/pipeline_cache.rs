@@ -153,8 +153,8 @@ impl PipelineCache {
 impl Archive {
     /// The archive at `path` when it loads, else an empty one.
     fn load(device: &Device, path: PathBuf) -> Option<Self> {
-        let loaded = if path.is_file() {
-            file_url(&path).and_then(|url| {
+        let loaded = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => file_url(&path).and_then(|url| {
                 let descriptor = BinaryArchiveDescriptor::new();
                 descriptor.set_url(&url);
                 device
@@ -163,9 +163,23 @@ impl Archive {
                         tracing::warn!(path = %path.display(), error = %e, "pipeline cache load failed");
                     })
                     .ok()
-            })
-        } else {
-            None
+            }),
+            Ok(_) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "pipeline cache path is not a regular file"
+                );
+                None
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "pipeline cache metadata check failed"
+                );
+                None
+            }
         };
         let archive = match loaded {
             Some(archive) => archive,

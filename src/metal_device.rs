@@ -9,15 +9,11 @@
 //! # Send / Sync
 //!
 //! The `metal` crate's owned wrapper types (`Device`, `CommandQueue`,
-//! `ComputePipelineState`, `Buffer`, ...) are declared `Send + Sync` by the
-//! crate itself (`foreign_type! { pub unsafe type ...: Sync + Send { ... } }`
-//! in `metal::lib`), so `Arc<MetalDevice>` would in fact compile. This crate
-//! still owns `MetalDevice` directly (no `Arc`) and drives `sample_ising`
-//! synchronously inside `run_session`'s single `block_on` future — matching
-//! the CUDA crate's one-thread-per-job model and keeping every GPU call on
-//! the same OS thread for the life of the process, which is the simpler and
-//! more conservative choice given Apple's own guidance that `MTLDevice` /
-//! `MTLCommandQueue` usage from multiple threads needs care.
+//! `ComputePipelineState`, `Buffer`, ...) are declared `Send + Sync`. This
+//! crate compiles pipelines lazily behind `OnceLock`, guards its disk binary
+//! archive and topology/buffer caches with `Mutex`es, and keeps device command
+//! submission serial per sampler stream or resident runner (using separate
+//! command queues for the fallback lane and watchdog recovery).
 
 use crate::pipeline_cache::{self, PipelineCache};
 use metal::{CompileOptions, ComputePipelineState, Device, MTLResourceOptions};
@@ -777,6 +773,78 @@ impl MetalDevice {
             MTLResourceOptions::StorageModeShared,
         )
     }
+
+    /// Fallible shared-storage buffer of `len` zeroed bytes, checking nil at
+    /// the Objective-C allocation boundary before constructing `metal::Buffer`.
+    pub(crate) fn try_zeroed_buffer(&self, len: u64) -> Option<metal::Buffer> {
+        try_new_buffer(&self.device, len, MTLResourceOptions::StorageModeShared)
+    }
+
+    /// Fallible shared-storage buffer filled from host slice bytes, checking
+    /// nil at the Objective-C allocation boundary before constructing
+    /// `metal::Buffer`.
+    pub(crate) fn try_buffer_from_slice<T: Copy>(&self, data: &[T]) -> Option<metal::Buffer> {
+        let byte_len = std::mem::size_of_val(data) as u64;
+        if byte_len == 0 {
+            return self.try_zeroed_buffer(4);
+        }
+        try_new_buffer_with_data(
+            &self.device,
+            data.as_ptr().cast(),
+            byte_len,
+            MTLResourceOptions::StorageModeShared,
+        )
+    }
+}
+
+/// Allocate an `MTLBuffer` of `len` zeroed bytes, returning `None` when Metal
+/// returns `nil` instead of constructing a null `metal::Buffer` wrapper.
+#[expect(
+    unexpected_cfgs,
+    reason = "objc 0.2 msg_send! expands to cfg(cargo-clippy) the compiler no longer recognizes"
+)]
+pub(crate) fn try_new_buffer(
+    device: &metal::DeviceRef,
+    len: u64,
+    options: MTLResourceOptions,
+) -> Option<metal::Buffer> {
+    use metal::foreign_types::ForeignType;
+    use objc::{msg_send, sel, sel_impl};
+    // SAFETY: `newBufferWithLength:options:` takes an `NSUInteger` byte count
+    // and `MTLResourceOptions` bitmask, and returns a +1 `id<MTLBuffer>` or nil.
+    let raw: *mut metal::MTLBuffer = unsafe {
+        msg_send![device, newBufferWithLength: len as metal::NSUInteger
+                                      options: options.bits()]
+    };
+    // SAFETY: a non-nil result is a +1 reference that `metal::Buffer` owns.
+    (!raw.is_null()).then(|| unsafe { metal::Buffer::from_ptr(raw) })
+}
+
+/// Allocate an `MTLBuffer` initialized from `len` bytes at `data`, returning
+/// `None` when Metal returns `nil` instead of constructing a null
+/// `metal::Buffer` wrapper.
+#[expect(
+    unexpected_cfgs,
+    reason = "objc 0.2 msg_send! expands to cfg(cargo-clippy) the compiler no longer recognizes"
+)]
+pub(crate) fn try_new_buffer_with_data(
+    device: &metal::DeviceRef,
+    data: *const std::ffi::c_void,
+    len: u64,
+    options: MTLResourceOptions,
+) -> Option<metal::Buffer> {
+    use metal::foreign_types::ForeignType;
+    use objc::{msg_send, sel, sel_impl};
+    // SAFETY: `newBufferWithBytes:length:options:` reads `len` bytes from
+    // `data` and returns a +1 `id<MTLBuffer>` or nil. Callers pass valid
+    // non-empty slice pointers with matching byte lengths.
+    let raw: *mut metal::MTLBuffer = unsafe {
+        msg_send![device, newBufferWithBytes: data
+                                      length: len as metal::NSUInteger
+                                     options: options.bits()]
+    };
+    // SAFETY: a non-nil result is a +1 reference that `metal::Buffer` owns.
+    (!raw.is_null()).then(|| unsafe { metal::Buffer::from_ptr(raw) })
 }
 
 /// Saves pipelines compiled since the last save to the disk cache.
@@ -1030,7 +1098,7 @@ mod tests {
     }
 
     /// The pipelines `open` reads for a fixed dispatch width.
-    const FIXED_WIDTH: [PipelineId; 21] = [
+    const FIXED_WIDTH: [PipelineId; 20] = [
         PipelineId::Sa,
         PipelineId::SaGlobal,
         PipelineId::SaMatrixI8,
@@ -1138,6 +1206,16 @@ mod tests {
             return;
         }
         MetalDevice::check(0).unwrap();
+        // A buffer allocation past `max_buffer_length` returns `None` at the
+        // Objective-C boundary without constructing a null `metal::Buffer`,
+        // and `checked_buffer` maps it to `TooLarge` (capacity, not a fault).
+        let dev = MetalDevice::open(0).unwrap();
+        let over = dev.device.max_buffer_length().saturating_add(4096);
+        assert!(dev.try_zeroed_buffer(over).is_none());
+        assert!(matches!(
+            crate::sampler::checked_buffer(dev.try_zeroed_buffer(over)),
+            Err(crate::sampler::SampleError::TooLarge(_))
+        ));
     }
 
     #[test]

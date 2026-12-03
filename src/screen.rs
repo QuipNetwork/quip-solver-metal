@@ -169,11 +169,11 @@ impl ScreenBank {
             .map(|(index, bytes)| Ok((index, device.buffer_pool.take(&device.device, bytes)?)))
             .collect::<Result<_, SampleError>>()?;
         let pairs: Vec<[u32; 2]> = cached.topo.edge_pos.iter().map(|&(a, b)| [a, b]).collect();
-        let edge_pos = sampler::checked_buffer(device.device.new_buffer_with_data(
-            pairs.as_ptr().cast(),
-            (std::mem::size_of_val(pairs.as_slice()) as u64).max(8),
-            metal::MTLResourceOptions::StorageModeShared,
-        ))?;
+        let edge_pos = sampler::checked_buffer(if pairs.is_empty() {
+            device.try_zeroed_buffer(8)
+        } else {
+            device.try_buffer_from_slice(&pairs)
+        })?;
         let pipeline = device.pipeline(PipelineId::MsaScreen)?;
         let threads = MSA_THREADS
             .min(pipeline.max_total_threads_per_threadgroup() as usize)

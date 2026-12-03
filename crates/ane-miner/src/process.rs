@@ -391,6 +391,14 @@ fn validate_output(
 }
 
 impl Sampler for AneSampler {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        Some(crate::msa::beta_ladder(graph, params))
+    }
+
     fn sample(
         &self,
         graph: &IsingGraph,

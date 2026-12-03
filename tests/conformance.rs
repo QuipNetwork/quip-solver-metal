@@ -36,7 +36,12 @@ const SOLVABLE_JOBS: [&[u8]; 8] = [
 /// [`CONFIGURED_SWEEPS`] for SA and MSA, doubled for Gibbs — and is cross-checked
 /// against the driver's derivation so a miner advertising the wrong
 /// algorithm cannot make both sides agree by accident.
-fn assert_conformant(bin: &str, report: &DriverReport, expected_meta_sweeps: u32) {
+fn assert_conformant(
+    bin: &str,
+    report: &DriverReport,
+    expected_meta_sweeps: u32,
+    supports_leases: bool,
+) {
     // Handshake: Hello -> Welcome -> Configure -> Ready (SPEC.md
     // "Handshake"). Dispatch stays blocked until `Ready`.
     assert!(report.handshake_ok, "{bin}: handshake failed");
@@ -111,16 +116,24 @@ fn assert_conformant(bin: &str, report: &DriverReport, expected_meta_sweeps: u32
         );
     }
 
-    // Salt leases (SPEC.md "Generated jobs"). The session advertises
-    // ISING_GENERATE, so the driver runs its lease scenario and grades it.
-    let lease = report
-        .lease
-        .as_ref()
-        .unwrap_or_else(|| panic!("{bin}: the driver ran no lease scenario"));
-    assert!(
-        report.lease_conformant(),
-        "{bin}: lease not conformant: {lease:?}"
-    );
+    // Salt leases (SPEC.md "Generated jobs"). Lease-capable binaries advertise
+    // ISING_GENERATE, so the driver runs its lease scenario and grades it;
+    // `quip-metal-msa-descent` intentionally declines leases.
+    if supports_leases {
+        let lease = report
+            .lease
+            .as_ref()
+            .unwrap_or_else(|| panic!("{bin}: the driver ran no lease scenario"));
+        assert!(
+            report.lease_conformant(),
+            "{bin}: lease not conformant: {lease:?}"
+        );
+    } else {
+        assert!(
+            report.lease.is_none(),
+            "{bin}: unexpected lease scenario on non-lease binary"
+        );
+    }
 
     // Cancel and Ping are each acknowledged with a Status ("Control-plane
     // pushes"); live cancellation is honoured (no Result/Reject for the
@@ -189,6 +202,7 @@ fn bin_path(bin: &str) -> &'static str {
         "quip-metal-sa" => env!("CARGO_BIN_EXE_quip-metal-sa"),
         "quip-metal-gibbs" => env!("CARGO_BIN_EXE_quip-metal-gibbs"),
         "quip-metal-msa" => env!("CARGO_BIN_EXE_quip-metal-msa"),
+        "quip-metal-msa-descent" => env!("CARGO_BIN_EXE_quip-metal-msa-descent"),
         other => panic!("no binary {other}"),
     }
 }
@@ -202,7 +216,10 @@ const MAX_SOCKET_PATH: usize = 103;
 fn socket(bin: &str, script: &str) -> String {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     std::fs::create_dir_all(root).unwrap();
-    let short = bin.strip_prefix("quip-metal-").unwrap_or(bin);
+    let short = match bin {
+        "quip-metal-msa-descent" => "msad",
+        other => other.strip_prefix("quip-metal-").unwrap_or(other),
+    };
     let path = root.join(format!("{short}-{script}-{}.sock", std::process::id()));
     assert!(
         path.as_os_str().len() <= MAX_SOCKET_PATH,
@@ -216,10 +233,10 @@ fn socket(bin: &str, script: &str) -> String {
 /// Drive the full session script, then the two refusal scripts: a version 2
 /// `Welcome` and a `Configure` with a reversed beta range each end in `Fatal`
 /// and exit 64, and the bad `Configure` gets no `Ready`.
-async fn assert_session_conformant(bin: &str, expected_meta_sweeps: u32) {
+async fn assert_session_conformant(bin: &str, expected_meta_sweeps: u32, supports_leases: bool) {
     let miner = bin_path(bin);
     let report = drive_miner(miner, &socket(bin, "conf")).await;
-    assert_conformant(bin, &report, expected_meta_sweeps);
+    assert_conformant(bin, &report, expected_meta_sweeps, supports_leases);
 
     let report = drive_miner_bad_welcome(miner, &socket(bin, "welcome")).await;
     assert!(
@@ -242,15 +259,17 @@ async fn assert_session_conformant(bin: &str, expected_meta_sweeps: u32) {
 /// echoes the sweep budget times its multiplier.
 #[tokio::test]
 async fn every_kernel_passes_session_conformance() {
-    for (bin, expected_meta_sweeps) in [
-        ("quip-metal-sa", CONFIGURED_SWEEPS),
+    for (bin, expected_meta_sweeps, supports_leases) in [
+        ("quip-metal-sa", CONFIGURED_SWEEPS, true),
         (
             "quip-metal-gibbs",
             CONFIGURED_SWEEPS * GIBBS_SWEEP_MULTIPLIER,
+            true,
         ),
-        ("quip-metal-msa", CONFIGURED_SWEEPS),
+        ("quip-metal-msa", CONFIGURED_SWEEPS, true),
+        ("quip-metal-msa-descent", CONFIGURED_SWEEPS, false),
     ] {
-        assert_session_conformant(bin, expected_meta_sweeps).await;
+        assert_session_conformant(bin, expected_meta_sweeps, supports_leases).await;
     }
 }
 
@@ -288,7 +307,12 @@ const LIMIT_CASES: &[&str] = &[
 
 #[tokio::test]
 async fn every_kernel_passes_solve_conformance() {
-    for bin in ["quip-metal-sa", "quip-metal-gibbs", "quip-metal-msa"] {
+    for bin in [
+        "quip-metal-sa",
+        "quip-metal-gibbs",
+        "quip-metal-msa",
+        "quip-metal-msa-descent",
+    ] {
         assert_solve_conformant(bin, LIMIT_CASES).await;
     }
 }
@@ -297,10 +321,11 @@ async fn every_kernel_passes_solve_conformance() {
 fn capabilities_and_version_and_check() {
     // Per binary: algorithm, the node and edge limits of this host, and the
     // advertised model limits.
-    for (bin, algo, kernel) in [
-        ("quip-metal-sa", "sa", Kernel::Sa),
-        ("quip-metal-msa", "msa", Kernel::Msa),
-        ("quip-metal-gibbs", "gibbs", Kernel::Gibbs),
+    for (bin, algo, kernel, supports_leases) in [
+        ("quip-metal-sa", "sa", Kernel::Sa, true),
+        ("quip-metal-msa", "msa", Kernel::Msa, true),
+        ("quip-metal-msa-descent", "msa", Kernel::Msa, false),
+        ("quip-metal-gibbs", "gibbs", Kernel::Gibbs, true),
     ] {
         let identity = host_identity(kernel, None).unwrap();
         let (degree, field, resolution) = (MSA_SPARSE_MAX_DEG, 268_435_000, 1);
@@ -315,7 +340,11 @@ fn capabilities_and_version_and_check() {
             "{bin}: {s}"
         );
         assert!(s.contains("\"protocolVersion\":3"), "{bin}: {s}");
-        assert!(s.contains("\"ISING_GENERATE\""), "{bin}: {s}");
+        assert_eq!(
+            s.contains("\"ISING_GENERATE\""),
+            supports_leases,
+            "{bin}: {s}"
+        );
         let caps: serde_json::Value = serde_json::from_str(&s).unwrap();
         for feature in ["linear-schedule", "exact-coefficients"] {
             assert!(
@@ -339,7 +368,8 @@ fn capabilities_and_version_and_check() {
             "{bin}: --version must end with protocol 3: {version}"
         );
 
-        // --check opens the GPU and compiles kernels.
+        // --check opens the GPU and compiles kernels; an out-of-range device
+        // exits nonzero cleanly (headless open failure).
         let status = Command::new(path)
             .arg("--check")
             .arg("--device")
@@ -348,6 +378,16 @@ fn capabilities_and_version_and_check() {
         assert!(
             status.unwrap().success(),
             "{bin} --check must succeed when a GPU is present"
+        );
+        let bad_dev = Command::new(path)
+            .arg("--check")
+            .arg("--device")
+            .arg("9999")
+            .output()
+            .unwrap();
+        assert!(
+            !bad_dev.status.success(),
+            "{bin} --check --device 9999 must fail cleanly"
         );
     }
 }
@@ -361,6 +401,7 @@ fn max_nodes_above_the_limit_fails_at_open() {
         ("quip-metal-sa", Kernel::Sa),
         ("quip-metal-gibbs", Kernel::Gibbs),
         ("quip-metal-msa", Kernel::Msa),
+        ("quip-metal-msa-descent", Kernel::Msa),
     ] {
         let path = bin_path(bin);
         let limit = host_identity(kernel, None).unwrap().max_nodes;
@@ -386,6 +427,7 @@ fn max_nodes_above_the_limit_fails_at_open() {
             assert!(out.stdout.is_empty(), "{bin} --max-nodes {cap}");
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(stderr.contains(&limit.to_string()), "{bin}: {stderr}");
+            assert!(stderr.contains(bin), "{bin}: {stderr}");
         }
     }
 }
@@ -400,7 +442,14 @@ fn max_nodes_above_the_limit_fails_at_open() {
 /// value parser would print capabilities and exit 0 here.
 #[test]
 fn invalid_log_level_is_a_usage_error() {
-    for bin in ["quip-metal-sa", "quip-metal-gibbs", "quip-metal-msa"].map(bin_path) {
+    for bin in [
+        "quip-metal-sa",
+        "quip-metal-gibbs",
+        "quip-metal-msa",
+        "quip-metal-msa-descent",
+    ]
+    .map(bin_path)
+    {
         let out = Command::new(bin)
             .arg("--capabilities")
             .arg("--log-level")

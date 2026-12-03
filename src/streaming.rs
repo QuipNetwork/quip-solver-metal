@@ -19,6 +19,7 @@
 
 use crate::metal_device::MetalDevice;
 use crate::sampler::{self, Kernel};
+#[cfg(test)]
 use quip_solver_core::beta::default_ising_beta_range;
 use quip_solver_core::{
     CancelToken, IsingGraph, SampleError, SamplerResult, StreamJob, StreamOutcome, StreamResult,
@@ -260,12 +261,14 @@ fn await_head<B: Pending>(
         "no Metal chunk completed; rejecting held jobs and rebuilding the stream"
     );
     for batch in std::iter::once(head).chain(behind.drain(..)) {
+        let gpu_us = batch.encoded.gpu_time_us();
+        ctx.gov.record_gpu_busy_us(gpu_us);
         for job in batch.jobs {
-            send_reject(ctx.out, job, SampleError::DeviceBusy);
+            send_reject_with_time(ctx.out, job, SampleError::DeviceBusy, gpu_us);
         }
     }
     // A job the stream already dequeued, such as one waiting to run alone,
-    // holds a credit too.
+    // holds a credit too. It never ran on the GPU, so its time stays zero.
     if let Some(job) = ctx.pending.take() {
         send_reject(ctx.out, job, SampleError::DeviceBusy);
     }
@@ -273,17 +276,21 @@ fn await_head<B: Pending>(
     None
 }
 
-/// Account the retired `head` after the result receiver closes, then give
-/// each batch behind it until the watchdog's cutoff to retire. A wedged batch
-/// is left on the GPU, so it cannot hold the stream open.
-fn drain_closed<B: Pending>(
+/// When the result receiver has closed, account `head` and wait for each batch
+/// in `behind` up to the watchdog's cutoff before returning `true`. A wedged
+/// batch is left on the GPU, so shutdown never hangs.
+fn drain_if_closed<B: Pending>(
     watchdog: &mut Watchdog,
-    head: InFlight<B>,
-    behind: std::collections::VecDeque<InFlight<B>>,
+    head: &InFlight<B>,
+    behind: &mut std::collections::VecDeque<InFlight<B>>,
+    out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
-) {
+) -> bool {
+    if !out.is_closed() {
+        return false;
+    }
     gov.record_gpu_busy_us(head.encoded.gpu_time_us());
-    for batch in behind {
+    for batch in behind.drain(..) {
         match watchdog.wait_retired(&batch.encoded, batch.total_sweeps) {
             Ok(()) => gov.record_gpu_busy_us(batch.encoded.gpu_time_us()),
             Err(stalled) => tracing::error!(
@@ -292,6 +299,7 @@ fn drain_closed<B: Pending>(
             ),
         }
     }
+    true
 }
 
 /// Backend-facing read cap for `MetalSampler::max_reads` (mirrors CUDA).
@@ -532,19 +540,36 @@ pub(crate) struct BatchKey<'a> {
 
 /// Whether `job` joins a batch whose wide jobs so far share `wide`, updating
 /// it. A job that is not wide always joins: [`BatchKey::matches`] already
-/// requires the seed's tier. A wide job joins only while the shared scale
-/// holds every field, so no wide job runs on Float32 because of a neighbour.
-pub(crate) fn joins(wide: &mut Option<crate::representation::WideScale>, job: &StreamJob) -> bool {
+/// requires the seed's tier. A wide job joins only while every member keeps
+/// its own kernel scale and (on MSA) its own weighted acceptance lane, so no
+/// job changes arithmetic because of a neighbour.
+pub(crate) fn joins(
+    wide: &mut Option<crate::representation::WideScale>,
+    job: &StreamJob,
+    kernel: Kernel,
+) -> bool {
     let Some(shared) = *wide else {
         return true;
     };
-    match crate::representation::WideScale::of(&job.graph).and_then(|own| shared.join(own)) {
-        Some(joined) => {
-            *wide = Some(joined);
-            true
-        }
-        None => false,
+    let Some(own) = crate::representation::WideScale::of(&job.graph) else {
+        return false;
+    };
+    if own.scale() != shared.scale() {
+        return false;
     }
+    let Some(joined) = shared.join(own) else {
+        return false;
+    };
+    if kernel == Kernel::Msa {
+        let lane = |w: crate::representation::WideScale| {
+            crate::capacity::msa_weighted_lane(w.max_field_steps())
+        };
+        if lane(shared) != lane(own) || lane(joined) != lane(shared) {
+            return false;
+        }
+    }
+    *wide = Some(joined);
+    true
 }
 
 /// The coefficient path `kernel` runs `job` on, or `None` when it refuses it.
@@ -570,7 +595,7 @@ fn ladder_refused(
     let (hot, cold) = job
         .params
         .beta_range
-        .unwrap_or_else(|| default_ising_beta_range(&job.graph));
+        .unwrap_or_else(|| sampler::default_beta_range(&job.graph));
     let top = hot.max(cold) as f32;
     !top.is_finite() || top > f32::MAX / 2.0
 }
@@ -583,7 +608,7 @@ pub(crate) fn distinct_ladders<'a>(batch: impl IntoIterator<Item = &'a StreamJob
         let (hot, cold) = job
             .params
             .beta_range
-            .unwrap_or_else(|| default_ising_beta_range(&job.graph));
+            .unwrap_or_else(|| sampler::default_beta_range(&job.graph));
         let ladder = (hot.to_bits(), cold.to_bits(), job.params.schedule);
         if !ladders.contains(&ladder) {
             ladders.push(ladder);
@@ -765,11 +790,20 @@ fn send_cancelled(out: &Sender<StreamResult>, job: StreamJob) {
 }
 
 pub(crate) fn send_reject(out: &Sender<StreamResult>, job: StreamJob, err: SampleError) {
+    send_reject_with_time(out, job, err, 0);
+}
+
+fn send_reject_with_time(
+    out: &Sender<StreamResult>,
+    job: StreamJob,
+    err: SampleError,
+    device_access_time_us: u64,
+) {
     if out
         .blocking_send(StreamResult {
             job_id: job.job_id,
             outcome: StreamOutcome::Completed(Err(err)),
-            device_access_time_us: 0,
+            device_access_time_us,
         })
         .is_err()
     {
@@ -832,7 +866,7 @@ fn fill_batch(
         match ctx.jobs.try_recv() {
             Ok(job) if ctx.cancel.is_cancelled(job.watermark) => send_cancelled(ctx.out, job),
             Ok(job) if job.graph.num_nodes() == 0 => answer_empty(ctx.out, job, ctx.kernel),
-            Ok(job) if key.matches(&job, ctx.kernel) && joins(&mut wide, &job) => {
+            Ok(job) if key.matches(&job, ctx.kernel) && joins(&mut wide, &job, ctx.kernel) => {
                 matches.push(job);
                 last_arrival = Instant::now();
             }
@@ -925,8 +959,7 @@ pub fn run_stream(
             }
             continue;
         };
-        if ctx.out.is_closed() {
-            drain_closed(&mut watchdog, current, inflight, ctx.gov);
+        if drain_if_closed(&mut watchdog, &current, &mut inflight, ctx.out, ctx.gov) {
             return;
         }
         if current.commit_next(ctx.cancel) {
@@ -1308,7 +1341,7 @@ mod tests {
                 let key = BatchKey::from_job(first, kernel);
                 let mut wide = key.wide;
                 assert_eq!(
-                    key.matches(second, kernel) && joins(&mut wide, second),
+                    key.matches(second, kernel) && joins(&mut wide, second, kernel),
                     *shares,
                     "{name}: {kernel:?}"
                 );
@@ -1690,9 +1723,46 @@ mod tests {
             let key = BatchKey::from_job(&whole, kernel);
             assert!(key.matches(&milli, kernel), "{kernel:?}");
             let mut wide = key.wide;
-            assert!(!joins(&mut wide, &milli), "{kernel:?}");
-            assert!(joins(&mut wide, &again), "{kernel:?}");
+            assert!(!joins(&mut wide, &milli, kernel), "{kernel:?}");
+            assert!(joins(&mut wide, &again, kernel), "{kernel:?}");
         }
+        // Two sparse rings that each qualify for weighted F32 alone, yet whose
+        // combined milli scale pushes the first ring's flip bound above 2^24
+        // (forcing I32 for both). Neither may change arithmetic because of its
+        // neighbour.
+        let ring_edges = vec![(0, 1), (1, 2), (2, 3), (3, 0)];
+        let big_ring = ranged(
+            b"big-ring",
+            IsingGraph::new(vec![10_000.0; 4], vec![10_000.0; 4], ring_edges.clone()),
+            8,
+        );
+        let small_ring = ranged(
+            b"small-ring",
+            IsingGraph::new(vec![0.001; 4], vec![0.002; 4], ring_edges.clone()),
+            8,
+        );
+        // Same milli scale (1), yet different MSA weighted lanes (F32 vs I32).
+        let same_scale_i32 = ranged(
+            b"same-scale-i32",
+            IsingGraph::new(vec![10_000.001; 4], vec![10_000.0; 4], ring_edges),
+            8,
+        );
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let key = BatchKey::from_job(&big_ring, kernel);
+            assert!(key.matches(&small_ring, kernel), "{kernel:?}");
+            let mut wide = key.wide;
+            assert!(
+                !joins(&mut wide, &small_ring, kernel),
+                "{kernel:?}: two rings of different scale must not share a batch"
+            );
+        }
+        let key = BatchKey::from_job(&small_ring, Kernel::Msa);
+        assert!(key.matches(&same_scale_i32, Kernel::Msa));
+        let mut wide = key.wide;
+        assert!(
+            !joins(&mut wide, &same_scale_i32, Kernel::Msa),
+            "MSA F32 and I32 jobs at the same scale must not share a batch"
+        );
     }
 
     #[test]
@@ -1733,6 +1803,44 @@ mod tests {
                     assert_eq!(read.energy_milli, want, "{kernel:?}");
                 }
             }
+        }
+        // Stream the two-ring pair together on MSA and verify each returns
+        // identical reads to running alone (neither switched from F32 to I32).
+        let ring_edges = vec![(0, 1), (1, 2), (2, 3), (3, 0)];
+        let big_ring = IsingGraph::new(vec![10_000.0; 4], vec![10_000.0; 4], ring_edges.clone());
+        let small_ring = IsingGraph::new(vec![0.001; 4], vec![0.002; 4], ring_edges);
+        let big_job = ranged(b"big", big_ring.clone(), 32);
+        let small_job = ranged(b"small", small_ring.clone(), 32);
+        let solo_big =
+            sampler::sample_ising(&device, &big_ring, &big_job.params, Kernel::Msa).unwrap();
+        let solo_small =
+            sampler::sample_ising(&device, &small_ring, &small_job.params, Kernel::Msa).unwrap();
+        let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
+        job_tx.blocking_send(big_job).unwrap();
+        job_tx.blocking_send(small_job).unwrap();
+        drop(job_tx);
+        run_stream(
+            &device,
+            Kernel::Msa,
+            job_rx,
+            &out_tx,
+            &NoGovernor,
+            &CancelToken::default(),
+            StallPolicy::default(),
+        );
+        drop(out_tx);
+        for (id, expected) in [(b"big".as_slice(), &solo_big), (b"small", &solo_small)] {
+            let r = out_rx.blocking_recv().expect("a ring result");
+            assert_eq!(r.job_id, id);
+            let StreamOutcome::Completed(Ok(reads)) = r.outcome else {
+                panic!("{:?} did not complete", r.job_id);
+            };
+            assert_eq!(
+                &reads, expected,
+                "{:?} changed arithmetic when queued beside a different-scale ring",
+                r.job_id
+            );
         }
     }
 
@@ -1775,17 +1883,24 @@ mod tests {
     /// A batch whose committed chunk has retired, or never will.
     struct Fake {
         retired: bool,
+        gpu_us: u64,
     }
 
-    const WEDGED: Fake = Fake { retired: false };
-    const RETIRED: Fake = Fake { retired: true };
+    const WEDGED: Fake = Fake {
+        retired: false,
+        gpu_us: 0,
+    };
+    const RETIRED: Fake = Fake {
+        retired: true,
+        gpu_us: 0,
+    };
 
     impl Pending for Fake {
         fn retired(&self) -> bool {
             self.retired
         }
         fn gpu_time_us(&self) -> u64 {
-            0
+            self.gpu_us
         }
     }
 
@@ -1825,11 +1940,23 @@ mod tests {
             solo_next: true,
             queue: None,
         };
-        let mut behind = std::collections::VecDeque::from([held(WEDGED, &[b"c"])]);
+        let mut behind = std::collections::VecDeque::from([held(
+            Fake {
+                retired: false,
+                gpu_us: 567,
+            },
+            &[b"c"],
+        )]);
         let started = Instant::now();
         let head = await_head(
             &mut watchdog,
-            held(WEDGED, &[b"a", b"b"]),
+            held(
+                Fake {
+                    retired: false,
+                    gpu_us: 1_234,
+                },
+                &[b"a", b"b"],
+            ),
             &mut behind,
             &mut ctx,
         );
@@ -1845,11 +1972,16 @@ mod tests {
                 result.outcome,
                 StreamOutcome::Completed(Err(SampleError::DeviceBusy))
             ));
-            rejected.push(result.job_id);
+            rejected.push((result.job_id, result.device_access_time_us));
         }
         assert_eq!(
             rejected,
-            [b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+            [
+                (b"a".to_vec(), 1_234),
+                (b"b".to_vec(), 1_234),
+                (b"c".to_vec(), 567),
+                (b"d".to_vec(), 0),
+            ]
         );
     }
 
@@ -1883,8 +2015,25 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut watchdog = Watchdog::new(fast_stall());
-            let behind = std::collections::VecDeque::from([held(WEDGED, &[b"b"])]);
-            drain_closed(&mut watchdog, held(RETIRED, &[b"a"]), behind, &NoGovernor);
+            let (out_tx, out_rx) = tokio::sync::mpsc::channel(1);
+            let head = held(RETIRED, &[b"a"]);
+            let mut behind = std::collections::VecDeque::from([held(WEDGED, &[b"b"])]);
+            assert!(!drain_if_closed(
+                &mut watchdog,
+                &head,
+                &mut behind,
+                &out_tx,
+                &NoGovernor,
+            ));
+            drop(out_rx);
+            assert!(drain_if_closed(
+                &mut watchdog,
+                &head,
+                &mut behind,
+                &out_tx,
+                &NoGovernor,
+            ));
+            assert!(behind.is_empty());
             let _ = done_tx.send(());
         });
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)), Ok(()));

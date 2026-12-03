@@ -1632,11 +1632,20 @@ impl Compiled {
     /// A shared buffer holding `data`. A nil allocation is a capacity refusal.
     fn upload<T: Copy>(&self, data: &[T]) -> Result<metal::Buffer, DipolarError> {
         let bytes = std::mem::size_of_val(data);
-        let buffer = self.device.new_buffer_with_data(
-            data.as_ptr().cast(),
-            bytes as u64,
-            MTLResourceOptions::StorageModeShared,
-        );
+        let buffer = if bytes == 0 {
+            crate::metal_device::try_new_buffer(
+                &self.device,
+                4,
+                MTLResourceOptions::StorageModeShared,
+            )
+        } else {
+            crate::metal_device::try_new_buffer_with_data(
+                &self.device,
+                data.as_ptr().cast(),
+                bytes as u64,
+                MTLResourceOptions::StorageModeShared,
+            )
+        };
         crate::sampler::checked_buffer(buffer).map_err(|_| DipolarError::Capacity {
             domain: "device",
             needed: bytes,

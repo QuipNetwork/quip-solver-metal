@@ -539,7 +539,8 @@ impl ClusterDevice {
         }
         let bytes = std::mem::size_of_val(data);
         self.checked(
-            self.device.new_buffer_with_data(
+            crate::metal_device::try_new_buffer_with_data(
+                &self.device,
                 data.as_ptr().cast(),
                 bytes as u64,
                 MTLResourceOptions::StorageModeShared,
@@ -550,8 +551,11 @@ impl ClusterDevice {
 
     fn zeroed(&self, bytes: usize) -> Result<metal::Buffer, ClusterDeviceError> {
         let buffer = self.checked(
-            self.device
-                .new_buffer(bytes as u64, MTLResourceOptions::StorageModeShared),
+            crate::metal_device::try_new_buffer(
+                &self.device,
+                bytes as u64,
+                MTLResourceOptions::StorageModeShared,
+            ),
             bytes,
         )?;
         // SAFETY: `contents` points at `bytes` writable bytes of a new, nonnull
@@ -563,11 +567,9 @@ impl ClusterDevice {
     /// `buffer`, or a capacity refusal when the allocation returned nil.
     fn checked(
         &self,
-        buffer: metal::Buffer,
+        buffer: Option<metal::Buffer>,
         bytes: usize,
     ) -> Result<metal::Buffer, ClusterDeviceError> {
-        // A nil handle is a failed allocation; `checked_buffer` detects it.
-        let buffer = crate::sampler::checked_buffer(buffer).ok();
         require_buffer(buffer, bytes, self.device.max_buffer_length() as usize)
     }
 

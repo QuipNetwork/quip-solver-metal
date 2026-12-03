@@ -195,10 +195,15 @@ fn finish(
             return Ok(raw);
         }
     };
+    let offset = plan.loop_offset();
     let mut reads = Vec::with_capacity(out.reads.len());
     for spins in out.reads {
         let energy = energy_milli(&spins, &graph.h, &graph.j, &graph.edges);
-        if energy != plan.ising().energy(&spins) {
+        let Some(expected) = plan.ising().energy(&spins).checked_add(offset) else {
+            skip("the descent energy plus self-loop offset overflows i64");
+            return Ok(raw);
+        };
+        if energy != expected {
             skip("the descent rescore differs from the exact energy");
             return Ok(raw);
         }
@@ -209,7 +214,11 @@ fn finish(
     }
     let report = out.report;
     let best = reads.iter().map(|r| r.energy_milli).min();
-    if best != Some(report.final_best) || report.final_best > report.raw_best {
+    let Some(report_final) = report.final_best.checked_add(offset) else {
+        skip("the descended best plus self-loop offset overflows i64");
+        return Ok(raw);
+    };
+    if best != Some(report_final) || report.final_best > report.raw_best {
         skip("the descended best is above the raw best or differs from the report");
         return Ok(raw);
     }
@@ -475,8 +484,9 @@ impl<S: Sampler> Sampler for MsaDescentSampler<S> {
         self.inner.max_reads()
     }
 
-    /// The ANE stays off for the life of the sampler: a configuration that
-    /// sets `enable_ane` reaches the inner sampler with it set to false.
+    /// The ANE stays off for the life of the sampler: a boolean `enable_ane`
+    /// setting reaches the inner sampler as `false`, while a wrong-typed value
+    /// passes through unchanged so configuration parsing rejects it.
     fn apply_config(&self, backend_toml: &str) {
         self.inner.apply_config(&ane_off(backend_toml));
     }

@@ -423,6 +423,20 @@ pub fn host_otsuka_identity(cap: Option<usize>) -> Result<BackendIdentity, ExitC
     )
 }
 
+/// [`host_identity`] for `quip-metal-msa-descent`: [`metal_msa_identity`] on
+/// this host, reporting `quip-metal-msa-descent` in `--max-nodes` errors.
+///
+/// # Errors
+///
+/// The errors of [`host_identity`].
+pub fn host_msa_descent_identity(cap: Option<usize>) -> Result<BackendIdentity, ExitCode> {
+    config_exit(
+        metal_msa_identity(&capacity::host_limits(), cap),
+        "quip-metal-msa-descent",
+        cap,
+    )
+}
+
 /// The identity, or the configuration exit code after
 /// [`config_message`] on standard error.
 fn config_exit(
@@ -1841,5 +1855,45 @@ mod tests {
                 assert_eq!(narrowed, expected_f32, "{name} ({schedule:?})");
             }
         }
+
+        // A constant self-loop must not shift the reported Metal ladder from
+        // the loop-stripped physical graph that executes.
+        let looped = super::IsingGraph::new(
+            graph.h.clone(),
+            vec![1.0, -1.0, 100.0],
+            vec![(0, 1), (1, 2), (0, 0)],
+        );
+        let loop_params = super::SampleParams {
+            num_reads: 32,
+            num_sweeps: 16,
+            sweeps_per_beta: 4,
+            beta_range: None,
+            schedule: BetaSchedule::Geometric,
+            ..Default::default()
+        };
+        assert_eq!(
+            msa.beta_ladder(&looped, &loop_params).unwrap().betas,
+            msa.beta_ladder(&graph, &loop_params).unwrap().betas,
+            "self-loop shifted reported Metal beta ladder"
+        );
+
+        // When ANE executes a job with a partial final rung (5 sweeps at 2 per
+        // beta), the combined sampler reports the 3 rungs ANE runs rather than
+        // Metal's floor-based 2 rungs.
+        let ane_only = crate::combined::CombinedSampler::new(Kernel::Msa, 0, 100, false);
+        ane_only.apply_config("enable_metal = false\nenable_ane = true\n");
+        let partial = super::SampleParams {
+            num_reads: 32,
+            num_sweeps: 5,
+            sweeps_per_beta: 2,
+            beta_range: Some((0.1, 1.0)),
+            schedule: BetaSchedule::Geometric,
+            ..Default::default()
+        };
+        assert_eq!(msa.beta_ladder(&graph, &partial).unwrap().betas.len(), 2);
+        assert_eq!(
+            ane_only.beta_ladder(&graph, &partial).unwrap().betas.len(),
+            3
+        );
     }
 }

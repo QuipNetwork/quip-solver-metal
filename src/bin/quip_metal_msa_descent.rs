@@ -21,7 +21,7 @@ use clap::Parser;
 use quip_solver_core::{run, CommonArgs};
 use quip_solver_metal::descent::MsaDescentSampler;
 use quip_solver_metal::streaming::StallPolicy;
-use quip_solver_metal::{host_identity, Kernel};
+use quip_solver_metal::{host_msa_descent_identity, Kernel};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -63,7 +63,7 @@ struct Cli {
 fn main() -> ExitCode {
     let mut cli = Cli::parse();
     if cli.probe_capacity {
-        return match host_identity(Kernel::Msa, cli.max_nodes) {
+        return match host_msa_descent_identity(cli.max_nodes) {
             Ok(identity) => quip_solver_metal::probe::print_probe(
                 Kernel::Msa,
                 &identity,
@@ -76,7 +76,7 @@ fn main() -> ExitCode {
     if cli.common.miner_id.is_none() {
         cli.common.miner_id = Some(format!("metal-{}", cli.device));
     }
-    let identity = match host_identity(Kernel::Msa, cli.max_nodes) {
+    let identity = match host_msa_descent_identity(cli.max_nodes) {
         Ok(identity) => identity,
         Err(code) => return code,
     };

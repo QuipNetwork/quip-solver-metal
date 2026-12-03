@@ -1683,11 +1683,27 @@ static ENERGY_AUDIT_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// One device-energy job in this many is rescored on the host.
 const ENERGY_AUDIT_EVERY: u64 = 1000;
 
+/// The physical graph a kernel executes: `graph` with constant self-loops
+/// `(u, u)` stripped, or borrowed directly when none are present.
+pub(crate) fn physical_graph(graph: &IsingGraph) -> std::borrow::Cow<'_, IsingGraph> {
+    match crate::representation::without_self_loops(graph) {
+        Some(stripped) => std::borrow::Cow::Owned(stripped),
+        None => std::borrow::Cow::Borrowed(graph),
+    }
+}
+
+/// The default `(hot, cold)` beta range of `graph` after stripping constant
+/// self-loops, matching the graph the kernels execute.
+pub(crate) fn default_beta_range(graph: &IsingGraph) -> (f64, f64) {
+    default_ising_beta_range(&physical_graph(graph))
+}
+
 /// Beta schedule of the kind `schedule` names, cast to f32 for kernel upload,
 /// plus sweeps-per-beta.
 ///
-/// Uses the shared f64 schedule and casts each element to f32 — for a
-/// geometric ladder, bit-identical to the prior in-crate f32 schedule.
+/// Uses the shared f64 schedule on the loop-stripped physical graph and casts
+/// each element to f32 — for a geometric ladder, bit-identical to the prior
+/// in-crate f32 schedule.
 pub(crate) fn build_beta_schedule(
     graph: &IsingGraph,
     num_sweeps: usize,
@@ -1697,7 +1713,7 @@ pub(crate) fn build_beta_schedule(
 ) -> (Vec<f32>, usize) {
     let sweeps_per = sweeps_per_beta.max(1);
     let num_betas = (num_sweeps / sweeps_per).max(1);
-    let (hot, cold) = beta_range.unwrap_or_else(|| default_ising_beta_range(graph));
+    let (hot, cold) = beta_range.unwrap_or_else(|| default_beta_range(graph));
     let sched: Vec<f32> = schedule
         .build(hot, cold, num_betas)
         .iter()
@@ -1706,14 +1722,14 @@ pub(crate) fn build_beta_schedule(
     (sched, sweeps_per)
 }
 
-/// The beta ladder this backend runs for `(graph, params)`, in model `f64`
-/// units (matching [`build_beta_schedule`] before its `f32` narrowing for GPU
-/// upload, and matching CUDA's `streaming::beta_ladder`).
+/// The beta ladder Metal runs for `(graph, params)`, in `f64` units resolved
+/// from the loop-stripped physical graph (matching [`build_beta_schedule`]
+/// before its `f32` narrowing for GPU upload).
 pub(crate) fn beta_ladder(
     graph: &IsingGraph,
     params: &SampleParams,
 ) -> quip_solver_core::BetaLadder {
-    quip_solver_core::BetaLadder::from_params(graph, params)
+    quip_solver_core::BetaLadder::from_params(&physical_graph(graph), params)
 }
 
 /// The kernels' `uint` seed argument, mixed from all 64 bits of a host seed.
@@ -1896,7 +1912,7 @@ fn build_cached_topology(
 ) -> Result<CachedTopology, SampleError> {
     let colors = [&topo.colors.starts, &topo.colors.counts, &topo.colors.nodes]
         .into_iter()
-        .map(|values| checked_buffer(device.new_buffer_from_slice(&pad_i32(values))))
+        .map(|values| checked_buffer(device.try_buffer_from_slice(&pad_i32(values))))
         .collect::<Result<_, _>>()?;
     let zero = [0i32];
     let base_row: &[i32] = if topo.row_ptr.is_empty() {
@@ -1905,8 +1921,8 @@ fn build_cached_topology(
         &topo.row_ptr
     };
     let base_col: &[i32] = if topo.nnz == 0 { &zero } else { &topo.col_ind };
-    let row = checked_buffer(device.new_buffer_from_slice(base_row))?;
-    let col = checked_buffer(device.new_buffer_from_slice(base_col))?;
+    let row = checked_buffer(device.try_buffer_from_slice(base_row))?;
+    let col = checked_buffer(device.try_buffer_from_slice(base_col))?;
     Ok(CachedTopology {
         n: graph.num_nodes(),
         edges: std::sync::Arc::clone(&graph.edges),
@@ -1965,9 +1981,11 @@ impl BufferPool {
         }
         match self.take_free(len) {
             Some(buf) => Ok(buf),
-            None => {
-                checked_buffer(device.new_buffer(len, metal::MTLResourceOptions::StorageModeShared))
-            }
+            None => checked_buffer(crate::metal_device::try_new_buffer(
+                device,
+                len,
+                metal::MTLResourceOptions::StorageModeShared,
+            )),
         }
     }
 
@@ -2524,14 +2542,15 @@ pub(crate) fn check_float_schedule(graph: &IsingGraph, beta: &[f32]) -> Result<(
             "beta schedule value at index {index} exceeds half of f32::MAX, so its double overflows f32"
         )));
     }
-    let n = graph.num_nodes();
-    let mut field: Vec<f64> = graph
+    let physical = physical_graph(graph);
+    let n = physical.num_nodes();
+    let mut field: Vec<f64> = physical
         .h
         .iter()
         .map(|&v| f64::from((v as f32).abs()))
         .collect();
     let mut degree = vec![0_u32; n];
-    for (&(u, v), &j) in graph.edges.iter().zip(&graph.j) {
+    for (&(u, v), &j) in physical.edges.iter().zip(&physical.j) {
         let magnitude = f64::from((j as f32).abs());
         for node in [u, v] {
             field[node] += magnitude;
@@ -3168,16 +3187,9 @@ pub(crate) fn batch_footprint(
     .map(|batch| batch.footprint)
 }
 
-/// A buffer, or a capacity refusal when the allocation returned a null
-/// handle. Metal reports a failed allocation as nil, and metal-rs hands that
-/// back as a `Buffer` rather than an `Option`.
-pub(crate) fn checked_buffer(buffer: metal::Buffer) -> Result<metal::Buffer, SampleError> {
-    use metal::foreign_types::ForeignType;
-    require_buffer((!buffer.as_ptr().is_null()).then_some(buffer))
-}
-
-/// `buffer`, or a capacity refusal when it is `None`.
-fn require_buffer(buffer: Option<metal::Buffer>) -> Result<metal::Buffer, SampleError> {
+/// `buffer`, or a capacity refusal when the Objective-C allocation returned
+/// nil before constructing an owned `metal::Buffer`.
+pub(crate) fn checked_buffer(buffer: Option<metal::Buffer>) -> Result<metal::Buffer, SampleError> {
     buffer.ok_or_else(|| {
         SampleError::TooLarge("the device could not allocate a buffer for this model".into())
     })
@@ -3215,8 +3227,8 @@ fn upload_inputs(
         };
         let base_col: &[i32] = if topo.nnz == 0 { &zero } else { &topo.col_ind };
         (
-            checked_buffer(device.new_buffer_from_slice(&tile_i32(base_row, num_problems)))?,
-            checked_buffer(device.new_buffer_from_slice(&tile_i32(base_col, num_problems)))?,
+            checked_buffer(device.try_buffer_from_slice(&tile_i32(base_row, num_problems)))?,
+            checked_buffer(device.try_buffer_from_slice(&tile_i32(base_col, num_problems)))?,
         )
     };
     // `capacity::check_indices` bounds these offsets before any buffer
@@ -3257,8 +3269,8 @@ fn upload_inputs(
                     )
                 } else {
                     (
-                        checked_buffer(device.new_buffer_from_slice(&all_j))?,
-                        checked_buffer(device.new_buffer_from_slice(&all_h))?,
+                        checked_buffer(device.try_buffer_from_slice(&all_j))?,
+                        checked_buffer(device.try_buffer_from_slice(&all_h))?,
                     )
                 }
             } else if kernel == Kernel::Msa {
@@ -3268,8 +3280,8 @@ fn upload_inputs(
                 )
             } else {
                 (
-                    checked_buffer(device.new_buffer_from_slice(&all_j))?,
-                    checked_buffer(device.new_buffer_from_slice(&all_h))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_j))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_h))?,
                 )
             }
         }
@@ -3288,8 +3300,8 @@ fn upload_inputs(
                 )
             } else {
                 (
-                    checked_buffer(device.new_buffer_from_slice(&all_j))?,
-                    checked_buffer(device.new_buffer_from_slice(&all_h))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_j))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_h))?,
                 )
             }
         }
@@ -3308,8 +3320,8 @@ fn upload_inputs(
                 )
             } else {
                 (
-                    checked_buffer(device.new_buffer_from_slice(&all_j))?,
-                    checked_buffer(device.new_buffer_from_slice(&all_h))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_j))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_h))?,
                 )
             }
         }
@@ -3320,8 +3332,8 @@ fn upload_inputs(
         col,
         j,
         h,
-        row_off: checked_buffer(device.new_buffer_from_slice(&row_ptr_offsets))?,
-        col_off: checked_buffer(device.new_buffer_from_slice(&col_ind_offsets))?,
+        row_off: checked_buffer(device.try_buffer_from_slice(&row_ptr_offsets))?,
+        col_off: checked_buffer(device.try_buffer_from_slice(&col_ind_offsets))?,
     })
 }
 
@@ -3467,7 +3479,7 @@ fn upload_dense_inputs(
             )
         }
     };
-    let stub = || checked_buffer(device.new_zeroed_buffer(4));
+    let stub = || checked_buffer(device.try_zeroed_buffer(4));
     Ok(InputBuffers {
         row: stub()?,
         col: stub()?,
@@ -3939,7 +3951,7 @@ fn encode_batch_storage(
                 .map(|&[beta_fixed, cut]| (beta_fixed, cut, neglog_last))
                 .collect();
         }
-        Some((index, checked_buffer(device.new_buffer_from_slice(&table))?))
+        Some((index, checked_buffer(device.try_buffer_from_slice(&table))?))
     } else {
         None
     };
@@ -4356,12 +4368,12 @@ fn encode_batch_storage(
     let (out, kstate) = match kernel {
         Kernel::Sa => (
             DispatchBuffers {
-                beta: checked_buffer(device.new_buffer_from_slice(&beta))?,
-                seeds: checked_buffer(device.new_buffer_from_slice(&seeds))?,
+                beta: checked_buffer(device.try_buffer_from_slice(&beta))?,
+                seeds: checked_buffer(device.try_buffer_from_slice(&seeds))?,
                 samples: checked_buffer(
-                    device.new_zeroed_buffer((num_samples * packed_size) as u64),
+                    device.try_zeroed_buffer((num_samples * packed_size) as u64),
                 )?,
-                energies: checked_buffer(device.new_zeroed_buffer((num_samples * 4) as u64))?, // i32
+                energies: checked_buffer(device.try_zeroed_buffer((num_samples * 4) as u64))?, // i32
             },
             KernelEncode::Sa {
                 persist: {
@@ -4382,12 +4394,12 @@ fn encode_batch_storage(
         ),
         Kernel::Gibbs => (
             DispatchBuffers {
-                beta: checked_buffer(device.new_buffer_from_slice(&beta))?,
-                seeds: checked_buffer(device.new_buffer_from_slice(&seeds))?,
+                beta: checked_buffer(device.try_buffer_from_slice(&beta))?,
+                seeds: checked_buffer(device.try_buffer_from_slice(&seeds))?,
                 samples: checked_buffer(
-                    device.new_zeroed_buffer((num_samples * packed_size) as u64),
+                    device.try_zeroed_buffer((num_samples * packed_size) as u64),
                 )?,
-                energies: checked_buffer(device.new_zeroed_buffer((num_samples * 4) as u64))?, // i32
+                energies: checked_buffer(device.try_zeroed_buffer((num_samples * 4) as u64))?, // i32
             },
             KernelEncode::Gibbs {
                 persist: {
@@ -4441,7 +4453,7 @@ fn encode_batch_storage(
             (
                 DispatchBuffers {
                     beta: beta_buf,
-                    seeds: checked_buffer(device.new_buffer_from_slice(&seeds))?,
+                    seeds: checked_buffer(device.try_buffer_from_slice(&seeds))?,
                     samples,
                     energies,
                 },
@@ -6644,7 +6656,7 @@ mod tests {
 
     #[test]
     fn a_failed_buffer_allocation_is_a_capacity_error() {
-        let err = require_buffer(None).unwrap_err();
+        let err = checked_buffer(None).unwrap_err();
         assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
         assert_eq!(
             err.to_sample_error(),

@@ -489,6 +489,20 @@ fn the_wrapper_returns_exact_energies_never_above_the_raw_best() {
     let spins: Vec<Vec<i8>> = direct.iter().map(|r| r.spins.clone()).collect();
     assert_eq!(spins, expected.reads);
 
+    // Adding a constant self-loop keeps descent active and shifts every energy
+    // by the loop constant.
+    let mut looped_edges = graph.edges.to_vec();
+    looped_edges.push((0, 0));
+    let mut looped_j = graph.j.to_vec();
+    looped_j.push(2.5);
+    let looped = IsingGraph::new(graph.h.clone(), looped_j, looped_edges);
+    let looped_direct = sampler.sample(&looped, &params).unwrap();
+    let looped_spins: Vec<Vec<i8>> = looped_direct.iter().map(|r| r.spins.clone()).collect();
+    assert_eq!(looped_spins, expected.reads);
+    for (got, base) in looped_direct.iter().zip(&direct) {
+        assert_eq!(got.energy_milli, base.energy_milli + 2_500);
+    }
+
     // The stream path gives the same reads.
     let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
@@ -628,21 +642,19 @@ fn tile_recovery_observes_the_cancel_token() {
 }
 
 /// The Metal MSA descent sampler on device 0, or `None` (with a note) when no
-/// device opens.
+/// Metal device is present. Any open error on a Metal host fails the test.
 fn open_metal() -> Option<MsaDescentSampler<TaggedSampler<MsaTag>>> {
-    match MetalDevice::open(0) {
-        Ok(_) => Some(
-            MsaDescentSampler::open(0, 100, false, false, StallPolicy::default())
-                .expect("the sampler opens"),
-        ),
-        Err(e) => {
-            #[expect(clippy::print_stderr, reason = "device tests report a sandbox skip")]
-            {
-                eprintln!("skipping: no Metal device ({e})");
-            }
-            None
+    if MetalDevice::device_count() == 0 {
+        #[expect(clippy::print_stderr, reason = "device tests report a sandbox skip")]
+        {
+            eprintln!("skipping: no Metal device");
         }
+        return None;
     }
+    Some(
+        MsaDescentSampler::open(0, 100, false, false, StallPolicy::default())
+            .expect("the sampler opens"),
+    )
 }
 
 /// One regenerated instance, 64 reads, 2,048 sweeps through the wrapper

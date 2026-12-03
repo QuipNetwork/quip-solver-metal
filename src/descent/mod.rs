@@ -57,30 +57,54 @@ pub fn milli(c: f64) -> Option<i64> {
     exact.then_some(i64::from(m))
 }
 
-/// The integer milli model of a job graph.
+/// The loop-free integer milli model of a job graph and the sum of its
+/// constant self-loop couplings in milli units.
+///
+/// # Errors
+///
+/// A description when a coefficient is not exact milli, a node index does
+/// not fit `u32`, self-loop constants overflow `i64`, or the loop-free model
+/// fails [`Ising::new`].
+pub(crate) fn job_ising_with_offset(graph: &IsingGraph) -> Result<(Ising, i64), String> {
+    if graph.edges.len() != graph.j.len() {
+        return Err("the edge and coupling lists have different lengths".to_owned());
+    }
+    let h = graph
+        .h
+        .iter()
+        .map(|&c| milli(c).ok_or_else(|| format!("coefficient {c} is not exact milli")))
+        .collect::<Result<Vec<i64>, String>>()?;
+    let mut edges = Vec::with_capacity(graph.edges.len());
+    let mut j = Vec::with_capacity(graph.j.len());
+    let mut loop_offset = 0_i64;
+    for (&(u, v), &c) in graph.edges.iter().zip(&graph.j) {
+        let m = milli(c).ok_or_else(|| format!("coefficient {c} is not exact milli"))?;
+        let u = u32::try_from(u).map_err(|_| "a node index does not fit u32".to_owned())?;
+        let v = u32::try_from(v).map_err(|_| "a node index does not fit u32".to_owned())?;
+        if u as usize >= h.len() || v as usize >= h.len() {
+            return Err("an edge names a node outside the model".to_owned());
+        }
+        if u == v {
+            loop_offset = loop_offset
+                .checked_add(m)
+                .ok_or_else(|| "self-loop energy offset overflows i64".to_owned())?;
+        } else {
+            edges.push((u, v));
+            j.push(m);
+        }
+    }
+    let ising = Ising::new(&h, &edges, &j).map_err(|e| e.to_string())?;
+    Ok((ising, loop_offset))
+}
+
+/// The integer milli model of a job graph (with constant self-loops stripped).
 ///
 /// # Errors
 ///
 /// A description when a coefficient is not exact milli, a node index does
 /// not fit `u32`, or the model fails [`Ising::new`].
 pub fn job_ising(graph: &IsingGraph) -> Result<Ising, String> {
-    let convert = |values: &[f64]| {
-        values
-            .iter()
-            .map(|&c| milli(c).ok_or_else(|| format!("coefficient {c} is not exact milli")))
-            .collect::<Result<Vec<i64>, String>>()
-    };
-    let h = convert(&graph.h)?;
-    let j = convert(&graph.j)?;
-    let edges = graph
-        .edges
-        .iter()
-        .map(|&(u, v)| match (u32::try_from(u), u32::try_from(v)) {
-            (Ok(u), Ok(v)) => Ok((u, v)),
-            _ => Err("a node index does not fit u32".to_owned()),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ising::new(&h, &edges, &j).map_err(|e| e.to_string())
+    job_ising_with_offset(graph).map(|(ising, _)| ising)
 }
 
 /// Where the tiles of a job came from.
@@ -149,6 +173,7 @@ pub struct Plan {
     source: TileSource,
     moves: MoveCounts,
     recovery: Option<RecoverStop>,
+    loop_offset: i64,
 }
 
 impl Plan {
@@ -175,7 +200,7 @@ impl Plan {
             return Err(PlanError::TooLarge { nodes, edges });
         }
         let invalid = |e: &dyn std::fmt::Display| PlanError::Invalid(e.to_string());
-        let ising = job_ising(graph).map_err(PlanError::Invalid)?;
+        let (ising, loop_offset) = job_ising_with_offset(graph).map_err(PlanError::Invalid)?;
         let mut recovery = None;
         let (candidates, source) = match metadata {
             Some(tiles) => (tiles, TileSource::Metadata),
@@ -202,7 +227,15 @@ impl Plan {
             source,
             moves: counts,
             recovery,
+            loop_offset,
         })
+    }
+
+    /// Constant self-loop energy offset in milli units stripped from the
+    /// graph before building the descent model.
+    #[must_use]
+    pub const fn loop_offset(&self) -> i64 {
+        self.loop_offset
     }
 
     /// Why tile recovery gave up, `None` when it ran or was not needed.

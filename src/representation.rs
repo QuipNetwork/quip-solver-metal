@@ -278,9 +278,14 @@ impl WideScale {
         }
     }
 
+    /// Largest local field in kernel scale units.
+    pub(crate) fn max_field_steps(self) -> i64 {
+        self.max_field / i64::from(self.scale())
+    }
+
     /// Every field is a whole multiple of the gcd, and 0 when the gcd is 0.
     fn fits(self) -> Option<Self> {
-        (self.max_field / i64::from(self.scale()) <= i64::from(WIDE_MAX_FIELD)).then_some(self)
+        (self.max_field_steps() <= i64::from(WIDE_MAX_FIELD)).then_some(self)
     }
 }
 

@@ -73,6 +73,31 @@ pub(crate) fn schedule(graph: &IsingGraph, params: &SampleParams) -> Result<Vec<
     Ok(rungs)
 }
 
+/// The beta ladder ANE executes for `(graph, params)`. ANE keeps a final
+/// partial rung (`div_ceil`) instead of Metal's floor-based rung count.
+#[must_use]
+pub fn beta_ladder(graph: &IsingGraph, params: &SampleParams) -> quip_solver_core::BetaLadder {
+    let betas = match schedule(graph, params) {
+        Ok(rungs) => rungs.into_iter().map(|rung| rung.beta).collect(),
+        Err(_) => {
+            let sweeps_per = params.sweeps_per_beta.max(1);
+            let rung_count = if params.num_sweeps == 0 {
+                0
+            } else {
+                params.num_sweeps.div_ceil(sweeps_per)
+            };
+            let (hot, cold) = params
+                .beta_range
+                .unwrap_or_else(|| default_ising_beta_range(graph));
+            params.schedule.build(hot, cold, rung_count)
+        }
+    };
+    quip_solver_core::BetaLadder {
+        kind: params.schedule,
+        betas,
+    }
+}
+
 pub(crate) fn initial_spins(nodes: usize, lanes: usize, seed: u64) -> Vec<i8> {
     let mut stream = SplitMix64(seed ^ SPIN_STREAM_DOMAIN);
     let mut spins = Vec::with_capacity(nodes * lanes);
@@ -320,8 +345,10 @@ mod tests {
         thresholds.begin_rung(0.05);
         let first = thresholds.expand(8_193, MAX_LANES, 3, 5);
         let rerun = thresholds.expand(8_193, MAX_LANES, 3, 5);
+        let other_rung = thresholds.expand(8_193, MAX_LANES, 4, 5);
 
         assert_eq!(first, rerun);
+        assert_ne!(first, other_rung);
         assert_eq!(first.len(), 8_193 * 128);
         // Node 8,192 does not alias node 0 even though ROW_LEN is 8,192.
         assert_ne!(&first[..128], &first[8_192 * 128..8_193 * 128]);

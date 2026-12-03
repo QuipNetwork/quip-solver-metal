@@ -1612,7 +1612,7 @@ fn gather_fallback(
             let _ = answer(out, prepared.origin, prepared.job, Answer::Cancelled, 0);
             continue;
         }
-        if !joins(&mut wide, &prepared.job) {
+        if !joins(&mut wide, &prepared.job, Kernel::Msa) {
             ready.put_back(Ready::Unit(prepared));
             break;
         }
@@ -1706,24 +1706,26 @@ fn run_fallback(
         );
         Ok(batch)
     });
-    finish_fallback(batch, group, out, gov, cancel, lane)
+    finish_fallback(batch, group, out, gov, cancel, lane.stall, || {
+        lane.queue = lane.device.new_command_queue();
+    })
 }
 
 /// Run an encoded fallback batch chunk by chunk and answer each job of
 /// `group`, the batch's problems in order. The batch stops once no job wants
 /// its answer. A chunk that does not retire within the stall watchdog's
 /// cutoff refuses every job as `DeviceBusy`, even one abandoned during the
-/// wait, and leaves the batch on the GPU. The lane then moves to a new
-/// queue, so later fallback batches do not wait behind it. Each job reports
-/// the batch's whole device interval, which it was active for; the governor
-/// is charged that interval once.
+/// wait, leaves the batch on the GPU, and invokes `on_stall` so the lane
+/// moves to a new queue. Each job reports the batch's whole device interval,
+/// which it was active for; the governor is charged that interval once.
 fn finish_fallback<B: FallbackBatch>(
     batch: Result<B, SampleError>,
     group: FallbackGroup,
     out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
-    lane: &mut FallbackLane,
+    stall: StallPolicy,
+    mut on_stall: impl FnMut(),
 ) -> Result<(), SampleError> {
     let mut device_access_time_us = 0;
     let mut stalled = None;
@@ -1735,7 +1737,7 @@ fn finish_fallback<B: FallbackBatch>(
     };
     let result = (|| {
         let mut batch = batch?;
-        let mut watchdog = Watchdog::new(lane.stall);
+        let mut watchdog = Watchdog::new(stall);
         let total_sweeps = crate::streaming::total_sweeps(&group[0].0.params);
         for _ in 0..batch.chunk_count() {
             if unwanted() {
@@ -1753,7 +1755,7 @@ fn finish_fallback<B: FallbackBatch>(
                 // The chunks that completed still occupied the device.
                 device_access_time_us = batch.gpu_time_us();
                 gov.record_gpu_busy_us(device_access_time_us);
-                lane.queue = lane.device.new_command_queue();
+                on_stall();
                 return Ok(Vec::new());
             }
         }
@@ -5141,18 +5143,11 @@ mod tests {
 
     /// A fallback batch whose chunk never retires refuses each of its jobs as
     /// `DeviceBusy` once the stall watchdog's cutoff passes, even when their
-    /// watermark is cancelled during the wait, and the next fallback batch
-    /// runs on a new queue, apart from the slot queue.
+    /// watermark is cancelled during the wait, and triggers queue replacement.
+    /// On a host with Metal, the replacement queue differs from the wedged and
+    /// slot queues and finishes a healthy follow-up job.
     #[test]
     fn fallback_rejects_a_wedged_batch_as_busy() {
-        if MetalDevice::device_count() == 0 {
-            return;
-        }
-        let device = MetalDevice::open(0).unwrap();
-        let lane = FallbackLane::new(&device.device, fast_stall());
-        // Kept alive so a new queue cannot reuse its address.
-        let wedged_queue = lane.queue.clone();
-        assert!(!std::ptr::eq(&*wedged_queue, &*device.queue));
         let (out, mut replies) = tokio::sync::mpsc::channel(2);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let watermarked = |id| StreamJob {
@@ -5169,19 +5164,21 @@ mod tests {
             ..FakeFallback::new(None)
         };
         std::thread::spawn(move || {
-            let mut lane = lane;
+            let mut replaced = false;
             let result = finish_fallback(
                 Ok(wedged),
                 group,
                 &out,
                 &FallbackGovernor { throttled: false },
                 &cancel,
-                &mut lane,
+                fast_stall(),
+                || replaced = true,
             );
-            let _ = done_tx.send((result.is_ok(), lane));
+            let _ = done_tx.send((result.is_ok(), replaced));
         });
-        let (ok, lane) = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (ok, replaced) = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(ok);
+        assert!(replaced);
         for id in 0usize..2 {
             let reply = replies.try_recv().unwrap();
             assert_eq!(reply.job_id, id.to_le_bytes());
@@ -5190,23 +5187,55 @@ mod tests {
                 StreamOutcome::Completed(Err(quip_solver_core::SampleError::DeviceBusy))
             ));
         }
+
+        if MetalDevice::device_count() == 0 {
+            return;
+        }
+        let device = MetalDevice::open(0).unwrap();
+        let mut lane = FallbackLane::new(&device.device, fast_stall());
+        // Kept alive so a new queue cannot reuse its address.
+        let wedged_queue = lane.queue.clone();
+        assert!(!std::ptr::eq(&*wedged_queue, &*device.queue));
+        let (hw_out, mut hw_replies) = tokio::sync::mpsc::channel(2);
+        let hw_cancel = CancelToken::default();
+        let result = finish_fallback(
+            Ok(FakeFallback::new(None)),
+            vec![(job(0, 1), Origin::Stream)],
+            &hw_out,
+            &FallbackGovernor { throttled: false },
+            &hw_cancel,
+            fast_stall(),
+            || lane.queue = lane.device.new_command_queue(),
+        );
+        assert!(result.is_ok());
         assert!(!std::ptr::eq(&*lane.queue, &*wedged_queue));
         assert!(!std::ptr::eq(&*lane.queue, &*device.queue));
-        let next = lane
-            .encode(&device, &[(job(2, 1), Origin::Stream)])
-            .unwrap();
+        let next_group = vec![(job(2, 1), Origin::Stream)];
+        let next = lane.encode(&device, &next_group).unwrap();
         assert!(std::ptr::eq(next.queue(), &*lane.queue));
+        let healthy = finish_fallback(
+            Ok(next),
+            next_group,
+            &hw_out,
+            &FallbackGovernor { throttled: false },
+            &hw_cancel,
+            StallPolicy::default(),
+            || panic!("healthy job on replacement queue must not stall"),
+        );
+        assert!(healthy.is_ok());
+        let _ = hw_replies.try_recv().unwrap(); // wedged job 0
+        let completed = hw_replies.try_recv().unwrap();
+        assert_eq!(completed.job_id, 2usize.to_le_bytes());
+        assert!(matches!(
+            completed.outcome,
+            StreamOutcome::Completed(Ok(ref reads)) if !reads.is_empty()
+        ));
     }
 
     /// A governor pause longer than the floor before a healthy chunk does not
     /// count toward the cutoff: the chunk's reads are answered.
     #[test]
     fn fallback_pause_before_commit_does_not_trip_the_watchdog() {
-        if MetalDevice::device_count() == 0 {
-            return;
-        }
-        let device = MetalDevice::open(0).unwrap();
-        let mut lane = FallbackLane::new(&device.device, fast_stall());
         let (out, mut replies) = tokio::sync::mpsc::channel(1);
         let started = Instant::now();
         finish_fallback(
@@ -5215,7 +5244,8 @@ mod tests {
             &out,
             &FallbackGovernor { throttled: true },
             &CancelToken::default(),
-            &mut lane,
+            fast_stall(),
+            || panic!("healthy chunk after governor pause must not stall"),
         )
         .unwrap();
         assert!(started.elapsed() > Duration::from_secs_f64(0.05));

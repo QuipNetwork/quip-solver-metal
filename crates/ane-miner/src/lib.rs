@@ -10,6 +10,7 @@ mod native;
 mod process;
 mod solver;
 mod worker;
+pub use msa::beta_ladder;
 pub use process::AneSampler;
 pub use worker::worker_main;
 

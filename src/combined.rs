@@ -167,7 +167,22 @@ impl Sampler for CombinedSampler {
         graph: &IsingGraph,
         params: &SampleParams,
     ) -> Option<quip_solver_core::BetaLadder> {
-        Some(crate::sampler::beta_ladder(graph, params))
+        let cfg = settings(&self.settings);
+        let eligible = eligibility(
+            self.kernel,
+            graph,
+            params,
+            cfg,
+            &mut self
+                .edge_facts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        if !eligible[0] && eligible[1] {
+            Some(quip_solver_ane::beta_ladder(graph, params))
+        } else {
+            Some(crate::sampler::beta_ladder(graph, params))
+        }
     }
 
     fn sample_lease(
@@ -405,14 +420,15 @@ fn eligibility(
         if !metal || rep != crate::representation::Representation::Float32 {
             return true;
         }
+        let physical = crate::sampler::physical_graph(graph);
         let (beta, _) = crate::sampler::build_beta_schedule(
-            graph,
+            &physical,
             params.num_sweeps,
             params.sweeps_per_beta,
             params.beta_range,
             params.schedule,
         );
-        crate::sampler::check_float_schedule(graph, &beta).is_ok()
+        crate::sampler::check_float_schedule(&physical, &beta).is_ok()
     });
     let mut ane = cfg.enable_ane
         && kernel == Kernel::Msa
