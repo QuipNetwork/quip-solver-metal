@@ -355,8 +355,8 @@ and the kernel walks a row past 20 neighbors in chunks of 20. A model
 past degree 62 goes to dense-matrix storage. The miner rejects a model that
 fits no storage as over capacity so the coordinator routes it elsewhere.
 
-The weighted kernel selects its acceptance arithmetic from the largest local
-field. It uses float acceptance when twice the largest field, in coefficient
+On sparse CSR storage, the weighted kernel selects its acceptance arithmetic
+from the largest local field. It uses float acceptance when twice the largest field, in coefficient
 steps, is below 2^24, so every flip cost is exact in `float`. Otherwise it
 uses integer acceptance. Each replica hashes its word seed, rung, sweep,
 spin, and replica index into one 32-bit value `h` for each spin update. The
@@ -371,6 +371,10 @@ a flip of negative cost.
   a positive cost when `de <= cut && de * beta_fixed < table[k]`, with
   `beta_fixed` and `cut` stored for each rung. It accepts a flat move when
   `k < 61,440`. The ladder has no rung cap.
+
+The weighted dense-matrix kernel uses the integer test for a positive cost.
+It accepts a flat move without a draw and leaves one node out on every sweep
+but the last.
 
 The direct Float32 path stores real coefficients and stays separate.
 

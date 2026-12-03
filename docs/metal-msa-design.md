@@ -159,9 +159,13 @@ but the last of an anneal leaves one node out, chosen again for each sweep.
 The last sweep visits every node. A model of one node leaves none out.
 `quip-solver-cpu` applies the same rule.
 
-The weighted multi-spin lanes use a different rule. They visit every node on
-every sweep and accept a flat move with probability 0.9375 from the replica's
-own draw (see [Acceptance cutoffs](#acceptance-cutoffs)).
+The weighted I32 and F32 lanes of `kernels/msa.metal` (sparse CSR storage)
+use a different rule. They visit every node on every sweep and accept a flat
+move with probability 0.9375 from the replica's own draw (see
+[Acceptance cutoffs](#acceptance-cutoffs)). The weighted dense-matrix kernel
+in `kernels/msa_dense.metal` keeps the sit-out rule instead. It leaves one
+node out on every sweep but the last, and it accepts a flat move without a
+draw.
 
 - `kernels/sa.metal` and `kernels/sa_dense.metal` take one sit-out draw per
   sweep from the read's xoshiro128++ stream. The acceptance draws of the
@@ -201,8 +205,8 @@ rung adds 16 bytes to the acceptance buffer and 4 bytes to the beta
 schedule. The rung count has no fixed cap. The earlier design stored a
 2,048-entry threshold row for each rung and refused jobs past 8,192 rungs.
 
-Each weighted replica takes the hash `h = lane_hash(base, replica)` for
-each spin update. The value `base` hashes the word seed together with the
+On sparse CSR storage, each weighted replica takes the hash
+`h = lane_hash(base, replica)` for each spin update. The value `base` hashes the word seed together with the
 rung, the sweep, and the spin. A replica's draw does not depend on the
 thread layout, the color-class size, or the chunking. `de` is the flip
 cost in coefficient steps.
@@ -220,6 +224,13 @@ threadgroup memory, the lane reads a per-rung copy of the same decisions.
 The weighted path picks the F32 lane when twice the largest local field, in
 coefficient steps, is below 2^24. Then every `float(de)` is exact
 (`capacity::msa_weighted_lane`). Otherwise it picks the I32 lane.
+
+The weighted dense-matrix kernel follows other rules. Lane 0 takes one
+draw for each node from the stream of the sparse thread that owns the node,
+and each lane hashes that draw with `lane_hash(draw, lane)`. A flip of cost
+`de <= 0` passes without a test. A positive cost passes when
+`de <= cut && de * beta_fixed < table[k]`, where `k` is the low 16 bits of
+the lane's hash.
 
 ### Kernel compilation
 
