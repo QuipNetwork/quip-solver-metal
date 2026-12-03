@@ -23,7 +23,7 @@ use quip_solver_metal::capacity::{MsaLane, Storage};
 use quip_solver_metal::metal_device::MetalDevice;
 use quip_solver_metal::model_file::read_model;
 use quip_solver_metal::sampler::{
-    sample_ising_tuned, Chunk, Kernel, SampleError, TunedRun, Tuning,
+    sample_ising_tuned, Chunk, Kernel, ReplicaSplit, SampleError, TunedRun, Tuning,
 };
 use quip_solver_metal::{IsingGraph, SamplerResult};
 
@@ -523,7 +523,11 @@ fn the_dense_path_matches_the_sparse_path() {
 /// SA and the direct Float32 MSA lane are the controls. The weighted rows
 /// force each acceptance lane and name the pipeline that must run: short
 /// rows on both lanes, then F32 with a non-unit kernel scale, a long row,
-/// and spilled spin words, on `int8_t` and on full-width `int` storage.
+/// and spilled spin words, on `int8_t` and on full-width `int` storage. The
+/// rows that name a replica split also check that it ran and that replicas
+/// of word 0 that start in one ring state end in more than one: the ring's
+/// one-thread-per-lane classes, and free spins that grow one class to the
+/// 1-, 2- and 4-byte layouts.
 #[test]
 fn dense_and_sparse_unit_agree_in_distribution() {
     let dev = MetalDevice::open(0).unwrap();
@@ -589,6 +593,15 @@ fn dense_and_sparse_unit_agree_in_distribution() {
         h.push(200.001);
         IsingGraph::new(h, graph.j.to_vec(), graph.edges.to_vec())
     };
+    // The ring plus `k` free spins, which join the class of nodes 0 and 2.
+    // That class of `k + 2` nodes takes the byte layouts of the weighted
+    // lanes: one byte past 32 nodes, two past 256, four past 512.
+    let padded = |k: usize| {
+        let mut h = ring.h.to_vec();
+        h.resize(4 + k, 0.0);
+        IsingGraph::new(h, ring.j.to_vec(), ring.edges.to_vec())
+    };
+    let (padded_60, padded_300, padded_600) = (padded(60), padded(300), padded(600));
     let wide_ring = pinned(&ring);
     let wide_hub = pinned(&hub);
     let float = Tuning {
@@ -618,6 +631,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
         reads,
         per_seed,
         pooled,
+        split,
     ) in [
         (
             "sparse MSA",
@@ -631,6 +645,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             1_024,
             315..=503,
             3_095..=3_449,
+            None,
         ),
         (
             "matrix MSA",
@@ -644,6 +659,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
         ),
         (
             "sparse SA",
@@ -657,6 +673,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
         ),
         (
             "Float32 MSA",
@@ -670,6 +687,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
         ),
         (
             "weighted I32",
@@ -683,6 +701,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            Some(ReplicaSplit::Lanes),
         ),
         (
             "weighted F32",
@@ -696,6 +715,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            Some(ReplicaSplit::Lanes),
         ),
         (
             "weighted F32, coefficients x0.25",
@@ -709,6 +729,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
         ),
         (
             "weighted F32 long row",
@@ -722,6 +743,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
         ),
         (
             "weighted F32 spill",
@@ -735,6 +757,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
         ),
         (
             "weighted F32 int long row",
@@ -748,6 +771,7 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
         ),
         (
             "weighted F32 int spill",
@@ -761,6 +785,63 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             256,
             56..=149,
             730..=906,
+            None,
+        ),
+        (
+            "weighted I32 one byte",
+            Kernel::Msa,
+            weighted(MsaLane::I32),
+            &padded_60,
+            0.5,
+            -5_000,
+            Storage::Threadgroup,
+            Some("msa_weighted_i8"),
+            256,
+            56..=149,
+            730..=906,
+            Some(ReplicaSplit::Bytes(1)),
+        ),
+        (
+            "weighted I32 two bytes",
+            Kernel::Msa,
+            weighted(MsaLane::I32),
+            &padded_300,
+            0.5,
+            -5_000,
+            Storage::Threadgroup,
+            Some("msa_weighted_i8"),
+            256,
+            56..=149,
+            730..=906,
+            Some(ReplicaSplit::Bytes(2)),
+        ),
+        (
+            "weighted I32 four bytes",
+            Kernel::Msa,
+            weighted(MsaLane::I32),
+            &padded_600,
+            0.5,
+            -5_000,
+            Storage::Threadgroup,
+            Some("msa_weighted_i8"),
+            256,
+            56..=149,
+            730..=906,
+            Some(ReplicaSplit::Bytes(4)),
+        ),
+        (
+            "weighted F32 four bytes",
+            Kernel::Msa,
+            weighted(MsaLane::F32),
+            &padded_600,
+            0.5,
+            -5_000,
+            Storage::Threadgroup,
+            Some("msa_weighted_i8_f32"),
+            256,
+            56..=149,
+            730..=906,
+            Some(ReplicaSplit::Bytes(4)),
         ),
     ] {
         let mut total = 0;
@@ -778,6 +859,29 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             assert_eq!(out.storage, storage, "{label}");
             if let Some(pipeline) = pipeline {
                 assert_eq!(out.pipeline, pipeline, "{label}");
+            }
+            if let Some(split) = split {
+                let splits = out.weighted_layout.as_ref().map(|l| l.splits.clone());
+                assert!(
+                    splits.as_ref().is_some_and(|s| s.contains(&split)),
+                    "{label}: {split:?} did not run: {splits:?}"
+                );
+                // Replicas of word 0 that start in one ring state must not
+                // move in step: 256 sweeps at a fixed beta leave them in
+                // more than one final ring state.
+                let init = initial_words(seed, 4);
+                let mut groups: BTreeMap<Vec<i8>, BTreeSet<Vec<i8>>> = BTreeMap::new();
+                for (lane, read) in out.reads.iter().take(32).enumerate() {
+                    let start = init.iter().map(|&w| lane_spin(w, lane)).collect();
+                    groups
+                        .entry(start)
+                        .or_default()
+                        .insert(read.spins[..4].to_vec());
+                }
+                assert!(
+                    groups.values().any(|ends| ends.len() > 1),
+                    "{label} seed {seed}: replicas that start together stay together"
+                );
             }
             assert_eq!(out.reads.len(), reads, "{label}");
             let ground = out

@@ -905,12 +905,15 @@ impl WeightedLayout {
         }
     }
 
-    /// Buffer 29: `MSA_LAYOUT_*` in `kernels/msa.metal`.
-    fn words(&self) -> Vec<i32> {
+    /// Buffer 29: `MSA_LAYOUT_*` in `kernels/msa.metal`. The table starts
+    /// at word `table_word` of the threadgroup(0) allocation, past the spin
+    /// words.
+    fn words(&self, table_word: i32) -> Vec<i32> {
         let mut words = vec![
             self.field_max,
             self.sum_bits as i32,
             i32::try_from(self.threshold_entries).unwrap_or(i32::MAX),
+            table_word,
         ];
         words.extend(self.splits.iter().map(|split| match split {
             ReplicaSplit::Lanes => 0,
@@ -2113,7 +2116,12 @@ impl EncodedBatch {
                 weighted,
             } => {
                 self.bind_colors(encoder, *words);
-                bind_color_kernel_chunk(encoder, persist, beta_start, beta_count);
+                set_bytes_i32(encoder, 21, beta_start);
+                set_bytes_i32(encoder, 22, beta_count);
+                encoder.set_buffer(23, Some(&persist.0), 0);
+                if let Some(rng) = &persist.1 {
+                    encoder.set_buffer(24, Some(rng), 0);
+                }
                 encoder.set_threadgroup_memory_length(0, *state_bytes);
                 // Every multi-spin entry declares the sweep window. Only a
                 // spill or dense-matrix entry declares `K`.
@@ -2131,11 +2139,8 @@ impl EncodedBatch {
                         &[*width, part_start, part_count, self.num_parts],
                     );
                 }
-                if let Some((words, table_bytes)) = weighted {
+                if let Some(words) = weighted {
                     set_bytes_i32s(encoder, 29, words);
-                    if *table_bytes > 0 {
-                        encoder.set_threadgroup_memory_length(1, *table_bytes);
-                    }
                 }
             }
         }
@@ -3503,26 +3508,30 @@ fn new_gibbs_persistent(
     })
 }
 
-/// Multi-spin carry-over state: one `uint` word per (threadgroup, spin) plus
-/// one xoshiro128** stream (four `uint`) per (threadgroup, thread). Only spin
-/// words and RNG streams persist across a chunk boundary, so the sizes do not
-/// depend on the coefficient width: the int8, milli, and float lanes share
-/// them.
+/// Multi-spin carry-over state: one `uint` word per (threadgroup, spin) plus,
+/// when `rng_streams` is `Some(threads)`, one xoshiro128** stream (four
+/// `uint`) per (threadgroup, thread). Only spin words and RNG streams persist
+/// across a chunk boundary, so the sizes do not depend on the coefficient
+/// width: the int8, milli, and float lanes share them. The keyed integer
+/// weighted entry draws from hashes and takes no streams.
 fn new_msa_persistent(
     pool: &BufferPool,
     device: &metal::DeviceRef,
     num_streams: usize,
     n: usize,
-    threads_per_group: usize,
-) -> Result<[metal::Buffer; 2], SampleError> {
+    rng_streams: Option<usize>,
+) -> Result<(metal::Buffer, Option<metal::Buffer>), SampleError> {
     const RNG_BYTES_PER_STREAM: usize = 16;
-    Ok([
-        pool.take(device, (num_streams * n.max(1) * 4) as u64)?,
-        pool.take(
-            device,
-            (num_streams * threads_per_group.max(1) * RNG_BYTES_PER_STREAM) as u64,
-        )?,
-    ])
+    let state = pool.take(device, (num_streams * n.max(1) * 4) as u64)?;
+    let rng = rng_streams
+        .map(|threads| {
+            pool.take(
+                device,
+                (num_streams * threads.max(1) * RNG_BYTES_PER_STREAM) as u64,
+            )
+        })
+        .transpose()?;
+    Ok((state, rng))
 }
 
 /// Per-kernel encode state: the carry-over buffers every chunk binds, plus
@@ -3539,11 +3548,15 @@ enum KernelEncode {
         shared_spins: Option<i32>,
     },
     Msa {
-        persist: [metal::Buffer; 2],
+        /// Spin words, bound at slot 23, and the RNG streams, bound at slot
+        /// 24 on every entry but the keyed integer weighted one.
+        persist: (metal::Buffer, Option<metal::Buffer>),
         /// Words per problem, bound at slot 19.
         words: i32,
         /// Bytes of `threadgroup uint state[min(N, K)]` at threadgroup
-        /// index 0, rounded up to Metal's 16-byte granularity.
+        /// index 0, rounded up to Metal's 16-byte granularity, plus the I32
+        /// rung threshold table that follows the spin words when it has
+        /// entries.
         state_bytes: u64,
         /// `K`, bound at slot 26 on a spill or dense-matrix build. `None` for
         /// the plain unit entry, which keeps every word in threadgroup memory.
@@ -3553,10 +3566,8 @@ enum KernelEncode {
         /// bound at slot 29; `None` on CSR storage.
         virtual_threads: Option<i32>,
         /// The sparse weighted integer-coefficient layout bound at slot 29
-        /// ([`WeightedLayout::words`]), and the bytes of the I32 rung
-        /// threshold table at threadgroup index 1 (zero on the F32 lane,
-        /// which declares no table). `None` on every other entry.
-        weighted: Option<(Vec<i32>, u64)>,
+        /// ([`WeightedLayout::words`]). `None` on every other entry.
+        weighted: Option<Vec<i32>>,
     },
 }
 
@@ -4085,11 +4096,9 @@ fn encode_batch_storage(
     } else {
         0
     };
-    let rung_table_bytes = if packed_msa && !weighted_f32 {
-        (rung_table_entries.max(1) * 2).div_ceil(16) * 16
-    } else {
-        0
-    };
+    // The table follows the spin words in the threadgroup(0) allocation, so
+    // a dispatch with no entries allocates nothing for it.
+    let rung_table_bytes = (rung_table_entries * 2).div_ceil(16) * 16;
     // `validate_batch_within` refused every batch whose 32-bit kernel
     // indices would pass their range (`capacity::check_indices`).
     if kernel == Kernel::Msa {
@@ -4152,14 +4161,13 @@ fn encode_batch_storage(
     if let Some(layout) = &weighted_layout {
         // `set_bytes` takes at most 4 KB; a sparse multi-spin colouring has
         // at most MSA_SPARSE_MAX_DEG + 1 classes.
-        if layout.words().len() * 4 > 4096 {
+        if layout.words(0).len() * 4 > 4096 {
             return Err(SampleError::TooLarge(format!(
                 "{} colour classes pass the weighted multi-spin layout",
                 layout.splits.len()
             )));
         }
     }
-    let rung_table_bytes = rung_table_bytes as u64;
     let cost = match (rep, kernel) {
         // Every word update of the dense-matrix kernel walks all `n`
         // columns, planned at `msa_matrix_rate` column updates per second.
@@ -4354,14 +4362,15 @@ fn encode_batch_storage(
             let energies = device
                 .buffer_pool
                 .take(&device.device, (num_samples * 4) as u64)?;
-            // The dense-matrix kernel holds the sparse width of streams.
+            // The dense-matrix kernel holds the sparse width of streams. The
+            // keyed integer weighted entry holds none.
             let streams_per_group = if matrix { msa_width } else { threads_per_group };
             let persist = new_msa_persistent(
                 &device.buffer_pool,
                 &device.device,
                 groups,
                 n,
-                streams_per_group,
+                (!packed_msa).then_some(streams_per_group),
             )?;
             pooled.extend([
                 inputs.j.clone(),
@@ -4369,9 +4378,9 @@ fn encode_batch_storage(
                 beta_buf.clone(),
                 samples.clone(),
                 energies.clone(),
-                persist[0].clone(),
-                persist[1].clone(),
+                persist.0.clone(),
             ]);
+            pooled.extend(persist.1.clone());
             (
                 DispatchBuffers {
                     beta: beta_buf,
@@ -4382,12 +4391,12 @@ fn encode_batch_storage(
                 KernelEncode::Msa {
                     persist,
                     words: words as i32,
-                    state_bytes: state_bytes as u64,
+                    state_bytes: (state_bytes + rung_table_bytes) as u64,
                     shared_spins: shared_spins.map(|k| i32::try_from(k).unwrap_or(i32::MAX)),
                     virtual_threads: matrix.then(|| i32::try_from(msa_width).unwrap_or(i32::MAX)),
-                    weighted: weighted_layout
-                        .as_ref()
-                        .map(|layout| (layout.words(), rung_table_bytes)),
+                    weighted: weighted_layout.as_ref().map(|layout| {
+                        layout.words(i32::try_from(state_bytes / 4).unwrap_or(i32::MAX))
+                    }),
                 },
             )
         }

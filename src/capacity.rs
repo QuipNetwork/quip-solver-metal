@@ -752,14 +752,14 @@ fn accept_rungs(shape: &ModelShape) -> Option<usize> {
         .then(|| shape.betas.saturating_mul(RUNG_PAIR_BYTES))
 }
 
-/// Carry-over buffers of one model, whatever the tier. They hold the spin
-/// state of every node, so they already cover the nodes past the threadgroup
-/// cap.
-fn persistent_buffers(kernel: Kernel, shape: &ModelShape) -> Vec<usize> {
+/// Carry-over buffers of one model on CSR storage (`csr`) or the dense
+/// tier. They hold the spin state of every node, so they already cover the
+/// nodes past the threadgroup cap.
+fn persistent_buffers(kernel: Kernel, shape: &ModelShape, csr: bool) -> Vec<usize> {
     match kernel {
         Kernel::Sa => sa_persistent(shape).to_vec(),
         Kernel::Gibbs => gibbs_persistent(shape).to_vec(),
-        Kernel::Msa => msa_persistent(shape).to_vec(),
+        Kernel::Msa => msa_persistent(shape, csr && shape.precision.wide()),
     }
 }
 
@@ -791,15 +791,20 @@ fn gibbs_persistent(shape: &ModelShape) -> [usize; 2] {
 }
 
 /// MSA carry-over buffers of one model (`new_msa_persistent`): one `uint`
-/// per word and spin, and one RNG stream per word and thread.
-fn msa_persistent(shape: &ModelShape) -> [usize; 2] {
+/// per word and spin, and one RNG stream per word and thread unless the
+/// acceptance draws are `keyed` hashes (the sparse wide entry), which keep
+/// no stream past the initial spins.
+fn msa_persistent(shape: &ModelShape, keyed: bool) -> Vec<usize> {
     let words = simd_rounded_reads(shape.reads) / MSA_LANES;
-    [
-        words.saturating_mul(shape.nodes.max(1)).saturating_mul(4),
-        words
-            .saturating_mul(MSA_THREADS)
-            .saturating_mul(RNG_BYTES_PER_STREAM),
-    ]
+    let mut buffers = vec![words.saturating_mul(shape.nodes.max(1)).saturating_mul(4)];
+    if !keyed {
+        buffers.push(
+            words
+                .saturating_mul(MSA_THREADS)
+                .saturating_mul(RNG_BYTES_PER_STREAM),
+        );
+    }
+    buffers
 }
 
 /// Threadgroup-tier sizes. SA and Gibbs tile the CSR structure per model;
@@ -818,7 +823,7 @@ fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     } else {
         per_instance.extend(csr);
     }
-    per_instance.extend(persistent_buffers(kernel, shape));
+    per_instance.extend(persistent_buffers(kernel, shape, true));
     Sizes {
         per_instance,
         shared,
@@ -856,7 +861,7 @@ fn dense_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     ];
     per_instance.extend(output_buffers(&dense));
     per_instance.extend([beta_ladder_bytes(&dense), SEED_BYTES]);
-    per_instance.extend(persistent_buffers(kernel, &dense));
+    per_instance.extend(persistent_buffers(kernel, &dense, false));
     let mut shared = common_shared(&dense);
     if kernel != Kernel::Sa {
         // The colour start and count arrays: a complete model has one
@@ -1581,14 +1586,16 @@ mod tests {
                 } else {
                     sum(&csr)
                 };
-                let common = sum(&output_buffers(&shape))
-                    + sum(&persistent_buffers(kernel, &shape))
-                    + 64 * per_rung
-                    + 4;
+                let common = |csr: bool| {
+                    sum(&output_buffers(&shape))
+                        + sum(&persistent_buffers(kernel, &shape, csr))
+                        + 64 * per_rung
+                        + 4
+                };
                 let threadgroup = threadgroup_sizes(kernel, &shape).per_instance_total();
                 assert_eq!(
                     threadgroup,
-                    csr_per_model + common,
+                    csr_per_model + common(true),
                     "{precision:?} {kernel:?}"
                 );
                 assert_eq!(
@@ -1598,7 +1605,7 @@ mod tests {
                 );
                 assert_eq!(
                     dense_sizes(kernel, &shape).per_instance_total(),
-                    precision.dense_bytes(1_000) + 1_000 * precision.coef_bytes() + common,
+                    precision.dense_bytes(1_000) + 1_000 * precision.coef_bytes() + common(false),
                     "{precision:?} {kernel:?}"
                 );
                 let base = runnable_footprint(kernel, &shape, &ROOMY).unwrap();
@@ -2205,12 +2212,13 @@ mod tests {
     fn dense_carries_at_least_the_persistent_buffers() {
         for kernel in KERNELS {
             for shape in [unit_shape(), complete_shape()] {
-                let persistent = sum(&persistent_buffers(kernel, &shape));
-                assert!(persistent > 0, "{kernel:?}");
+                let csr = sum(&persistent_buffers(kernel, &shape, true));
+                let persistent = sum(&persistent_buffers(kernel, &shape, false));
+                assert!(csr > 0, "{kernel:?}");
                 let dense = sum(&dense_sizes(kernel, &shape).per_instance);
                 let threadgroup = sum(&threadgroup_sizes(kernel, &shape).per_instance);
                 assert!(dense >= persistent, "{kernel:?}: {dense} < {persistent}");
-                assert!(threadgroup >= persistent, "{kernel:?}");
+                assert!(threadgroup >= csr, "{kernel:?}");
             }
         }
     }
