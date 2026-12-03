@@ -12,10 +12,8 @@
 
 use super::{PrepareError, PreparedGraph, SpinError};
 use crate::capacity::{CapacityError, DeviceLimits, CLUSTER_THREADS};
-use crate::metal_device::{compile_precise_pipeline, MetalError};
+use crate::metal_device::{shared, MetalError, PipelineId};
 use metal::{ComputePipelineState, Device, MTLResourceOptions, MTLSize};
-
-const SOURCE: &str = include_str!("../../kernels/cluster.metal");
 
 /// Cluster work per node update, as a multiple of the SA spin-update rate,
 /// for chunk sizing. Measured at 4,577 nodes and 1 to 256 anneals on an
@@ -314,11 +312,8 @@ impl ClusterDevice {
     /// [`MetalError::NoDevice`], a compile or pipeline error, or a parameter
     /// error when the pipeline admits fewer than 512 threads.
     pub fn open(device_index: usize) -> Result<Self, ClusterDeviceError> {
-        let device = Device::all()
-            .into_iter()
-            .nth(device_index)
-            .ok_or(MetalError::NoDevice(device_index))?;
-        let pipeline = compile_precise_pipeline(&device, SOURCE, "cluster_anneal")?;
+        let metal = shared(device_index)?;
+        let pipeline = metal.pipeline(PipelineId::Cluster)?.clone();
         if usize::try_from(pipeline.max_total_threads_per_threadgroup())
             .is_ok_and(|max| max < CLUSTER_THREADS)
         {
@@ -326,11 +321,11 @@ impl ClusterDevice {
                 "the cluster pipeline admits fewer than 512 threads",
             ));
         }
-        let queue = device.new_command_queue();
+        let device = metal.device.clone();
         let limits = crate::sampler::device_limits(&device);
         Ok(Self {
             device,
-            queue,
+            queue: metal.queue.clone(),
             pipeline,
             limits,
         })
@@ -1009,7 +1004,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ClusterArgs, beta_min), 28);
         assert_eq!(std::mem::offset_of!(ClusterArgs, dimer_w), 48);
         assert_eq!(std::mem::size_of::<Window>(), 12);
-        assert!(SOURCE.contains("#define CLUSTER_THREADS 512"));
+        assert!(include_str!("../../kernels/cluster.metal").contains("#define CLUSTER_THREADS 512"));
         assert_eq!(CLUSTER_THREADS, 512);
     }
 

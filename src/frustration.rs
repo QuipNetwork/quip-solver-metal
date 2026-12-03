@@ -191,8 +191,12 @@ impl FrustrationBank {
             .collect();
         let groups = (capacity / GROUP) as u64;
         Ok(Self {
-            draw_pipeline: device.msa_frustration_draw.clone(),
-            count_pipeline: device.msa_frustration_count.clone(),
+            draw_pipeline: device
+                .pipeline(crate::metal_device::PipelineId::MsaFrustrationDraw)?
+                .clone(),
+            count_pipeline: device
+                .pipeline(crate::metal_device::PipelineId::MsaFrustrationCount)?
+                .clone(),
             diagonal_starts: device.new_buffer_from_slice(&diagonal_starts),
             paths: device.new_buffer_from_slice(&paths),
             triangles: device.new_buffer_from_slice(&triangles),

@@ -491,7 +491,11 @@ mod tests {
             .map(|r| r.spins)
             .collect();
         let group = crate::sampler::MSA_THREADS
-            .min(dev.msa_weighted.max_total_threads_per_threadgroup() as usize)
+            .min(
+                dev.pipeline(crate::metal_device::PipelineId::MsaWeighted)
+                    .unwrap()
+                    .max_total_threads_per_threadgroup() as usize,
+            )
             .max(1);
         let want = reference_msa(&graph, &p, group);
         assert_eq!(got, want);

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 QUIP Protocol Contributors
 
-//! Compilation on first use and checked dispatches of the constrained chain
-//! kernel. Port of the CUDA `src/families/flow_loops/device.rs`: one
-//! threadgroup of [`THREADS`] threads per replica, as one CUDA block each.
+//! Checked dispatches of the constrained chain kernel. Port of the CUDA
+//! `src/families/flow_loops/device.rs`: one threadgroup of [`THREADS`]
+//! threads per replica, as one CUDA block each.
 //!
 //! CUDA runs every pass in one launch. Metal runs one command buffer per
 //! pass, so no command buffer holds more than one pass of work under the
@@ -12,39 +12,32 @@
 //! single launch would, so the result equals one launch of every pass.
 
 use super::{score, FlowProblem, FlowRun, LoopError};
-use crate::metal_device::{check_threadgroup_width, compile_pipeline, MetalError};
+use crate::metal_device::{check_threadgroup_width, shared, PipelineId};
 use metal::{ComputePipelineState, Device, MTLResourceOptions, MTLSize};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-const SOURCE: &str = include_str!("../../../kernels/flow_loops.metal");
 
 /// Threads per replica, the kernel's `THREADS`.
 const THREADS: usize = 128;
 
 /// A device with the compiled `flow_loops` pipeline.
 struct FlowDevice {
-    index: usize,
     device: Device,
     queue: metal::CommandQueue,
     pipeline: ComputePipelineState,
 }
 
 impl FlowDevice {
+    /// The process-wide device at `index`, which compiles the pipeline on
+    /// the first run alone.
     fn open(index: usize) -> Result<Self, LoopError> {
-        let device = Device::all()
-            .into_iter()
-            .nth(index)
-            .ok_or(MetalError::NoDevice(index))?;
-        let pipeline = compile_pipeline(&device, SOURCE, "flow_loops")?;
+        let metal = shared(index)?;
+        let pipeline = metal.pipeline(PipelineId::FlowLoops)?.clone();
         let maximum =
             usize::try_from(pipeline.max_total_threads_per_threadgroup()).unwrap_or(usize::MAX);
         check_threadgroup_width("flow_loops", maximum, THREADS)?;
-        let queue = device.new_command_queue();
         Ok(Self {
-            index,
-            device,
-            queue,
+            device: metal.device.clone(),
+            queue: metal.queue.clone(),
             pipeline,
         })
     }
@@ -61,24 +54,6 @@ impl FlowDevice {
             requested: bytes,
             budget: usize::try_from(self.device.max_buffer_length()).unwrap_or(usize::MAX),
         })
-    }
-}
-
-/// The device of the first run, compiled once per process. A run on another
-/// device index opens and compiles that device for the run alone.
-static OPENED: OnceLock<FlowDevice> = OnceLock::new();
-
-fn with_device<R>(
-    index: usize,
-    f: impl FnOnce(&FlowDevice) -> Result<R, LoopError>,
-) -> Result<R, LoopError> {
-    if OPENED.get().is_none() {
-        // A racing first run may set the cell first; either device is valid.
-        let _ = OPENED.set(FlowDevice::open(index)?);
-    }
-    match OPENED.get() {
-        Some(cached) if cached.index == index => f(cached),
-        _ => f(&FlowDevice::open(index)?),
     }
 }
 
@@ -100,7 +75,13 @@ pub(super) fn run(
     passes: u32,
     dispatch: Dispatch,
 ) -> Result<FlowRun, LoopError> {
-    with_device(device, |dev| launch(dev, problem, starts, passes, dispatch))
+    launch(
+        &FlowDevice::open(device)?,
+        problem,
+        starts,
+        passes,
+        dispatch,
+    )
 }
 
 #[expect(

@@ -42,6 +42,7 @@ pub enum Kernel {
 }
 
 use crate::capacity::{host_limits, DeviceLimits, ModelShape, Storage};
+use crate::metal_device::PipelineId;
 use crate::representation::{
     batch_wide_i8_scale, batch_wide_unit, classify, classify_msa, Representation,
 };
@@ -3379,40 +3380,40 @@ fn encode_batch_storage(
     // model with a long row takes the weighted dense build, and one past `K`
     // takes the weighted spill build, on `int8_t` storage when `i8_scale` fits
     // and `int` otherwise. The default build keeps the one-chunk code alone.
-    let sparse_pipeline = match kernel {
-        Kernel::Msa if past_k && i8_scale.is_some() => &device.msa_weighted_i8_spill,
-        Kernel::Msa if wide && past_k => &device.msa_weighted_spill,
-        Kernel::Msa if float && past_k => &device.msa_float_spill,
-        Kernel::Sa if sa_global && i8_scale.is_some() => &device.sa_wide_i8_global,
-        Kernel::Sa if sa_global && wide => &device.sa_wide_global,
-        Kernel::Sa if sa_global && float => &device.sa_float_global,
-        Kernel::Sa if sa_global => &device.sa_global,
-        Kernel::Sa if i8_scale.is_some() => &device.sa_wide_i8,
-        Kernel::Msa if dense_rows && i8_scale.is_some() => &device.msa_weighted_i8_dense,
-        Kernel::Msa if i8_scale.is_some() => &device.msa_weighted_i8,
-        Kernel::Gibbs if gibbs_spill && i8_scale.is_some() => &device.gibbs_parallel_wide_i8_spill,
-        Kernel::Gibbs if gibbs_spill && wide => &device.gibbs_parallel_wide_spill,
-        Kernel::Gibbs if gibbs_spill && float => &device.gibbs_parallel_float_spill,
-        Kernel::Gibbs if gibbs_spill => &device.gibbs_parallel_spill,
-        Kernel::Gibbs if node_parallel && i8_scale.is_some() => &device.gibbs_parallel_wide_i8,
-        Kernel::Gibbs if i8_scale.is_some() => &device.gibbs_wide_i8,
-        Kernel::Sa if wide => &device.sa_wide,
-        Kernel::Sa if float => &device.sa_float,
-        Kernel::Sa => &device.sa,
-        Kernel::Msa if wide && dense_rows => &device.msa_weighted_dense,
-        Kernel::Msa if wide => &device.msa_weighted,
-        Kernel::Msa if float => &device.msa_float,
-        Kernel::Msa if unit && past_k && dense_rows => &device.msa_unit_dense_spill,
-        Kernel::Msa if unit && past_k => &device.msa_unit_spill,
-        Kernel::Msa if unit && dense_rows => &device.msa_unit_dense,
-        Kernel::Msa => &device.msa,
-        Kernel::Gibbs if node_parallel && wide => &device.gibbs_parallel_wide,
-        Kernel::Gibbs if node_parallel && float => &device.gibbs_parallel_float,
-        Kernel::Gibbs if node_parallel => &device.gibbs_parallel,
-        Kernel::Gibbs if wide => &device.gibbs_wide,
-        Kernel::Gibbs if float => &device.gibbs_float,
-        Kernel::Gibbs => &device.gibbs,
-    };
+    let sparse_pipeline = device.pipeline(match kernel {
+        Kernel::Msa if past_k && i8_scale.is_some() => PipelineId::MsaWeightedI8Spill,
+        Kernel::Msa if wide && past_k => PipelineId::MsaWeightedSpill,
+        Kernel::Msa if float && past_k => PipelineId::MsaFloatSpill,
+        Kernel::Sa if sa_global && i8_scale.is_some() => PipelineId::SaWideI8Global,
+        Kernel::Sa if sa_global && wide => PipelineId::SaWideGlobal,
+        Kernel::Sa if sa_global && float => PipelineId::SaFloatGlobal,
+        Kernel::Sa if sa_global => PipelineId::SaGlobal,
+        Kernel::Sa if i8_scale.is_some() => PipelineId::SaWideI8,
+        Kernel::Msa if dense_rows && i8_scale.is_some() => PipelineId::MsaWeightedI8Dense,
+        Kernel::Msa if i8_scale.is_some() => PipelineId::MsaWeightedI8,
+        Kernel::Gibbs if gibbs_spill && i8_scale.is_some() => PipelineId::GibbsParallelWideI8Spill,
+        Kernel::Gibbs if gibbs_spill && wide => PipelineId::GibbsParallelWideSpill,
+        Kernel::Gibbs if gibbs_spill && float => PipelineId::GibbsParallelFloatSpill,
+        Kernel::Gibbs if gibbs_spill => PipelineId::GibbsParallelSpill,
+        Kernel::Gibbs if node_parallel && i8_scale.is_some() => PipelineId::GibbsParallelWideI8,
+        Kernel::Gibbs if i8_scale.is_some() => PipelineId::GibbsWideI8,
+        Kernel::Sa if wide => PipelineId::SaWide,
+        Kernel::Sa if float => PipelineId::SaFloat,
+        Kernel::Sa => PipelineId::Sa,
+        Kernel::Msa if wide && dense_rows => PipelineId::MsaWeightedDense,
+        Kernel::Msa if wide => PipelineId::MsaWeighted,
+        Kernel::Msa if float => PipelineId::MsaFloat,
+        Kernel::Msa if unit && past_k && dense_rows => PipelineId::MsaUnitDenseSpill,
+        Kernel::Msa if unit && past_k => PipelineId::MsaUnitSpill,
+        Kernel::Msa if unit && dense_rows => PipelineId::MsaUnitDense,
+        Kernel::Msa => PipelineId::Msa,
+        Kernel::Gibbs if node_parallel && wide => PipelineId::GibbsParallelWide,
+        Kernel::Gibbs if node_parallel && float => PipelineId::GibbsParallelFloat,
+        Kernel::Gibbs if node_parallel => PipelineId::GibbsParallel,
+        Kernel::Gibbs if wide => PipelineId::GibbsWide,
+        Kernel::Gibbs if float => PipelineId::GibbsFloat,
+        Kernel::Gibbs => PipelineId::Gibbs,
+    })?;
     // A dense-matrix multi-spin batch keeps the RNG streams of the sparse
     // pipeline the model would take, so it emulates that pipeline's dispatch
     // width. A dense-matrix multi-spin batch holds a bit matrix for a unit
@@ -3421,21 +3422,21 @@ fn encode_batch_storage(
     // storage needs no CSR rule here.
     let (pipeline, i8_scale) = if matrix {
         let dense_i8 = dense_i8_scale;
-        let pipeline = match kernel {
-            Kernel::Sa if dense_i8.is_some() => &device.sa_matrix_wide_i8,
-            Kernel::Sa if wide => &device.sa_matrix_int,
-            Kernel::Sa if float => &device.sa_matrix_float,
-            Kernel::Sa => &device.sa_matrix_i8,
-            Kernel::Gibbs if dense_i8.is_some() => &device.gibbs_matrix_wide_i8,
-            Kernel::Gibbs if wide => &device.gibbs_matrix_int,
-            Kernel::Gibbs if float => &device.gibbs_matrix_float,
-            Kernel::Gibbs => &device.gibbs_matrix_i8,
-            _ if unit && rep == Representation::Binary => &device.msa_matrix_bits_unit,
-            _ if unit => &device.msa_matrix_bits,
-            _ if dense_i8.is_some() => &device.msa_matrix_i8,
-            _ if wide => &device.msa_matrix_int,
-            _ => &device.msa_matrix_float,
-        };
+        let pipeline = device.pipeline(match kernel {
+            Kernel::Sa if dense_i8.is_some() => PipelineId::SaMatrixWideI8,
+            Kernel::Sa if wide => PipelineId::SaMatrixInt,
+            Kernel::Sa if float => PipelineId::SaMatrixFloat,
+            Kernel::Sa => PipelineId::SaMatrixI8,
+            Kernel::Gibbs if dense_i8.is_some() => PipelineId::GibbsMatrixWideI8,
+            Kernel::Gibbs if wide => PipelineId::GibbsMatrixInt,
+            Kernel::Gibbs if float => PipelineId::GibbsMatrixFloat,
+            Kernel::Gibbs => PipelineId::GibbsMatrixI8,
+            _ if unit && rep == Representation::Binary => PipelineId::MsaMatrixBitsUnit,
+            _ if unit => PipelineId::MsaMatrixBits,
+            _ if dense_i8.is_some() => PipelineId::MsaMatrixI8,
+            _ if wide => PipelineId::MsaMatrixInt,
+            _ => PipelineId::MsaMatrixFloat,
+        })?;
         (pipeline, dense_i8)
     } else {
         (sparse_pipeline, i8_scale)
@@ -6196,31 +6197,13 @@ mod tests {
         pipeline: &metal::ComputePipelineState,
     ) -> &'static str {
         use metal::foreign_types::ForeignType;
-        let ptr = pipeline.as_ptr();
-        let named = [
-            (dev.msa.as_ptr(), "msa"),
-            (dev.msa_weighted.as_ptr(), "msa_weighted"),
-            (dev.msa_weighted_dense.as_ptr(), "msa_weighted_dense"),
-            (dev.msa_weighted_i8_dense.as_ptr(), "msa_weighted_i8_dense"),
-            (dev.msa_weighted_spill.as_ptr(), "msa_weighted_spill"),
-            (dev.msa_weighted_i8_spill.as_ptr(), "msa_weighted_i8_spill"),
-            (dev.msa_weighted_i8.as_ptr(), "msa_weighted_i8"),
-            (dev.msa_float.as_ptr(), "msa_float"),
-            (dev.msa_float_spill.as_ptr(), "msa_float_spill"),
-            (dev.msa_matrix_bits_unit.as_ptr(), "msa_matrix_bits_unit"),
-            (dev.msa_matrix_bits.as_ptr(), "msa_matrix_bits"),
-            (dev.msa_matrix_i8.as_ptr(), "msa_matrix_i8"),
-            (dev.msa_matrix_int.as_ptr(), "msa_matrix_int"),
-            (dev.msa_matrix_float.as_ptr(), "msa_matrix_float"),
-            (dev.msa_unit_dense.as_ptr(), "msa_unit_dense"),
-            (dev.msa_unit_spill.as_ptr(), "msa_unit_spill"),
-            (dev.msa_unit_dense_spill.as_ptr(), "msa_unit_dense_spill"),
-        ];
-        named
+        PipelineId::ALL
             .into_iter()
-            .find(|(probe, _)| *probe == ptr)
-            .map(|(_, name)| name)
-            .unwrap_or("unknown")
+            .find(|&id| {
+                dev.compiled(id)
+                    .is_some_and(|compiled| compiled.as_ptr() == pipeline.as_ptr())
+            })
+            .map_or("unknown", PipelineId::name)
     }
 
     fn encode_msa(

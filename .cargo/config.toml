@@ -1,0 +1,4 @@
+# Cargo-run tests and binaries keep the Metal pipeline cache in the build tree,
+# away from the user cache at ~/Library/Caches/network.quip.miner-metal.
+[env]
+QUIP_METAL_CACHE_DIR = { value = "target/tmp/metal-pipeline-cache", relative = true }

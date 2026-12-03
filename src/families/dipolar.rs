@@ -1488,17 +1488,15 @@ impl Problem {
     }
 }
 
-use crate::metal_device::{check_threadgroup_width, compile_precise_pipeline};
+use crate::metal_device::{check_threadgroup_width, shared, PipelineId};
 use metal::{ComputePipelineState, Device, MTLResourceOptions, MTLSize};
 use quip_solver_core::families::{Declaration, FamilyClaim, FamilyContext};
 use quip_solver_core::ising_generators::defects::DEFECTS_V1;
 use quip_solver_core::{
     BackendIdentity, IsingGraph, SampleError, SampleParams, Sampler, SamplerResult, WarmStart,
 };
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
-
-const SOURCE: &str = include_str!("../../kernels/dipolar.metal");
 
 /// A failed host check, identifying the replica and optional proposal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1605,31 +1603,28 @@ impl Run {
 
 /// A device with the compiled `dipolar` pipeline.
 struct Compiled {
-    index: usize,
     device: Device,
     queue: metal::CommandQueue,
     pipeline: ComputePipelineState,
 }
 
 impl Compiled {
+    /// The process-wide device at `index`, which compiles the pipeline (fast
+    /// math off, so `pow` and `exp` of the acceptance test round alike on
+    /// every run) on the first open alone.
     fn open(index: usize) -> Result<Self, DipolarError> {
-        let device = Device::all()
-            .into_iter()
-            .nth(index)
-            .ok_or_else(|| device_error(format!("no Metal device at index {index}")))?;
-        // Fast math off: `pow` and `exp` of the acceptance test round alike
-        // on every run.
-        let pipeline =
-            compile_precise_pipeline(&device, SOURCE, "dipolar").map_err(device_error)?;
+        let metal = shared(index).map_err(device_error)?;
+        let pipeline = metal
+            .pipeline(PipelineId::Dipolar)
+            .map_err(device_error)?
+            .clone();
         let maximum =
             usize::try_from(pipeline.max_total_threads_per_threadgroup()).unwrap_or(usize::MAX);
         check_threadgroup_width("dipolar", maximum, KERNEL_THREADS as usize)
             .map_err(device_error)?;
-        let queue = device.new_command_queue();
         Ok(Self {
-            index,
-            device,
-            queue,
+            device: metal.device.clone(),
+            queue: metal.queue.clone(),
             pipeline,
         })
     }
@@ -1655,21 +1650,6 @@ impl Compiled {
     }
 }
 
-/// The device of the first open, compiled once per process. An open of another
-/// device index compiles that device for its own [`DipolarDevice`].
-static OPENED: OnceLock<Arc<Compiled>> = OnceLock::new();
-
-fn compiled(index: usize) -> Result<Arc<Compiled>, DipolarError> {
-    if OPENED.get().is_none() {
-        // A racing first open may set the cell first; either device is valid.
-        let _ = OPENED.set(Arc::new(Compiled::open(index)?));
-    }
-    match OPENED.get() {
-        Some(cached) if cached.index == index => Ok(Arc::clone(cached)),
-        _ => Ok(Arc::new(Compiled::open(index)?)),
-    }
-}
-
 fn read_slice<T: Copy>(buffer: &metal::Buffer, len: usize) -> Vec<T> {
     // SAFETY: the buffer is shared storage of at least `len` initialized
     // elements of `T`, and the command buffer that wrote it has completed.
@@ -1692,7 +1672,7 @@ impl DipolarDevice {
     /// Returns a typed device error when the device or compilation fails.
     pub fn open(device: usize, problem: Problem) -> Result<Self, DipolarError> {
         let started = Instant::now();
-        let compiled = compiled(device)?;
+        let compiled = Arc::new(Compiled::open(device)?);
         Ok(Self {
             problem,
             compiled,

@@ -79,6 +79,7 @@ mod wide_tables;
 pub mod iokit_gov;
 pub mod metal_device;
 pub mod model_file;
+mod pipeline_cache;
 pub mod streaming;
 pub mod topology;
 

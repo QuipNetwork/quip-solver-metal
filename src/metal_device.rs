@@ -2,7 +2,9 @@
 //!
 //! One process owns one device (`[metal.N]` → device N / miner id `metal-N`).
 //! Kernels are JIT-compiled from `.metal` source via
-//! `new_library_with_source` (analogous to NVRTC in the CUDA crate).
+//! `new_library_with_source` (analogous to NVRTC in the CUDA crate), each on
+//! first use. A per-device binary archive on disk keeps the driver's compiled
+//! pipelines between processes (`crate::pipeline_cache`).
 //!
 //! # Send / Sync
 //!
@@ -17,7 +19,10 @@
 //! more conservative choice given Apple's own guidance that `MTLDevice` /
 //! `MTLCommandQueue` usage from multiple threads needs care.
 
+use crate::pipeline_cache::{self, PipelineCache};
 use metal::{CompileOptions, ComputePipelineState, Device, MTLResourceOptions};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use thiserror::Error;
 
 const SA_SRC: &str = include_str!("../kernels/sa.metal");
@@ -125,6 +130,347 @@ fn msa_matrix(defines: &str) -> String {
     format!("{defines}{MSA_SRC}\n{MSA_DENSE_SRC}")
 }
 
+/// The constrained chain kernel of the flow-loop family.
+const FLOW_LOOPS_SRC: &str = include_str!("../kernels/flow_loops.metal");
+
+/// The dipolar family kernel.
+const DIPOLAR_SRC: &str = include_str!("../kernels/dipolar.metal");
+
+/// The Otsuka cluster anneal kernel.
+const CLUSTER_SRC: &str = include_str!("../kernels/cluster.metal");
+
+/// Every compute pipeline a [`MetalDevice`] builds, one per kernel build.
+/// [`MetalDevice::pipeline`] compiles each on first use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipelineId {
+    Sa,
+    SaWide,
+    /// `Sa` for Float32 models: `float` coefficients and delta.
+    SaFloat,
+    /// `SaWide` with `int8_t` coefficients in scale units.
+    SaWideI8,
+    /// `Sa` with each read's spins and `delta_energy` in device memory (the
+    /// `QUIP_SA_GLOBAL` build), for a model past the thread-private frame of
+    /// `sampler::SA_MAX_NODES` nodes.
+    SaGlobal,
+    /// `SaWide` on the global build.
+    SaWideGlobal,
+    /// `SaFloat` on the global build.
+    SaFloatGlobal,
+    /// `SaWideI8` on the global build.
+    SaWideI8Global,
+    Gibbs,
+    GibbsWide,
+    /// `Gibbs` for Float32 models: `float` coefficients and heat-bath.
+    GibbsFloat,
+    /// `GibbsWide` with `int8_t` coefficients in scale units.
+    GibbsWideI8,
+    /// Chromatic (node-parallel) Gibbs: one threadgroup per sample, threads
+    /// split the nodes of each color, `threadgroup`-shared state. Same buffer
+    /// layout as `Gibbs`, different dispatch geometry.
+    GibbsParallel,
+    GibbsParallelWide,
+    /// `GibbsParallel` for Float32 models.
+    GibbsParallelFloat,
+    /// `GibbsParallelWide` with `int8_t` coefficients in scale units.
+    GibbsParallelWideI8,
+    /// `GibbsParallel` on the spill build (`QUIP_GIBBS_SPILL`), for a model
+    /// past the threadgroup array of `sampler::GIBBS_MAX_NODES` spins.
+    GibbsParallelSpill,
+    /// `GibbsParallelWide` on the spill build.
+    GibbsParallelWideSpill,
+    /// `GibbsParallelFloat` on the spill build.
+    GibbsParallelFloatSpill,
+    /// `GibbsParallelWideI8` on the spill build.
+    GibbsParallelWideI8Spill,
+    /// Multi-spin coded SA: one threadgroup per (problem, 32-replica word),
+    /// threads split each colour class, spin words in `threadgroup` memory.
+    /// Same buffer layout as `GibbsParallel` with `words` at slot 19.
+    Msa,
+    /// `Msa` for weighted models: `int` coefficients in scale units (the
+    /// milli value divided by the batch's common divisor s) and host-built
+    /// fixed-point Metropolis acceptance table at slot 25.
+    MsaWeighted,
+    /// `MsaWeighted` for Float32 models: `float` coefficients and a
+    /// per-lane `float` Metropolis test, no acceptance table.
+    MsaFloat,
+    /// `MsaWeighted` with `int8_t` coefficients in scale units.
+    MsaWeightedI8,
+    /// `MsaWeighted` for a model with a row past one chunk of
+    /// `sampler::MSA_UNIT_MAX_DEG` neighbours (the `QUIP_MSA_DENSE` build).
+    MsaWeightedDense,
+    /// `MsaWeightedDense` with `int8_t` coefficients in scale units.
+    MsaWeightedI8Dense,
+    /// `MsaWeightedDense` for a model of more nodes than threadgroup memory
+    /// holds (the `QUIP_MSA_SPILL` build): words past `shared_spins` live in
+    /// device memory.
+    MsaWeightedSpill,
+    /// `MsaWeightedSpill` with `int8_t` coefficients in scale units.
+    MsaWeightedI8Spill,
+    /// `MsaFloat` with spin words past `shared_spins` in device memory.
+    MsaFloatSpill,
+    /// `Msa` for a unit model with a row past one chunk of
+    /// `sampler::MSA_UNIT_MAX_DEG` neighbours (the `QUIP_MSA_DENSE` build).
+    /// Couplings stay `int8_t` signs. One geometric draw per word.
+    MsaUnitDense,
+    /// `Msa` for a unit model of more nodes than threadgroup memory holds
+    /// (the `QUIP_MSA_SPILL` build). Rows stay within one chunk.
+    MsaUnitSpill,
+    /// `Msa` for a unit model that is both past one chunk and past
+    /// threadgroup memory.
+    MsaUnitDenseSpill,
+    /// Dense-matrix multi-spin (`kernels/msa_dense.metal`) for a unit model
+    /// the unit kernel would run: a bit matrix and the unit kernel's
+    /// geometric draw.
+    MsaMatrixBitsUnit,
+    /// Dense-matrix multi-spin for a unit model the weighted lane would run:
+    /// a bit matrix and the fixed-point acceptance table.
+    MsaMatrixBits,
+    /// Dense-matrix multi-spin with an `int8_t` matrix in scale units.
+    MsaMatrixI8,
+    /// Dense-matrix multi-spin with an `int` matrix in scale units.
+    MsaMatrixInt,
+    /// Dense-matrix multi-spin with a `float` matrix and the float lane's
+    /// acceptance.
+    MsaMatrixFloat,
+    /// Dense-matrix SA (`kernels/sa_dense.metal`) with an `int8_t` matrix and
+    /// `int8_t` deltas. A unit model runs here too.
+    SaMatrixI8,
+    /// Dense-matrix SA with an `int8_t` matrix and `int` deltas in scale
+    /// units.
+    SaMatrixWideI8,
+    /// Dense-matrix SA with an `int` matrix in scale units.
+    SaMatrixInt,
+    /// Dense-matrix SA with a `float` matrix.
+    SaMatrixFloat,
+    /// Dense-matrix Gibbs (`kernels/gibbs_dense.metal`) with an `int8_t`
+    /// matrix of whole units. A unit model runs here too.
+    GibbsMatrixI8,
+    /// Dense-matrix Gibbs with an `int8_t` matrix in scale units and the
+    /// wide build's integer field.
+    GibbsMatrixWideI8,
+    /// Dense-matrix Gibbs with an `int` matrix in scale units.
+    GibbsMatrixInt,
+    /// Dense-matrix Gibbs with a `float` matrix.
+    GibbsMatrixFloat,
+    /// Multi-spin slot-table dispatch with per-slot state and schedules.
+    MsaSlots,
+    /// Nonce-parallel screen: eight models of four reads per word.
+    MsaScreen,
+    /// Lease draw of 32 models per threadgroup into bit-sliced edge signs.
+    MsaFrustrationDraw,
+    /// Frustrated-cycle counts of each drawn 32-model group.
+    MsaFrustrationCount,
+    /// The flow-loop family's constrained chain kernel.
+    FlowLoops,
+    /// The dipolar family kernel, fast math off.
+    Dipolar,
+    /// The Otsuka cluster anneal, fast math off.
+    Cluster,
+}
+
+/// The source, entry point, and fast-math setting of one pipeline.
+struct Build {
+    source: String,
+    entry: &'static str,
+    /// Fast math off, for a kernel whose `exp` and `pow` must round as a host
+    /// reference does.
+    precise: bool,
+}
+
+impl PipelineId {
+    /// Every pipeline, in discriminant order.
+    pub(crate) const ALL: [Self; 52] = [
+        Self::Sa,
+        Self::SaWide,
+        Self::SaFloat,
+        Self::SaWideI8,
+        Self::SaGlobal,
+        Self::SaWideGlobal,
+        Self::SaFloatGlobal,
+        Self::SaWideI8Global,
+        Self::Gibbs,
+        Self::GibbsWide,
+        Self::GibbsFloat,
+        Self::GibbsWideI8,
+        Self::GibbsParallel,
+        Self::GibbsParallelWide,
+        Self::GibbsParallelFloat,
+        Self::GibbsParallelWideI8,
+        Self::GibbsParallelSpill,
+        Self::GibbsParallelWideSpill,
+        Self::GibbsParallelFloatSpill,
+        Self::GibbsParallelWideI8Spill,
+        Self::Msa,
+        Self::MsaWeighted,
+        Self::MsaFloat,
+        Self::MsaWeightedI8,
+        Self::MsaWeightedDense,
+        Self::MsaWeightedI8Dense,
+        Self::MsaWeightedSpill,
+        Self::MsaWeightedI8Spill,
+        Self::MsaFloatSpill,
+        Self::MsaUnitDense,
+        Self::MsaUnitSpill,
+        Self::MsaUnitDenseSpill,
+        Self::MsaMatrixBitsUnit,
+        Self::MsaMatrixBits,
+        Self::MsaMatrixI8,
+        Self::MsaMatrixInt,
+        Self::MsaMatrixFloat,
+        Self::SaMatrixI8,
+        Self::SaMatrixWideI8,
+        Self::SaMatrixInt,
+        Self::SaMatrixFloat,
+        Self::GibbsMatrixI8,
+        Self::GibbsMatrixWideI8,
+        Self::GibbsMatrixInt,
+        Self::GibbsMatrixFloat,
+        Self::MsaSlots,
+        Self::MsaScreen,
+        Self::MsaFrustrationDraw,
+        Self::MsaFrustrationCount,
+        Self::FlowLoops,
+        Self::Dipolar,
+        Self::Cluster,
+    ];
+
+    /// Number of pipelines.
+    pub(crate) const COUNT: usize = Self::ALL.len();
+
+    /// The pipeline's name in logs and errors.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Sa => "sa",
+            Self::SaWide => "sa_wide",
+            Self::SaFloat => "sa_float",
+            Self::SaWideI8 => "sa_wide_i8",
+            Self::SaGlobal => "sa_global",
+            Self::SaWideGlobal => "sa_wide_global",
+            Self::SaFloatGlobal => "sa_float_global",
+            Self::SaWideI8Global => "sa_wide_i8_global",
+            Self::Gibbs => "gibbs",
+            Self::GibbsWide => "gibbs_wide",
+            Self::GibbsFloat => "gibbs_float",
+            Self::GibbsWideI8 => "gibbs_wide_i8",
+            Self::GibbsParallel => "gibbs_parallel",
+            Self::GibbsParallelWide => "gibbs_parallel_wide",
+            Self::GibbsParallelFloat => "gibbs_parallel_float",
+            Self::GibbsParallelWideI8 => "gibbs_parallel_wide_i8",
+            Self::GibbsParallelSpill => "gibbs_parallel_spill",
+            Self::GibbsParallelWideSpill => "gibbs_parallel_wide_spill",
+            Self::GibbsParallelFloatSpill => "gibbs_parallel_float_spill",
+            Self::GibbsParallelWideI8Spill => "gibbs_parallel_wide_i8_spill",
+            Self::Msa => "msa",
+            Self::MsaWeighted => "msa_weighted",
+            Self::MsaFloat => "msa_float",
+            Self::MsaWeightedI8 => "msa_weighted_i8",
+            Self::MsaWeightedDense => "msa_weighted_dense",
+            Self::MsaWeightedI8Dense => "msa_weighted_i8_dense",
+            Self::MsaWeightedSpill => "msa_weighted_spill",
+            Self::MsaWeightedI8Spill => "msa_weighted_i8_spill",
+            Self::MsaFloatSpill => "msa_float_spill",
+            Self::MsaUnitDense => "msa_unit_dense",
+            Self::MsaUnitSpill => "msa_unit_spill",
+            Self::MsaUnitDenseSpill => "msa_unit_dense_spill",
+            Self::MsaMatrixBitsUnit => "msa_matrix_bits_unit",
+            Self::MsaMatrixBits => "msa_matrix_bits",
+            Self::MsaMatrixI8 => "msa_matrix_i8",
+            Self::MsaMatrixInt => "msa_matrix_int",
+            Self::MsaMatrixFloat => "msa_matrix_float",
+            Self::SaMatrixI8 => "sa_matrix_i8",
+            Self::SaMatrixWideI8 => "sa_matrix_wide_i8",
+            Self::SaMatrixInt => "sa_matrix_int",
+            Self::SaMatrixFloat => "sa_matrix_float",
+            Self::GibbsMatrixI8 => "gibbs_matrix_i8",
+            Self::GibbsMatrixWideI8 => "gibbs_matrix_wide_i8",
+            Self::GibbsMatrixInt => "gibbs_matrix_int",
+            Self::GibbsMatrixFloat => "gibbs_matrix_float",
+            Self::MsaSlots => "msa_slots",
+            Self::MsaScreen => "msa_screen",
+            Self::MsaFrustrationDraw => "msa_frustration_draw",
+            Self::MsaFrustrationCount => "msa_frustration_count",
+            Self::FlowLoops => "flow_loops",
+            Self::Dipolar => "dipolar",
+            Self::Cluster => "cluster",
+        }
+    }
+
+    fn build(self) -> Build {
+        const SA: &str = "pure_simulated_annealing";
+        const GIBBS: &str = "block_gibbs_sampler";
+        const GIBBS_PARALLEL: &str = "block_gibbs_parallel";
+        const MSA: &str = "msa_anneal";
+        const MSA_WEIGHTED: &str = "msa_anneal_weighted";
+        const MSA_MATRIX: &str = "msa_matrix_anneal";
+        const SA_MATRIX: &str = "sa_matrix_anneal";
+        const GIBBS_MATRIX: &str = "block_gibbs_matrix";
+        let wide_i8_defines = format!("{WIDE_DEFINE}{WIDE_I8_DEFINE}");
+        let (source, entry) = match self {
+            Self::Sa => (SA_SRC.to_owned(), SA),
+            Self::SaWide => (wide(SA_SRC), SA),
+            Self::SaFloat => (float(SA_SRC), SA),
+            Self::SaWideI8 => (wide_i8(SA_SRC), SA),
+            Self::SaGlobal => (global_state(SA_SRC), SA),
+            Self::SaWideGlobal => (global_state(&wide(SA_SRC)), SA),
+            Self::SaFloatGlobal => (global_state(&float(SA_SRC)), SA),
+            Self::SaWideI8Global => (global_state(&wide_i8(SA_SRC)), SA),
+            Self::Gibbs => (GIBBS_SRC.to_owned(), GIBBS),
+            Self::GibbsWide => (wide(GIBBS_SRC), GIBBS),
+            Self::GibbsFloat => (float(GIBBS_SRC), GIBBS),
+            Self::GibbsWideI8 => (wide_i8(GIBBS_SRC), GIBBS),
+            Self::GibbsParallel => (GIBBS_SRC.to_owned(), GIBBS_PARALLEL),
+            Self::GibbsParallelWide => (wide(GIBBS_SRC), GIBBS_PARALLEL),
+            Self::GibbsParallelFloat => (float(GIBBS_SRC), GIBBS_PARALLEL),
+            Self::GibbsParallelWideI8 => (wide_i8(GIBBS_SRC), GIBBS_PARALLEL),
+            Self::GibbsParallelSpill => (gibbs_spill(GIBBS_SRC), GIBBS_PARALLEL),
+            Self::GibbsParallelWideSpill => (gibbs_spill(&wide(GIBBS_SRC)), GIBBS_PARALLEL),
+            Self::GibbsParallelFloatSpill => (gibbs_spill(&float(GIBBS_SRC)), GIBBS_PARALLEL),
+            Self::GibbsParallelWideI8Spill => (gibbs_spill(&wide_i8(GIBBS_SRC)), GIBBS_PARALLEL),
+            Self::Msa => (MSA_SRC.to_owned(), MSA),
+            Self::MsaWeighted => (MSA_SRC.to_owned(), MSA_WEIGHTED),
+            Self::MsaFloat => (float(MSA_SRC), MSA_WEIGHTED),
+            Self::MsaWeightedI8 => (wide_i8(MSA_SRC), MSA_WEIGHTED),
+            Self::MsaWeightedDense => (msa_dense(MSA_SRC), MSA_WEIGHTED),
+            Self::MsaWeightedI8Dense => (wide_i8(&msa_dense(MSA_SRC)), MSA_WEIGHTED),
+            Self::MsaWeightedSpill => (msa_spill(MSA_SRC), MSA_WEIGHTED),
+            Self::MsaWeightedI8Spill => (wide_i8(&msa_spill(MSA_SRC)), MSA_WEIGHTED),
+            Self::MsaFloatSpill => (float_spill(MSA_SRC), MSA_WEIGHTED),
+            Self::MsaUnitDense => (msa_dense(MSA_SRC), MSA),
+            Self::MsaUnitSpill => (msa_spill_only(MSA_SRC), MSA),
+            Self::MsaUnitDenseSpill => (msa_spill(MSA_SRC), MSA),
+            Self::MsaMatrixBitsUnit => (
+                msa_matrix(&format!("{MSA_MATRIX_BITS_DEFINE}{MSA_MATRIX_UNIT_DEFINE}")),
+                MSA_MATRIX,
+            ),
+            Self::MsaMatrixBits => (msa_matrix(MSA_MATRIX_BITS_DEFINE), MSA_MATRIX),
+            Self::MsaMatrixI8 => (msa_matrix(&wide_i8_defines), MSA_MATRIX),
+            Self::MsaMatrixInt => (msa_matrix(""), MSA_MATRIX),
+            Self::MsaMatrixFloat => (msa_matrix(FLOAT_DEFINE), MSA_MATRIX),
+            Self::SaMatrixI8 => (sa_matrix(""), SA_MATRIX),
+            Self::SaMatrixWideI8 => (sa_matrix(&wide_i8_defines), SA_MATRIX),
+            Self::SaMatrixInt => (sa_matrix(WIDE_DEFINE), SA_MATRIX),
+            Self::SaMatrixFloat => (sa_matrix(FLOAT_DEFINE), SA_MATRIX),
+            Self::GibbsMatrixI8 => (gibbs_matrix(""), GIBBS_MATRIX),
+            Self::GibbsMatrixWideI8 => (gibbs_matrix(&wide_i8_defines), GIBBS_MATRIX),
+            Self::GibbsMatrixInt => (gibbs_matrix(WIDE_DEFINE), GIBBS_MATRIX),
+            Self::GibbsMatrixFloat => (gibbs_matrix(FLOAT_DEFINE), GIBBS_MATRIX),
+            Self::MsaSlots => (MSA_SRC.to_owned(), "msa_anneal_slots"),
+            Self::MsaScreen => (MSA_SRC.to_owned(), "msa_screen"),
+            Self::MsaFrustrationDraw => (MSA_SRC.to_owned(), "msa_frustration_draw"),
+            Self::MsaFrustrationCount => (MSA_SRC.to_owned(), "msa_frustration_count"),
+            Self::FlowLoops => (FLOW_LOOPS_SRC.to_owned(), "flow_loops"),
+            Self::Dipolar => (DIPOLAR_SRC.to_owned(), "dipolar"),
+            Self::Cluster => (CLUSTER_SRC.to_owned(), "cluster_anneal"),
+        };
+        Build {
+            source,
+            entry,
+            precise: matches!(self, Self::Dipolar | Self::Cluster),
+        }
+    }
+}
+
 /// Failure opening a Metal device or compiling its SA, Gibbs, or multi-spin pipelines.
 #[derive(Debug, Error)]
 pub enum MetalError {
@@ -139,7 +485,7 @@ pub enum MetalError {
     NoDevice(usize),
 }
 
-/// Loaded pipelines + queue bound to a single device.
+/// Pipelines + queue bound to a single device.
 ///
 /// Kept on one OS thread by convention, not by type constraint — see the
 /// module-level Send / Sync note above.
@@ -150,140 +496,45 @@ pub enum MetalError {
 #[derive(Debug)]
 pub struct MetalDevice {
     /// Which `Device::all()` slot this came from (the `N` in miner id
-    /// `metal-N`). Nothing reads it yet — narrowing it from `pub` is what
-    /// made that visible. Kept because it is the device's identity and the
-    /// natural field for diagnostics to report; `expect` (not `allow`) so
-    /// this marker fires the moment a reader appears and can be deleted.
-    #[expect(dead_code, reason = "device identity retained for diagnostics")]
+    /// `metal-N`). [`shared`] finds a device by it.
     pub(crate) device_index: usize,
     pub(crate) device: Device,
     pub(crate) queue: metal::CommandQueue,
-    pub(crate) sa: ComputePipelineState,
-    pub(crate) sa_wide: ComputePipelineState,
-    /// `sa` for Float32 models: `float` coefficients and delta.
-    pub(crate) sa_float: ComputePipelineState,
-    /// `sa_wide` with `int8_t` coefficients in scale units.
-    pub(crate) sa_wide_i8: ComputePipelineState,
-    /// `sa` with each read's spins and `delta_energy` in device memory (the
-    /// `QUIP_SA_GLOBAL` build), for a model past the thread-private frame of
-    /// `sampler::SA_MAX_NODES` nodes.
-    pub(crate) sa_global: ComputePipelineState,
-    /// `sa_wide` on the global build.
-    pub(crate) sa_wide_global: ComputePipelineState,
-    /// `sa_float` on the global build.
-    pub(crate) sa_float_global: ComputePipelineState,
-    /// `sa_wide_i8` on the global build.
-    pub(crate) sa_wide_i8_global: ComputePipelineState,
-    pub(crate) gibbs: ComputePipelineState,
-    pub(crate) gibbs_wide: ComputePipelineState,
-    /// `gibbs` for Float32 models: `float` coefficients and heat-bath.
-    pub(crate) gibbs_float: ComputePipelineState,
-    /// `gibbs_wide` with `int8_t` coefficients in scale units.
-    pub(crate) gibbs_wide_i8: ComputePipelineState,
-    /// Chromatic (node-parallel) Gibbs: one threadgroup per sample, threads
-    /// split the nodes of each color, `threadgroup`-shared state. Same buffer
-    /// layout as `gibbs`, different dispatch geometry.
-    pub(crate) gibbs_parallel: ComputePipelineState,
-    pub(crate) gibbs_parallel_wide: ComputePipelineState,
-    /// `gibbs_parallel` for Float32 models.
-    pub(crate) gibbs_parallel_float: ComputePipelineState,
-    /// `gibbs_parallel_wide` with `int8_t` coefficients in scale units.
-    pub(crate) gibbs_parallel_wide_i8: ComputePipelineState,
-    /// `gibbs_parallel` on the spill build (`QUIP_GIBBS_SPILL`), for a model
-    /// past the threadgroup array of `sampler::GIBBS_MAX_NODES` spins.
-    pub(crate) gibbs_parallel_spill: ComputePipelineState,
-    /// `gibbs_parallel_wide` on the spill build.
-    pub(crate) gibbs_parallel_wide_spill: ComputePipelineState,
-    /// `gibbs_parallel_float` on the spill build.
-    pub(crate) gibbs_parallel_float_spill: ComputePipelineState,
-    /// `gibbs_parallel_wide_i8` on the spill build.
-    pub(crate) gibbs_parallel_wide_i8_spill: ComputePipelineState,
-    /// Multi-spin coded SA: one threadgroup per (problem, 32-replica word),
-    /// threads split each colour class, spin words in `threadgroup` memory.
-    /// Same buffer layout as `gibbs_parallel` with `words` at slot 19.
-    pub(crate) msa: ComputePipelineState,
-    /// `msa` for weighted models: `int` coefficients in scale units (the
-    /// milli value divided by the batch's common divisor s) and host-built
-    /// fixed-point Metropolis acceptance table at slot 25.
-    pub(crate) msa_weighted: ComputePipelineState,
-    /// `msa_weighted` for Float32 models: `float` coefficients and a
-    /// per-lane `float` Metropolis test, no acceptance table.
-    pub(crate) msa_float: ComputePipelineState,
-    /// `msa_weighted` with `int8_t` coefficients in scale units.
-    pub(crate) msa_weighted_i8: ComputePipelineState,
-    /// `msa_weighted` for a model with a row past one chunk of
-    /// `sampler::MSA_UNIT_MAX_DEG` neighbours (the `QUIP_MSA_DENSE` build).
-    pub(crate) msa_weighted_dense: ComputePipelineState,
-    /// `msa_weighted_dense` with `int8_t` coefficients in scale units.
-    pub(crate) msa_weighted_i8_dense: ComputePipelineState,
-    /// `msa_weighted_dense` for a model of more nodes than threadgroup memory
-    /// holds (the `QUIP_MSA_SPILL` build): words past `shared_spins` live in
-    /// device memory.
-    pub(crate) msa_weighted_spill: ComputePipelineState,
-    /// `msa_weighted_spill` with `int8_t` coefficients in scale units.
-    pub(crate) msa_weighted_i8_spill: ComputePipelineState,
-    /// `msa_float` with spin words past `shared_spins` in device memory.
-    pub(crate) msa_float_spill: ComputePipelineState,
-    /// `msa` for a unit model with a row past one chunk of
-    /// `sampler::MSA_UNIT_MAX_DEG` neighbours (the `QUIP_MSA_DENSE` build).
-    /// Couplings stay `int8_t` signs. One geometric draw per word.
-    pub(crate) msa_unit_dense: ComputePipelineState,
-    /// `msa` for a unit model of more nodes than threadgroup memory holds
-    /// (the `QUIP_MSA_SPILL` build). Rows stay within one chunk.
-    pub(crate) msa_unit_spill: ComputePipelineState,
-    /// `msa` for a unit model that is both past one chunk and past
-    /// threadgroup memory.
-    pub(crate) msa_unit_dense_spill: ComputePipelineState,
-    /// Dense-matrix multi-spin (`kernels/msa_dense.metal`) for a unit model
-    /// the unit kernel would run: a bit matrix and the unit kernel's
-    /// geometric draw.
-    pub(crate) msa_matrix_bits_unit: ComputePipelineState,
-    /// Dense-matrix multi-spin for a unit model the weighted lane would run:
-    /// a bit matrix and the fixed-point acceptance table.
-    pub(crate) msa_matrix_bits: ComputePipelineState,
-    /// Dense-matrix multi-spin with an `int8_t` matrix in scale units.
-    pub(crate) msa_matrix_i8: ComputePipelineState,
-    /// Dense-matrix multi-spin with an `int` matrix in scale units.
-    pub(crate) msa_matrix_int: ComputePipelineState,
-    /// Dense-matrix multi-spin with a `float` matrix and the float lane's
-    /// acceptance.
-    pub(crate) msa_matrix_float: ComputePipelineState,
-    /// Dense-matrix SA (`kernels/sa_dense.metal`) with an `int8_t` matrix and
-    /// `int8_t` deltas. A unit model runs here too.
-    pub(crate) sa_matrix_i8: ComputePipelineState,
-    /// Dense-matrix SA with an `int8_t` matrix and `int` deltas in scale
-    /// units.
-    pub(crate) sa_matrix_wide_i8: ComputePipelineState,
-    /// Dense-matrix SA with an `int` matrix in scale units.
-    pub(crate) sa_matrix_int: ComputePipelineState,
-    /// Dense-matrix SA with a `float` matrix.
-    pub(crate) sa_matrix_float: ComputePipelineState,
-    /// Dense-matrix Gibbs (`kernels/gibbs_dense.metal`) with an `int8_t`
-    /// matrix of whole units. A unit model runs here too.
-    pub(crate) gibbs_matrix_i8: ComputePipelineState,
-    /// Dense-matrix Gibbs with an `int8_t` matrix in scale units and the
-    /// wide build's integer field.
-    pub(crate) gibbs_matrix_wide_i8: ComputePipelineState,
-    /// Dense-matrix Gibbs with an `int` matrix in scale units.
-    pub(crate) gibbs_matrix_int: ComputePipelineState,
-    /// Dense-matrix Gibbs with a `float` matrix.
-    pub(crate) gibbs_matrix_float: ComputePipelineState,
-    /// Multi-spin slot-table dispatch with per-slot state and schedules.
-    pub(crate) msa_slots: ComputePipelineState,
-    /// Nonce-parallel screen: eight models of four reads per word.
-    pub(crate) msa_screen: ComputePipelineState,
-    /// Lease draw of 32 models per threadgroup into bit-sliced edge signs.
-    pub(crate) msa_frustration_draw: ComputePipelineState,
-    /// Frustrated-cycle counts of each drawn 32-model group.
-    pub(crate) msa_frustration_count: ComputePipelineState,
+    /// Each [`PipelineId`]'s pipeline, set on first use.
+    pipelines: [OnceLock<ComputePipelineState>; PipelineId::COUNT],
+    /// The disk cache, or `None` without one. The lock also serializes
+    /// compiles, so racing first callers compile a pipeline once.
+    cache: Mutex<Option<PipelineCache>>,
+    /// Save the cache after each compile: a [`shared`] device never drops.
+    save_on_compile: bool,
     /// One CSR topology, replaced when `n`, edges, or the colouring flag change.
     pub(crate) topology_cache: crate::sampler::TopologyCache,
     /// Multi-spin and SA batch buffers returned after their command buffers retire.
     pub(crate) buffer_pool: std::sync::Arc<crate::sampler::BufferPool>,
 }
 
+/// The process-wide device at `device_index` for the family kernels, which
+/// run one job per call. Opening it compiles nothing; each family compiles
+/// its own pipeline on first use, once per device for the process.
+pub(crate) fn shared(device_index: usize) -> Result<Arc<MetalDevice>, MetalError> {
+    static SHARED: Mutex<Vec<Arc<MetalDevice>>> = Mutex::new(Vec::new());
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(device) = shared.iter().find(|d| d.device_index == device_index) {
+        return Ok(Arc::clone(device));
+    }
+    let mut device = MetalDevice::lazy(device_index, pipeline_cache::default_root())?;
+    device.save_on_compile = true;
+    let device = Arc::new(device);
+    shared.push(Arc::clone(&device));
+    Ok(device)
+}
+
 impl MetalDevice {
-    /// Open device `device_index` and compile the SA, Gibbs and multi-spin kernels.
+    /// Open device `device_index` and compile the pipelines it dispatches at
+    /// a fixed width. Every other pipeline compiles on first use. Compiled
+    /// pipelines are cached on disk under
+    /// `~/Library/Caches/network.quip.miner-metal`, or `QUIP_METAL_CACHE_DIR`
+    /// when set.
     ///
     /// Indexing: `Device::all()` order. Index 0 is typically the system
     /// default (Apple Silicon integrated GPU). Higher indices map into
@@ -296,7 +547,8 @@ impl MetalDevice {
     /// - [`MetalError::Compile`] — a kernel source in `kernels/` failed to
     ///   compile, or the compiled library has no such entry point.
     /// - [`MetalError::Driver`] — the driver refused to build a compute
-    ///   pipeline state for an entry point that did compile.
+    ///   pipeline state for an entry point that did compile, or a fixed
+    ///   dispatch width exceeds its pipeline's thread limit.
     ///
     /// # Examples
     ///
@@ -310,223 +562,125 @@ impl MetalDevice {
     /// # }
     /// ```
     pub fn open(device_index: usize) -> Result<Self, MetalError> {
-        let devices = Device::all();
-        if devices.is_empty() {
-            return Err(MetalError::NoDevice(device_index));
+        Self::open_in(device_index, pipeline_cache::default_root())
+    }
+
+    /// [`Self::open`] with the disk cache under `cache_root`, or none.
+    pub(crate) fn open_in(
+        device_index: usize,
+        cache_root: Option<PathBuf>,
+    ) -> Result<Self, MetalError> {
+        let device = Self::lazy(device_index, cache_root)?;
+        let threads = |id: PipelineId| -> Result<usize, MetalError> {
+            Ok(device.pipeline(id)?.max_total_threads_per_threadgroup() as usize)
+        };
+        // Fixed dispatch widths must fit before any job reaches the device.
+        // Other pipelines cap their dispatch width to the compiled limit.
+        for (id, width) in [
+            (PipelineId::Sa, crate::sampler::MAX_READS),
+            (PipelineId::SaGlobal, crate::sampler::MAX_READS),
+            (PipelineId::SaMatrixI8, crate::sampler::MAX_READS),
+            (PipelineId::Gibbs, crate::sampler::MAX_READS),
+            (PipelineId::GibbsParallelWide, 128),
+            (PipelineId::GibbsParallelWideI8, 128),
+            (PipelineId::GibbsParallelWideSpill, 128),
+            (PipelineId::GibbsParallelWideI8Spill, 128),
+            (PipelineId::GibbsMatrixWideI8, 128),
+            (PipelineId::GibbsMatrixInt, 128),
+            (PipelineId::MsaMatrixBitsUnit, crate::sampler::MSA_LANES),
+            (PipelineId::MsaMatrixBits, crate::sampler::MSA_LANES),
+            (PipelineId::MsaMatrixI8, crate::sampler::MSA_LANES),
+            (PipelineId::MsaMatrixInt, crate::sampler::MSA_LANES),
+            (PipelineId::MsaMatrixFloat, crate::sampler::MSA_LANES),
+            (
+                PipelineId::GibbsMatrixI8,
+                threads(PipelineId::GibbsParallel)?.clamp(1, 256),
+            ),
+            (
+                PipelineId::GibbsMatrixFloat,
+                threads(PipelineId::GibbsParallelFloat)?.clamp(1, 256),
+            ),
+            (PipelineId::MsaFrustrationDraw, 64),
+            (PipelineId::MsaFrustrationCount, 256),
+        ] {
+            check_threadgroup_width(id.name(), threads(id)?, width)?;
         }
-        let device = devices
+        device.save_cache();
+        Ok(device)
+    }
+
+    /// The device at `device_index` with its disk cache and no pipelines.
+    fn lazy(device_index: usize, cache_root: Option<PathBuf>) -> Result<Self, MetalError> {
+        let device = Device::all()
             .into_iter()
             .nth(device_index)
             .ok_or(MetalError::NoDevice(device_index))?;
-
-        let sa = compile_pipeline(&device, SA_SRC, "pure_simulated_annealing")?;
-        let sa_wide = compile_pipeline(&device, &wide(SA_SRC), "pure_simulated_annealing")?;
-        let sa_float = compile_pipeline(&device, &float(SA_SRC), "pure_simulated_annealing")?;
-        let sa_wide_i8 = compile_pipeline(&device, &wide_i8(SA_SRC), "pure_simulated_annealing")?;
-        let sa_global =
-            compile_pipeline(&device, &global_state(SA_SRC), "pure_simulated_annealing")?;
-        let sa_wide_global = compile_pipeline(
-            &device,
-            &global_state(&wide(SA_SRC)),
-            "pure_simulated_annealing",
-        )?;
-        let sa_float_global = compile_pipeline(
-            &device,
-            &global_state(&float(SA_SRC)),
-            "pure_simulated_annealing",
-        )?;
-        let sa_wide_i8_global = compile_pipeline(
-            &device,
-            &global_state(&wide_i8(SA_SRC)),
-            "pure_simulated_annealing",
-        )?;
-        let gibbs = compile_pipeline(&device, GIBBS_SRC, "block_gibbs_sampler")?;
-        let gibbs_wide = compile_pipeline(&device, &wide(GIBBS_SRC), "block_gibbs_sampler")?;
-        let gibbs_float = compile_pipeline(&device, &float(GIBBS_SRC), "block_gibbs_sampler")?;
-        let gibbs_wide_i8 = compile_pipeline(&device, &wide_i8(GIBBS_SRC), "block_gibbs_sampler")?;
-        let gibbs_parallel = compile_pipeline(&device, GIBBS_SRC, "block_gibbs_parallel")?;
-        let gibbs_parallel_wide =
-            compile_pipeline(&device, &wide(GIBBS_SRC), "block_gibbs_parallel")?;
-        let gibbs_parallel_float =
-            compile_pipeline(&device, &float(GIBBS_SRC), "block_gibbs_parallel")?;
-        let gibbs_parallel_wide_i8 =
-            compile_pipeline(&device, &wide_i8(GIBBS_SRC), "block_gibbs_parallel")?;
-        let gibbs_parallel_spill =
-            compile_pipeline(&device, &gibbs_spill(GIBBS_SRC), "block_gibbs_parallel")?;
-        let gibbs_parallel_wide_spill = compile_pipeline(
-            &device,
-            &gibbs_spill(&wide(GIBBS_SRC)),
-            "block_gibbs_parallel",
-        )?;
-        let gibbs_parallel_float_spill = compile_pipeline(
-            &device,
-            &gibbs_spill(&float(GIBBS_SRC)),
-            "block_gibbs_parallel",
-        )?;
-        let gibbs_parallel_wide_i8_spill = compile_pipeline(
-            &device,
-            &gibbs_spill(&wide_i8(GIBBS_SRC)),
-            "block_gibbs_parallel",
-        )?;
-        let msa = compile_pipeline(&device, MSA_SRC, "msa_anneal")?;
-        let msa_weighted = compile_pipeline(&device, MSA_SRC, "msa_anneal_weighted")?;
-        let msa_float = compile_pipeline(&device, &float(MSA_SRC), "msa_anneal_weighted")?;
-        let msa_weighted_i8 = compile_pipeline(&device, &wide_i8(MSA_SRC), "msa_anneal_weighted")?;
-        let msa_weighted_dense =
-            compile_pipeline(&device, &msa_dense(MSA_SRC), "msa_anneal_weighted")?;
-        let msa_weighted_i8_dense = compile_pipeline(
-            &device,
-            &wide_i8(&msa_dense(MSA_SRC)),
-            "msa_anneal_weighted",
-        )?;
-        let msa_weighted_spill =
-            compile_pipeline(&device, &msa_spill(MSA_SRC), "msa_anneal_weighted")?;
-        let msa_weighted_i8_spill = compile_pipeline(
-            &device,
-            &wide_i8(&msa_spill(MSA_SRC)),
-            "msa_anneal_weighted",
-        )?;
-        let msa_float_spill =
-            compile_pipeline(&device, &float_spill(MSA_SRC), "msa_anneal_weighted")?;
-        let msa_unit_dense = compile_pipeline(&device, &msa_dense(MSA_SRC), "msa_anneal")?;
-        let msa_unit_spill = compile_pipeline(&device, &msa_spill_only(MSA_SRC), "msa_anneal")?;
-        let msa_unit_dense_spill = compile_pipeline(&device, &msa_spill(MSA_SRC), "msa_anneal")?;
-        let matrix =
-            |defines: &str| compile_pipeline(&device, &msa_matrix(defines), "msa_matrix_anneal");
-        let msa_matrix_bits_unit =
-            matrix(&format!("{MSA_MATRIX_BITS_DEFINE}{MSA_MATRIX_UNIT_DEFINE}"))?;
-        let msa_matrix_bits = matrix(MSA_MATRIX_BITS_DEFINE)?;
-        let msa_matrix_i8 = matrix(&format!("{WIDE_DEFINE}{WIDE_I8_DEFINE}"))?;
-        let msa_matrix_int = matrix("")?;
-        let msa_matrix_float = matrix(FLOAT_DEFINE)?;
-        let sa_matrix_pipeline =
-            |defines: &str| compile_pipeline(&device, &sa_matrix(defines), "sa_matrix_anneal");
-        let sa_matrix_i8 = sa_matrix_pipeline("")?;
-        let sa_matrix_wide_i8 = sa_matrix_pipeline(&format!("{WIDE_DEFINE}{WIDE_I8_DEFINE}"))?;
-        let sa_matrix_int = sa_matrix_pipeline(WIDE_DEFINE)?;
-        let sa_matrix_float = sa_matrix_pipeline(FLOAT_DEFINE)?;
-        let gibbs_matrix_pipeline =
-            |defines: &str| compile_pipeline(&device, &gibbs_matrix(defines), "block_gibbs_matrix");
-        let gibbs_matrix_i8 = gibbs_matrix_pipeline("")?;
-        let gibbs_matrix_wide_i8 =
-            gibbs_matrix_pipeline(&format!("{WIDE_DEFINE}{WIDE_I8_DEFINE}"))?;
-        let gibbs_matrix_int = gibbs_matrix_pipeline(WIDE_DEFINE)?;
-        let gibbs_matrix_float = gibbs_matrix_pipeline(FLOAT_DEFINE)?;
-        let msa_slots = compile_pipeline(&device, MSA_SRC, "msa_anneal_slots")?;
-        let msa_screen = compile_pipeline(&device, MSA_SRC, "msa_screen")?;
-        let msa_frustration_draw = compile_pipeline(&device, MSA_SRC, "msa_frustration_draw")?;
-        let msa_frustration_count = compile_pipeline(&device, MSA_SRC, "msa_frustration_count")?;
-        // Fixed dispatch widths must fit before any job reaches the device.
-        // Other pipelines cap their dispatch width to the compiled limit.
-        for (name, pipeline, width) in [
-            ("sa", &sa, crate::sampler::MAX_READS),
-            ("sa_global", &sa_global, crate::sampler::MAX_READS),
-            ("sa_matrix_i8", &sa_matrix_i8, crate::sampler::MAX_READS),
-            ("gibbs", &gibbs, crate::sampler::MAX_READS),
-            ("gibbs_parallel_wide", &gibbs_parallel_wide, 128),
-            ("gibbs_parallel_wide_i8", &gibbs_parallel_wide_i8, 128),
-            ("gibbs_parallel_wide_spill", &gibbs_parallel_wide_spill, 128),
-            (
-                "gibbs_parallel_wide_i8_spill",
-                &gibbs_parallel_wide_i8_spill,
-                128,
-            ),
-            ("gibbs_matrix_wide_i8", &gibbs_matrix_wide_i8, 128),
-            ("gibbs_matrix_int", &gibbs_matrix_int, 128),
-            (
-                "msa_matrix_bits_unit",
-                &msa_matrix_bits_unit,
-                crate::sampler::MSA_LANES,
-            ),
-            (
-                "msa_matrix_bits",
-                &msa_matrix_bits,
-                crate::sampler::MSA_LANES,
-            ),
-            ("msa_matrix_i8", &msa_matrix_i8, crate::sampler::MSA_LANES),
-            ("msa_matrix_int", &msa_matrix_int, crate::sampler::MSA_LANES),
-            (
-                "msa_matrix_float",
-                &msa_matrix_float,
-                crate::sampler::MSA_LANES,
-            ),
-            (
-                "gibbs_matrix_i8",
-                &gibbs_matrix_i8,
-                (gibbs_parallel.max_total_threads_per_threadgroup() as usize).clamp(1, 256),
-            ),
-            (
-                "gibbs_matrix_float",
-                &gibbs_matrix_float,
-                (gibbs_parallel_float.max_total_threads_per_threadgroup() as usize).clamp(1, 256),
-            ),
-            ("msa_frustration_draw", &msa_frustration_draw, 64),
-            ("msa_frustration_count", &msa_frustration_count, 256),
-        ] {
-            check_threadgroup_width(
-                name,
-                pipeline.max_total_threads_per_threadgroup() as usize,
-                width,
-            )?;
-        }
+        let cache = cache_root.and_then(|root| PipelineCache::open(&device, &root));
         let queue = device.new_command_queue();
-
         Ok(Self {
             device_index,
             device,
             queue,
-            sa,
-            sa_wide,
-            sa_float,
-            sa_wide_i8,
-            sa_global,
-            sa_wide_global,
-            sa_float_global,
-            sa_wide_i8_global,
-            gibbs,
-            gibbs_wide,
-            gibbs_float,
-            gibbs_wide_i8,
-            gibbs_parallel,
-            gibbs_parallel_wide,
-            gibbs_parallel_float,
-            gibbs_parallel_wide_i8,
-            gibbs_parallel_spill,
-            gibbs_parallel_wide_spill,
-            gibbs_parallel_float_spill,
-            gibbs_parallel_wide_i8_spill,
-            msa,
-            msa_weighted,
-            msa_float,
-            msa_weighted_i8,
-            msa_weighted_dense,
-            msa_weighted_i8_dense,
-            msa_weighted_spill,
-            msa_weighted_i8_spill,
-            msa_float_spill,
-            msa_unit_dense,
-            msa_unit_spill,
-            msa_unit_dense_spill,
-            msa_matrix_bits_unit,
-            msa_matrix_bits,
-            msa_matrix_i8,
-            msa_matrix_int,
-            msa_matrix_float,
-            sa_matrix_i8,
-            sa_matrix_wide_i8,
-            sa_matrix_int,
-            sa_matrix_float,
-            gibbs_matrix_i8,
-            gibbs_matrix_wide_i8,
-            gibbs_matrix_int,
-            gibbs_matrix_float,
-            msa_slots,
-            msa_screen,
-            msa_frustration_draw,
-            msa_frustration_count,
+            pipelines: [const { OnceLock::new() }; PipelineId::COUNT],
+            cache: Mutex::new(cache),
+            save_on_compile: false,
             topology_cache: crate::sampler::TopologyCache::default(),
             buffer_pool: std::sync::Arc::new(crate::sampler::BufferPool::default()),
         })
+    }
+
+    /// The pipeline `id`, compiled on first use.
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::Compile`] when its source or entry point fails to
+    /// compile, and [`MetalError::Driver`] when the driver refuses the
+    /// pipeline. A failed compile is not cached: the next call retries.
+    pub(crate) fn pipeline(&self, id: PipelineId) -> Result<&ComputePipelineState, MetalError> {
+        let cell = &self.pipelines[id as usize];
+        if let Some(pipeline) = cell.get() {
+            return Ok(pipeline);
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pipeline) = cell.get() {
+            return Ok(pipeline);
+        }
+        let pipeline = compile(&self.device, id, cache.as_mut())?;
+        if self.save_on_compile {
+            if let Some(cache) = cache.as_mut() {
+                cache.save();
+            }
+        }
+        Ok(cell.get_or_init(|| pipeline))
+    }
+
+    /// The pipeline `id` when it has compiled.
+    #[cfg(test)]
+    pub(crate) fn compiled(&self, id: PipelineId) -> Option<&ComputePipelineState> {
+        self.pipelines[id as usize].get()
+    }
+
+    /// Whether the disk cache holds pipelines its file does not, or `None`
+    /// without a cache.
+    #[cfg(test)]
+    fn cache_dirty(&self) -> Option<bool> {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(PipelineCache::dirty)
+    }
+
+    /// Write pipelines compiled since the last save to the disk cache.
+    fn save_cache(&self) {
+        if let Some(cache) = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            cache.save();
+        }
     }
 
     /// Number of Metal devices visible to this process.
@@ -595,6 +749,13 @@ impl MetalDevice {
     }
 }
 
+/// Saves pipelines compiled since the last save to the disk cache.
+impl Drop for MetalDevice {
+    fn drop(&mut self) {
+        self.save_cache();
+    }
+}
+
 pub(crate) fn check_threadgroup_width(
     entry: &str,
     maximum: usize,
@@ -608,41 +769,33 @@ pub(crate) fn check_threadgroup_width(
     Ok(())
 }
 
-pub(crate) fn compile_pipeline(
+/// Compile `id` from source, taking the driver's pipeline from `cache` when
+/// it holds one.
+fn compile(
     device: &Device,
-    source: &str,
-    entry: &str,
+    id: PipelineId,
+    cache: Option<&mut PipelineCache>,
 ) -> Result<ComputePipelineState, MetalError> {
-    compile_with(device, source, entry, &CompileOptions::new())
-}
-
-/// [`compile_pipeline`] with fast math off, for a kernel whose `exp` and
-/// `pow` must round as a host reference does (`kernels/cluster.metal`).
-pub(crate) fn compile_precise_pipeline(
-    device: &Device,
-    source: &str,
-    entry: &str,
-) -> Result<ComputePipelineState, MetalError> {
+    let Build {
+        source,
+        entry,
+        precise,
+    } = id.build();
     let options = CompileOptions::new();
-    options.set_fast_math_enabled(false);
-    compile_with(device, source, entry, &options)
-}
-
-fn compile_with(
-    device: &Device,
-    source: &str,
-    entry: &str,
-    options: &CompileOptions,
-) -> Result<ComputePipelineState, MetalError> {
+    if precise {
+        options.set_fast_math_enabled(false);
+    }
     let library = device
-        .new_library_with_source(source, options)
+        .new_library_with_source(&source, &options)
         .map_err(|e| MetalError::Compile(format!("{entry}: {e}")))?;
     let function = library
         .get_function(entry, None)
         .map_err(|e| MetalError::Compile(format!("{entry} function: {e}")))?;
-    device
-        .new_compute_pipeline_state_with_function(&function)
-        .map_err(|e| MetalError::Driver(format!("{entry} pipeline: {e}")))
+    match cache {
+        Some(cache) => cache.pipeline(device, &function),
+        None => device.new_compute_pipeline_state_with_function(&function),
+    }
+    .map_err(|e| MetalError::Driver(format!("{entry} pipeline: {e}")))
 }
 
 #[cfg(test)]
@@ -674,58 +827,229 @@ mod tests {
         }
         let dev = MetalDevice::open(0).unwrap();
         for (name, pipeline) in [
-            ("sa_wide", &dev.sa_wide),
-            ("sa_float", &dev.sa_float),
-            ("gibbs_wide", &dev.gibbs_wide),
-            ("gibbs_float", &dev.gibbs_float),
-            ("gibbs_parallel_wide", &dev.gibbs_parallel_wide),
-            ("gibbs_parallel_float", &dev.gibbs_parallel_float),
-            ("msa_weighted", &dev.msa_weighted),
-            ("msa_float", &dev.msa_float),
-            ("sa_wide_i8", &dev.sa_wide_i8),
-            ("gibbs_wide_i8", &dev.gibbs_wide_i8),
-            ("gibbs_parallel_wide_i8", &dev.gibbs_parallel_wide_i8),
-            ("gibbs_parallel_wide_spill", &dev.gibbs_parallel_wide_spill),
+            ("sa_wide", dev.pipeline(PipelineId::SaWide).unwrap()),
+            ("sa_float", dev.pipeline(PipelineId::SaFloat).unwrap()),
+            ("gibbs_wide", dev.pipeline(PipelineId::GibbsWide).unwrap()),
+            ("gibbs_float", dev.pipeline(PipelineId::GibbsFloat).unwrap()),
+            (
+                "gibbs_parallel_wide",
+                dev.pipeline(PipelineId::GibbsParallelWide).unwrap(),
+            ),
+            (
+                "gibbs_parallel_float",
+                dev.pipeline(PipelineId::GibbsParallelFloat).unwrap(),
+            ),
+            (
+                "msa_weighted",
+                dev.pipeline(PipelineId::MsaWeighted).unwrap(),
+            ),
+            ("msa_float", dev.pipeline(PipelineId::MsaFloat).unwrap()),
+            ("sa_wide_i8", dev.pipeline(PipelineId::SaWideI8).unwrap()),
+            (
+                "gibbs_wide_i8",
+                dev.pipeline(PipelineId::GibbsWideI8).unwrap(),
+            ),
+            (
+                "gibbs_parallel_wide_i8",
+                dev.pipeline(PipelineId::GibbsParallelWideI8).unwrap(),
+            ),
+            (
+                "gibbs_parallel_wide_spill",
+                dev.pipeline(PipelineId::GibbsParallelWideSpill).unwrap(),
+            ),
             (
                 "gibbs_parallel_float_spill",
-                &dev.gibbs_parallel_float_spill,
+                dev.pipeline(PipelineId::GibbsParallelFloatSpill).unwrap(),
             ),
             (
                 "gibbs_parallel_wide_i8_spill",
-                &dev.gibbs_parallel_wide_i8_spill,
+                dev.pipeline(PipelineId::GibbsParallelWideI8Spill).unwrap(),
             ),
-            ("msa_weighted_i8", &dev.msa_weighted_i8),
-            ("msa_weighted_dense", &dev.msa_weighted_dense),
-            ("msa_weighted_i8_dense", &dev.msa_weighted_i8_dense),
-            ("msa_weighted_spill", &dev.msa_weighted_spill),
-            ("msa_weighted_i8_spill", &dev.msa_weighted_i8_spill),
-            ("msa_float_spill", &dev.msa_float_spill),
-            ("msa_unit_dense", &dev.msa_unit_dense),
-            ("msa_unit_spill", &dev.msa_unit_spill),
-            ("msa_unit_dense_spill", &dev.msa_unit_dense_spill),
-            ("msa_matrix_bits_unit", &dev.msa_matrix_bits_unit),
-            ("msa_matrix_bits", &dev.msa_matrix_bits),
-            ("msa_matrix_i8", &dev.msa_matrix_i8),
-            ("msa_matrix_int", &dev.msa_matrix_int),
-            ("msa_matrix_float", &dev.msa_matrix_float),
-            ("sa_matrix_i8", &dev.sa_matrix_i8),
-            ("sa_matrix_wide_i8", &dev.sa_matrix_wide_i8),
-            ("sa_matrix_int", &dev.sa_matrix_int),
-            ("sa_matrix_float", &dev.sa_matrix_float),
-            ("gibbs_matrix_i8", &dev.gibbs_matrix_i8),
-            ("gibbs_matrix_wide_i8", &dev.gibbs_matrix_wide_i8),
-            ("gibbs_matrix_int", &dev.gibbs_matrix_int),
-            ("gibbs_matrix_float", &dev.gibbs_matrix_float),
+            (
+                "msa_weighted_i8",
+                dev.pipeline(PipelineId::MsaWeightedI8).unwrap(),
+            ),
+            (
+                "msa_weighted_dense",
+                dev.pipeline(PipelineId::MsaWeightedDense).unwrap(),
+            ),
+            (
+                "msa_weighted_i8_dense",
+                dev.pipeline(PipelineId::MsaWeightedI8Dense).unwrap(),
+            ),
+            (
+                "msa_weighted_spill",
+                dev.pipeline(PipelineId::MsaWeightedSpill).unwrap(),
+            ),
+            (
+                "msa_weighted_i8_spill",
+                dev.pipeline(PipelineId::MsaWeightedI8Spill).unwrap(),
+            ),
+            (
+                "msa_float_spill",
+                dev.pipeline(PipelineId::MsaFloatSpill).unwrap(),
+            ),
+            (
+                "msa_unit_dense",
+                dev.pipeline(PipelineId::MsaUnitDense).unwrap(),
+            ),
+            (
+                "msa_unit_spill",
+                dev.pipeline(PipelineId::MsaUnitSpill).unwrap(),
+            ),
+            (
+                "msa_unit_dense_spill",
+                dev.pipeline(PipelineId::MsaUnitDenseSpill).unwrap(),
+            ),
+            (
+                "msa_matrix_bits_unit",
+                dev.pipeline(PipelineId::MsaMatrixBitsUnit).unwrap(),
+            ),
+            (
+                "msa_matrix_bits",
+                dev.pipeline(PipelineId::MsaMatrixBits).unwrap(),
+            ),
+            (
+                "msa_matrix_i8",
+                dev.pipeline(PipelineId::MsaMatrixI8).unwrap(),
+            ),
+            (
+                "msa_matrix_int",
+                dev.pipeline(PipelineId::MsaMatrixInt).unwrap(),
+            ),
+            (
+                "msa_matrix_float",
+                dev.pipeline(PipelineId::MsaMatrixFloat).unwrap(),
+            ),
+            (
+                "sa_matrix_i8",
+                dev.pipeline(PipelineId::SaMatrixI8).unwrap(),
+            ),
+            (
+                "sa_matrix_wide_i8",
+                dev.pipeline(PipelineId::SaMatrixWideI8).unwrap(),
+            ),
+            (
+                "sa_matrix_int",
+                dev.pipeline(PipelineId::SaMatrixInt).unwrap(),
+            ),
+            (
+                "sa_matrix_float",
+                dev.pipeline(PipelineId::SaMatrixFloat).unwrap(),
+            ),
+            (
+                "gibbs_matrix_i8",
+                dev.pipeline(PipelineId::GibbsMatrixI8).unwrap(),
+            ),
+            (
+                "gibbs_matrix_wide_i8",
+                dev.pipeline(PipelineId::GibbsMatrixWideI8).unwrap(),
+            ),
+            (
+                "gibbs_matrix_int",
+                dev.pipeline(PipelineId::GibbsMatrixInt).unwrap(),
+            ),
+            (
+                "gibbs_matrix_float",
+                dev.pipeline(PipelineId::GibbsMatrixFloat).unwrap(),
+            ),
         ] {
             let max = pipeline.max_total_threads_per_threadgroup();
             eprintln!("{name}: max threads per threadgroup {max}");
             assert!(max >= 32, "{name} admits only {max} threads");
         }
-        assert!(dev.gibbs_parallel_wide.max_total_threads_per_threadgroup() >= 128);
         assert!(
-            dev.gibbs_parallel_wide_i8
+            dev.pipeline(PipelineId::GibbsParallelWide)
+                .unwrap()
                 .max_total_threads_per_threadgroup()
                 >= 128
+        );
+        assert!(
+            dev.pipeline(PipelineId::GibbsParallelWideI8)
+                .unwrap()
+                .max_total_threads_per_threadgroup()
+                >= 128
+        );
+    }
+
+    /// A fresh cache root under the build tree, never the user cache.
+    fn scratch_cache() -> tempfile::TempDir {
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        std::fs::create_dir_all(&parent).unwrap();
+        tempfile::tempdir_in(parent).unwrap()
+    }
+
+    /// The pipelines `open` reads for a fixed dispatch width.
+    const FIXED_WIDTH: [PipelineId; 21] = [
+        PipelineId::Sa,
+        PipelineId::SaGlobal,
+        PipelineId::SaMatrixI8,
+        PipelineId::Gibbs,
+        PipelineId::GibbsParallel,
+        PipelineId::GibbsParallelFloat,
+        PipelineId::GibbsParallelWide,
+        PipelineId::GibbsParallelWideI8,
+        PipelineId::GibbsParallelWideSpill,
+        PipelineId::GibbsParallelWideI8Spill,
+        PipelineId::GibbsMatrixI8,
+        PipelineId::GibbsMatrixWideI8,
+        PipelineId::GibbsMatrixInt,
+        PipelineId::GibbsMatrixFloat,
+        PipelineId::MsaMatrixBitsUnit,
+        PipelineId::MsaMatrixBits,
+        PipelineId::MsaMatrixI8,
+        PipelineId::MsaMatrixInt,
+        PipelineId::MsaMatrixFloat,
+        PipelineId::MsaFrustrationDraw,
+        PipelineId::MsaFrustrationCount,
+    ];
+
+    #[test]
+    fn open_compiles_only_fixed_width_pipelines() {
+        if MetalDevice::device_count() == 0 {
+            return;
+        }
+        let root = scratch_cache();
+        let dev = MetalDevice::open_in(0, Some(root.path().to_path_buf())).unwrap();
+        for id in PipelineId::ALL {
+            if dev.compiled(id).is_some() {
+                assert!(FIXED_WIDTH.contains(&id), "open compiled {}", id.name());
+            }
+        }
+    }
+
+    #[test]
+    fn every_pipeline_compiles() {
+        if MetalDevice::device_count() == 0 {
+            return;
+        }
+        for (index, id) in PipelineId::ALL.into_iter().enumerate() {
+            assert_eq!(id as usize, index, "{} is out of order", id.name());
+        }
+        let root = scratch_cache();
+        let dev = MetalDevice::open_in(0, Some(root.path().to_path_buf())).unwrap();
+        for id in PipelineId::ALL {
+            dev.pipeline(id)
+                .unwrap_or_else(|e| panic!("{}: {e}", id.name()));
+        }
+    }
+
+    #[test]
+    fn a_second_open_loads_the_saved_archive() {
+        if MetalDevice::device_count() == 0 {
+            return;
+        }
+        let root = scratch_cache();
+        let first = MetalDevice::open_in(0, Some(root.path().to_path_buf())).unwrap();
+        first.pipeline(PipelineId::MsaScreen).unwrap();
+        drop(first);
+        let second = MetalDevice::open_in(0, Some(root.path().to_path_buf())).unwrap();
+        assert_eq!(second.cache_dirty(), Some(false), "open missed the archive");
+        second.pipeline(PipelineId::MsaScreen).unwrap();
+        assert_eq!(
+            second.cache_dirty(),
+            Some(false),
+            "msa_screen missed the archive"
         );
     }
 
@@ -770,20 +1094,20 @@ mod tests {
         }
         let dev = MetalDevice::open(0).unwrap();
         for pipeline in [
-            &dev.msa,
-            &dev.msa_weighted,
-            &dev.msa_weighted_i8,
-            &dev.msa_weighted_dense,
-            &dev.msa_weighted_i8_dense,
-            &dev.msa_weighted_spill,
-            &dev.msa_weighted_i8_spill,
-            &dev.msa_float_spill,
-            &dev.msa_float,
-            &dev.msa_unit_dense,
-            &dev.msa_unit_spill,
-            &dev.msa_unit_dense_spill,
-            &dev.msa_slots,
-            &dev.msa_screen,
+            dev.pipeline(PipelineId::Msa).unwrap(),
+            dev.pipeline(PipelineId::MsaWeighted).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedDense).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8Dense).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedSpill).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8Spill).unwrap(),
+            dev.pipeline(PipelineId::MsaFloatSpill).unwrap(),
+            dev.pipeline(PipelineId::MsaFloat).unwrap(),
+            dev.pipeline(PipelineId::MsaUnitDense).unwrap(),
+            dev.pipeline(PipelineId::MsaUnitSpill).unwrap(),
+            dev.pipeline(PipelineId::MsaUnitDenseSpill).unwrap(),
+            dev.pipeline(PipelineId::MsaSlots).unwrap(),
+            dev.pipeline(PipelineId::MsaScreen).unwrap(),
         ] {
             assert!(pipeline.static_threadgroup_memory_length() as usize <= 32 * 4 + 16);
         }
@@ -799,20 +1123,20 @@ mod tests {
         // The host requests 1,024 threads per multi-spin threadgroup and clamps
         // to the pipeline maximum. Require support for at least 256 threads.
         for pipeline in [
-            &dev.msa,
-            &dev.msa_weighted,
-            &dev.msa_weighted_i8,
-            &dev.msa_weighted_dense,
-            &dev.msa_weighted_i8_dense,
-            &dev.msa_weighted_spill,
-            &dev.msa_weighted_i8_spill,
-            &dev.msa_float_spill,
-            &dev.msa_float,
-            &dev.msa_unit_dense,
-            &dev.msa_unit_spill,
-            &dev.msa_unit_dense_spill,
-            &dev.msa_slots,
-            &dev.msa_screen,
+            dev.pipeline(PipelineId::Msa).unwrap(),
+            dev.pipeline(PipelineId::MsaWeighted).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedDense).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8Dense).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedSpill).unwrap(),
+            dev.pipeline(PipelineId::MsaWeightedI8Spill).unwrap(),
+            dev.pipeline(PipelineId::MsaFloatSpill).unwrap(),
+            dev.pipeline(PipelineId::MsaFloat).unwrap(),
+            dev.pipeline(PipelineId::MsaUnitDense).unwrap(),
+            dev.pipeline(PipelineId::MsaUnitSpill).unwrap(),
+            dev.pipeline(PipelineId::MsaUnitDenseSpill).unwrap(),
+            dev.pipeline(PipelineId::MsaSlots).unwrap(),
+            dev.pipeline(PipelineId::MsaScreen).unwrap(),
         ] {
             eprintln!(
                 "msa pipeline: max threads {}, static tg bytes {}",

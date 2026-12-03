@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 QUIP Protocol Contributors
 
-use crate::metal_device::MetalDevice;
+use crate::metal_device::{MetalDevice, PipelineId};
 use crate::sampler::{self, BufferPool, CachedTopology, Kernel, SampleError, MSA_THREADS};
 use crate::topology::SelfFeedingTopology;
 use crate::topology::{fill_couplings, fill_h_j_matching};
@@ -350,8 +350,9 @@ impl SlotPool {
         }
         let cached = device.topology_cache.get_or_build(device, graph, true)?;
         let words = num_reads.div_ceil(sampler::MSA_LANES);
+        let pipeline = device.pipeline(PipelineId::MsaSlots)?;
         let threads = MSA_THREADS
-            .min(device.msa_slots.max_total_threads_per_threadgroup() as usize)
+            .min(pipeline.max_total_threads_per_threadgroup() as usize)
             .max(1);
         // Bound every dimension and offset used by the kernel's 32-bit ABI.
         let region = |factors: &[usize]| -> Result<u64, SampleError> {
@@ -383,7 +384,7 @@ impl SlotPool {
             cached,
             pool: Arc::clone(&device.buffer_pool),
             queue: device.queue.clone(),
-            pipeline: device.msa_slots.clone(),
+            pipeline: pipeline.clone(),
             buffers,
             slots: (0..capacity).map(|_| None).collect(),
             held: (0..capacity).map(|_| None).collect(),
@@ -1083,7 +1084,7 @@ mod tests {
         other.edges = swapped.into();
         assert!(PreparedInputs::new(&other, &topology, &edges).is_none());
     }
-    use crate::metal_device::MetalDevice;
+    use crate::metal_device::{MetalDevice, PipelineId};
     use crate::sampler::{build_beta_schedule, energy_milli, unpack_spins, MSA_THREADS};
     use crate::topology::{fill_h_j, SelfFeedingTopology};
     use crate::IsingGraph;
@@ -1645,7 +1646,8 @@ mod tests {
     ) -> (Vec<i32>, Vec<i8>) {
         let topo = SelfFeedingTopology::build_with_advantage2_coloring(&graph_per_slot[0]);
         let slots = graph_per_slot.len();
-        let max_threads = device.msa_slots.max_total_threads_per_threadgroup() as usize;
+        let pipeline = device.pipeline(PipelineId::MsaSlots).unwrap();
+        let max_threads = pipeline.max_total_threads_per_threadgroup() as usize;
         let threads_per_group = MSA_THREADS.min(max_threads).max(1);
         let packed_size = topo.n.div_ceil(8);
         let sched_stride = schedules.iter().map(Vec::len).max().unwrap();
@@ -1674,7 +1676,7 @@ mod tests {
             let table = device.new_buffer_from_slice(dispatch);
             let command = device.queue.new_command_buffer();
             let encoder = command.new_compute_command_encoder();
-            encoder.set_compute_pipeline_state(&device.msa_slots);
+            encoder.set_compute_pipeline_state(pipeline);
             for (index, buffer) in &buffers {
                 encoder.set_buffer(*index, Some(buffer), 0);
             }

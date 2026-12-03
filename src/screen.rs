@@ -11,7 +11,7 @@
 //! [`Draw`], as its lease nonce ([`key_words`]): the kernel then draws the
 //! couplings itself, as `quip_protocol::chacha8::draw_ising` does.
 
-use crate::metal_device::MetalDevice;
+use crate::metal_device::{MetalDevice, PipelineId};
 use crate::sampler::{self, BufferPool, CachedTopology, SampleError, MSA_THREADS};
 use crate::{IsingGraph, SamplerResult};
 use metal::MTLSize;
@@ -174,13 +174,14 @@ impl ScreenBank {
             (std::mem::size_of_val(pairs.as_slice()) as u64).max(8),
             metal::MTLResourceOptions::StorageModeShared,
         ))?;
+        let pipeline = device.pipeline(PipelineId::MsaScreen)?;
         let threads = MSA_THREADS
-            .min(device.msa_screen.max_total_threads_per_threadgroup() as usize)
+            .min(pipeline.max_total_threads_per_threadgroup() as usize)
             .max(1);
         let mut bank = Self {
             cached,
             pool: Arc::clone(&device.buffer_pool),
-            pipeline: device.msa_screen.clone(),
+            pipeline: pipeline.clone(),
             edge_pos,
             buffers,
             stages: Vec::with_capacity(schedules.len()),
