@@ -20,7 +20,9 @@ use quip_solver_core::SampleParams;
 use quip_solver_metal::capacity::Storage;
 use quip_solver_metal::metal_device::MetalDevice;
 use quip_solver_metal::model_file::read_model;
-use quip_solver_metal::sampler::{sample_ising_tuned, Kernel, SampleError, TunedRun, Tuning};
+use quip_solver_metal::sampler::{
+    sample_ising_tuned, Chunk, Kernel, SampleError, TunedRun, Tuning,
+};
 use quip_solver_metal::{IsingGraph, SamplerResult};
 
 /// Coefficient precisions of the dense matrix.
@@ -511,11 +513,9 @@ fn a_repeated_coupler_or_a_self_loop_stays_sparse() {
     assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
 }
 
-/// The largest complete Int32 model whose one sweep the planner estimates
-/// at 400 ms or less runs dense at 256 reads, with every chunk below the
-/// 500 ms ceiling. One more node is refused before any buffer: see
-/// `a_dense_sweep_past_one_chunk_is_refused_before_allocation` in
-/// `src/sampler.rs`.
+/// A complete Int32 model at the old whole-sweep cap runs dense at 256
+/// reads, with every chunk below the 500 ms ceiling. One more node is
+/// admitted as one colour class per part.
 #[test]
 #[ignore = "host scoring of 256 reads over 13 million couplers: run with --release --ignored"]
 fn the_largest_admitted_dense_sweep_runs() {
@@ -533,12 +533,6 @@ fn the_largest_admitted_dense_sweep_runs() {
     )
     .unwrap();
     assert!(out.max_chunk_us < 500_000, "{} us", out.max_chunk_us);
-    let (over, _) = planted_complete(4_899, Precision::Int32);
-    let err = sample_ising_tuned(&dev, &over, &p, Kernel::Msa, Tuning::default()).unwrap_err();
-    assert!(
-        matches!(&err, SampleError::TooLarge(m) if m.contains("one dense-matrix sweep")),
-        "{err:?}"
-    );
 }
 
 fn portfolio_dir() -> PathBuf {
@@ -619,6 +613,73 @@ fn every_later_portfolio_fixture_runs_dense() {
     portfolio_fixtures_run_dense(6..usize::MAX);
 }
 
+/// A parted dense run matches the whole-sweep run of the same seed. The low
+/// planning rate forces one chunk per colour class; the high rate keeps each
+/// sweep in one chunk that still covers every class.
+#[test]
+fn parted_dense_msa_matches_whole_sweeps() {
+    let dev = MetalDevice::open(0).unwrap();
+    let n = 256;
+    let (graph, _) = planted_complete(n, Precision::Int32);
+    let p = params(32, 2, 1, 7);
+    let whole = run(
+        &dev,
+        &graph,
+        &p,
+        dense(Tuning {
+            planning_rate: Some(1.0e18),
+            ..Tuning::default()
+        }),
+    );
+    let parted = run(
+        &dev,
+        &graph,
+        &p,
+        dense(Tuning {
+            planning_rate: Some(1.0),
+            ..Tuning::default()
+        }),
+    );
+    assert_eq!(whole.storage, Storage::Dense);
+    assert_eq!(parted.storage, Storage::Dense);
+    assert!(
+        whole
+            .plan
+            .iter()
+            .all(|chunk| chunk.part_start == 0 && chunk.part_count == n as i32),
+        "unparted plan {:#?}",
+        plan_view(&whole.plan)
+    );
+    assert_eq!(parted.plan.len(), n * 2, "one part per colour per sweep");
+    for (i, chunk) in parted.plan.iter().enumerate() {
+        assert_eq!(chunk.beta_start, i32::try_from(i / n).unwrap());
+        assert_eq!(chunk.beta_count, 1);
+        assert_eq!(chunk.sweep_start, 0);
+        assert_eq!(chunk.sweep_count, 1);
+        assert_eq!(chunk.part_start, i32::try_from(i % n).unwrap());
+        assert_eq!(chunk.part_count, 1);
+    }
+    assert_eq!(spins(&parted.reads), spins(&whole.reads));
+    let whole_energy: Vec<i64> = whole.reads.iter().map(|read| read.energy_milli).collect();
+    let parted_energy: Vec<i64> = parted.reads.iter().map(|read| read.energy_milli).collect();
+    assert_eq!(parted_energy, whole_energy);
+}
+
+fn plan_view(plan: &[Chunk]) -> Vec<(i32, i32, i32, i32, i32, i32)> {
+    plan.iter()
+        .map(|chunk| {
+            (
+                chunk.beta_start,
+                chunk.beta_count,
+                chunk.sweep_start,
+                chunk.sweep_count,
+                chunk.part_start,
+                chunk.part_count,
+            )
+        })
+        .collect()
+}
+
 /// Reads one dispatch runs at most: the batch path's read cap.
 const MAX_READS: usize = 256;
 
@@ -626,7 +687,7 @@ const MAX_READS: usize = 256;
 /// `docs/perf/2026-11-12-msa-dense.md`. Each shape runs 256 reads with the
 /// production chunk plan and reports the measured column rate of one
 /// threadgroup and the longest chunk. The large shapes run a few sweeps,
-/// one sweep per chunk, up to the largest model the admission accepts.
+/// one sweep per chunk, through a model at the old whole-sweep cap.
 #[test]
 #[ignore = "minutes of device time: run with --release --ignored --nocapture"]
 fn dense_rates() {
@@ -638,7 +699,8 @@ fn dense_rates() {
         (1_024, 1 << 20),
         (4_096, 1 << 20),
         (4_800, 1 << 17),
-        // The largest model whose one sweep the admission accepts.
+        // A model at the old whole-sweep cap. Larger complete models are
+        // admitted as one colour class per part.
         (4_898, 1 << 17),
     ];
     for precision in PRECISIONS {

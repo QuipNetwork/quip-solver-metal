@@ -407,14 +407,25 @@ fn a_cancelled_watermark_returns_cancelled() {
     });
 }
 
-/// A complete model past each kernel's dense one-sweep limit is refused:
-/// 1,700 nodes for SA and Gibbs, and for MSA 4,899 nodes, whose 11,997,651
-/// edges also pass the advertised `max_edges` of 11,992,753.
+/// A job the capacity model still refuses fails as `Capacity`, and the valid
+/// job after it completes. Multi-spin uses the 5,000-node degree-63 hub,
+/// whose one dense sweep is past 400 ms and is not a complete colouring.
+/// Gibbs uses a complete model past the 4,800-spin threadgroup array.
+/// SA uses a self-loop: a complete model past the old cap splits into node
+/// blocks and is admitted.
 #[test]
 fn an_oversized_job_fails_without_a_panic() {
     each_kernel(|kernel| {
         let Some(sampler) = open(kernel) else { return };
-        let oversized = complete_int32(if kernel == Kernel::Msa { 4_899 } else { 1_700 });
+        let oversized = match kernel {
+            Kernel::Msa => {
+                let n = 5_000;
+                let edges: Vec<(usize, usize)> = (1..64).map(|v| (0, v)).collect();
+                IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges)
+            }
+            Kernel::Gibbs => complete_int32(4_801),
+            Kernel::Sa => IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 0)]),
+        };
         let jobs = vec![
             job("oversized", oversized, params(8, 64, 1), None),
             job("valid", ring(16), params(8, 64, 2), None),

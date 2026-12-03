@@ -84,6 +84,14 @@ inline uint matrix_lane_block(Spins state, int b, int n, uint lane) {
     return word;
 }
 
+// One slot: a kernel buffer index stops at 30, and 0..29 are already bound.
+struct MsaWindow {
+    int virtual_threads;
+    int part_start;
+    int part_count;
+    int num_parts;
+};
+
 kernel void msa_matrix_anneal(
     device const int* unused_row_ptr [[buffer(0)]],
     device const int* unused_col_ind [[buffer(1)]],
@@ -131,7 +139,7 @@ kernel void msa_matrix_anneal(
     constant int& shared_spins [[buffer(27)]],
     constant int& sweep_start [[buffer(28)]],
     constant int& sweep_count [[buffer(29)]],
-    constant int& virtual_threads [[buffer(30)]],          // V, the sparse dispatch width
+    constant MsaWindow& window [[buffer(30)]],             // V and the colour-class window
     threadgroup uint* state [[threadgroup(0)]],            // [min(N, shared_spins)] spin words
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
@@ -144,11 +152,15 @@ kernel void msa_matrix_anneal(
     int n = N;
     uint problem_id = tg / uint(words);
     uint w = tg - problem_id * uint(words);
-    int vthreads = virtual_threads;
+    int vthreads = window.virtual_threads;
+    int part_start = window.part_start;
+    int part_count = window.part_count;
+    int num_parts = window.num_parts;
     int beta_end = min(beta_start + beta_count, num_betas);
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta);
-    bool fresh = beta_start == 0 && sweep_start == 0;
-    bool last = beta_end >= num_betas && sweep_end >= sweeps_per_beta;
+    bool fresh = beta_start == 0 && sweep_start == 0 && part_start == 0;
+    bool last = beta_end >= num_betas && sweep_end >= sweeps_per_beta
+        && part_start + part_count >= num_parts;
     device uint* my_state = &persistent_state[tg * uint(n)];
     device uint* my_rng = &persistent_rng[tg * uint(vthreads) * 4u];
     SplitSpins spins{state, my_state, shared_spins};
@@ -207,7 +219,8 @@ kernel void msa_matrix_anneal(
             // leaves no node out.
             bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta - 1;
             uint skip = last_sweep ? MSA_NO_SIT_OUT : sit_out_node(word_seed, beta_idx, sweep, n);
-            for (int color = 0; color < num_colors; color++) {
+            int color_end = min(part_start + part_count, num_colors);
+            for (int color = part_start; color < color_end; color++) {
                 int block_start = color_block_starts[color];
                 int block_count = color_block_counts[color];
                 for (int k = 0; k < block_count; ++k) {

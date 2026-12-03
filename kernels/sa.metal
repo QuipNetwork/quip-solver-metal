@@ -196,7 +196,7 @@ kernel void pure_simulated_annealing(
     device delta_t* persistent_delta_energy [[buffer(19)]], // [num_threads * N] persisted delta_energy
     constant int& sweep_start [[buffer(24)]],              // first sweep of each rung this chunk
     constant int& sweep_count [[buffer(25)]],              // sweeps of each rung this chunk
-    device uint* persistent_rng [[buffer(20)]],            // [num_threads] persisted RNG state
+    device uint* persistent_rng [[buffer(20)]],            // [2 * num_threads]: rng, then the global sit-out node
     device int* persistent_energy [[buffer(21)]],          // [num_threads] persisted current_energy
 
 #ifdef QUIP_WIDE
@@ -204,6 +204,11 @@ kernel void pure_simulated_annealing(
 #endif
 #ifdef QUIP_WIDE_I8
     constant int& coef_scale [[buffer(23)]],               // milli value of one stored unit
+#endif
+#ifdef QUIP_SA_GLOBAL
+    constant int& part_start [[buffer(26)]],               // first node block of this dispatch
+    constant int& part_count [[buffer(27)]],               // node blocks in this dispatch
+    constant int& num_parts [[buffer(28)]],                // node blocks in one sweep
 #endif
 
     // Thread info
@@ -260,7 +265,11 @@ kernel void pure_simulated_annealing(
     // A window [sweep_start, sweep_end) of every rung in this chunk. Only the
     // first window of the first rung initializes.
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta_val);
+#ifdef QUIP_SA_GLOBAL
+    if (beta_start == 0 && sweep_start == 0 && part_start == 0) {
+#else
     if (beta_start == 0 && sweep_start == 0) {
+#endif
         // ── First chunk: random initialization ──────────────
         rng_state = (base_seed ? base_seed : 1u) ^ (thread_id * 12345u);
 
@@ -346,12 +355,31 @@ kernel void pure_simulated_annealing(
             // at the coldest rung; the draw is made either way. The draw
             // comes from the persisted stream and `sweep` counts from the
             // start of the rung, so sweep windows leave out the same nodes.
+            // The global build draws on part 0 only and reloads the node on
+            // later parts, so the stream advances once per sweep.
+            uint skip;
+#ifdef QUIP_SA_GLOBAL
+            if (part_start == 0) {
+                uint sit_out_draw = xorshift32(rng_state);
+                bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
+                skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
+                persistent_rng[uint(num_threads) + thread_id] = skip;
+            } else {
+                skip = persistent_rng[uint(num_threads) + thread_id];
+            }
+            int block = (n + num_parts - 1) / num_parts;
+            int var_begin = part_start * block;
+            int var_end = min((part_start + part_count) * block, n);
+#else
             uint sit_out_draw = xorshift32(rng_state);
             bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
-            uint skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
+            skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
+            int var_begin = 0;
+            int var_end = n;
+#endif
 
             // Sequential variable ordering (matching D-Wave default)
-            for (int var = 0; var < n; var++) {
+            for (int var = var_begin; var < var_end; var++) {
                 if (uint(var) == skip) {
                     continue;
                 }
@@ -451,8 +479,16 @@ kernel void pure_simulated_annealing(
         persistent_energy[thread_id] = current_energy;
     }
 
-    // Write final output (always — the Python side reads only after
-    // the last chunk, but writing every time is cheaper than branching)
+    // The local build writes every chunk; the host reads only the last.
+    // The global build writes the final sample and energy only on the last
+    // part of the last sweep.
+#ifdef QUIP_SA_GLOBAL
+    if (!(part_start + part_count >= num_parts
+            && chunk_end >= num_betas
+            && sweep_end >= sweeps_per_beta_val)) {
+        return;
+    }
+#endif
     device int8_t* output = &final_samples[ulong(thread_id) * ulong(packed_size)];
     for (int byte_idx = 0; byte_idx < packed_size; byte_idx++) {
         output[byte_idx] = packed_state[uint(byte_idx) * stride];

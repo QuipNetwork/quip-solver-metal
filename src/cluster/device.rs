@@ -421,10 +421,10 @@ impl ClusterDevice {
             params.chunk_cost(),
             planning_rate,
         );
-        if planning_rate.is_none() && plan.sweep_ms > crate::sampler::ONE_SWEEP_MAX_MS {
+        if planning_rate.is_none() && plan.sweep_ms > crate::sampler::ONE_PART_MAX_MS {
             return Err(ClusterDeviceError::SweepTooLong {
                 planned_ms: plan.sweep_ms,
-                max_ms: crate::sampler::ONE_SWEEP_MAX_MS,
+                max_ms: crate::sampler::ONE_PART_MAX_MS,
             });
         }
         if stop() {
@@ -939,7 +939,7 @@ mod tests {
         let plan =
             crate::sampler::cluster_plan(anneals, n, params.sweeps, params.chunk_cost(), None);
         assert!(
-            plan.sweep_ms <= crate::sampler::ONE_SWEEP_MAX_MS,
+            plan.sweep_ms <= crate::sampler::ONE_PART_MAX_MS,
             "{} ms per sweep",
             plan.sweep_ms
         );

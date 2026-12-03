@@ -356,11 +356,11 @@ fn a_repeated_coupler_or_a_self_loop_stays_sparse() {
     }
 }
 
-/// The largest complete Int32 model whose one sweep the planner estimates
-/// at 400 ms or less runs dense at 256 reads, with every chunk below the
-/// 500 ms ceiling. One more node is refused before any buffer: see
-/// `a_dense_gibbs_sweep_past_one_chunk_is_refused_before_allocation` in
-/// `src/sampler.rs`.
+/// A complete Int32 model at the old whole-sweep cap runs dense at 256
+/// reads, with every chunk below the 500 ms ceiling. One more node is
+/// admitted as one colour class per part. A model past the threadgroup
+/// array is refused by
+/// `a_model_past_the_sweep_limit_is_refused_under_auto_and_forced_dense`.
 #[test]
 #[ignore = "host scoring of 256 reads over millions of couplers: run with --release --ignored"]
 fn the_largest_admitted_dense_sweep_runs() {
@@ -378,27 +378,20 @@ fn the_largest_admitted_dense_sweep_runs() {
     )
     .unwrap();
     assert!(out.max_chunk_us < 500_000, "{} us", out.max_chunk_us);
-    let (over, _) = planted_complete(LIMIT_NODES + 1, Precision::Int32);
-    let err =
-        sample_ising_tuned(&dev, &over, &p, Kernel::Gibbs, dense(Tuning::default())).unwrap_err();
-    assert!(
-        matches!(&err, SampleError::TooLarge(m) if m.contains("one dense-matrix sweep")),
-        "{err:?}"
-    );
 }
 
-/// A complete model one node past the one-sweep limit cannot plan dense
-/// chunks. Auto routing and forced dense both refuse it before any buffer,
-/// as Capacity.
+/// A complete model past the dense Gibbs threadgroup array is refused under
+/// Auto and Forced, before any buffer. Colour classes admit a model past the
+/// old whole-sweep cap, and this array is the cap that remains.
 #[test]
 fn a_model_past_the_sweep_limit_is_refused_under_auto_and_forced_dense() {
     let dev = MetalDevice::open(0).unwrap();
-    let (graph, _) = planted_complete(LIMIT_NODES + 1, Precision::Int32);
+    let graph = complete(4_801, -1.0);
     let p = params(32, 2, 1, 5);
     for tuning in [Tuning::default(), dense(Tuning::default())] {
         let err = sample_ising_tuned(&dev, &graph, &p, Kernel::Gibbs, tuning).unwrap_err();
         assert!(
-            matches!(&err, SampleError::TooLarge(m) if m.contains("one dense-matrix sweep")),
+            matches!(&err, SampleError::TooLarge(m) if m.contains("threadgroup array")),
             "{err:?}"
         );
     }

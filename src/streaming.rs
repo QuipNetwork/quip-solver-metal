@@ -1459,25 +1459,18 @@ mod tests {
         assert_eq!(r.device_access_time_us, 0);
     }
 
-    /// The stream refuses a model only when the capacity model or the
-    /// one-sweep limit refuses it: a complete Int32 SA model of 1,415 nodes
-    /// runs only on dense-matrix storage, where one sweep is estimated past
-    /// 400 ms. The ring after it still completes.
+    /// The stream refuses a model the capacity model refuses, and the next
+    /// job still completes. A self-loop has no dense cell and no CSR row the
+    /// kernels accept. A complete SA model past the old whole-sweep cap is
+    /// admitted: its sweep splits into node blocks.
     #[test]
     fn run_stream_rejects_a_model_the_capacity_model_refuses() {
         let device = MetalDevice::open(0).unwrap();
-        let n = 1_415;
-        let edges: Vec<(usize, usize)> = (0..n)
-            .flat_map(|u| ((u + 1)..n).map(move |v| (u, v)))
-            .collect();
-        let j = (0..edges.len())
-            .map(|k| if k % 2 == 0 { 1.3 } else { -0.127 })
-            .collect();
-        let complete = IsingGraph::new(vec![0.0; n], j, edges);
+        let looped = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 0)]);
         let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
         job_tx
-            .blocking_send(job(b"huge", complete, 64, 32, 1))
+            .blocking_send(job(b"huge", looped, 64, 32, 1))
             .unwrap();
         job_tx
             .blocking_send(job(b"ring", ring4(), 64, 32, 1))

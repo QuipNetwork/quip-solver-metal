@@ -188,12 +188,10 @@ pub const METAL_MSA_LIMITS: quip_solver_core::ModelLimits = METAL_SA_LIMITS;
 
 /// The degree bound every identity advertises: the weighted multi-spin
 /// kernel's sparse limit, `sampler::MSA_SPARSE_MAX_DEG`. Under it the
-/// session admits every shape inside `max_nodes` and `max_edges`. Past it, a
-/// model runs only on dense-matrix storage, which holds a few thousand nodes
-/// (`capacity::advertised_couplers`), and the CSR one-sweep limit refuses
-/// SA rows far shorter than the dense size. A denser model, a complete one
-/// included, still runs through the library API (`sample_ising`) when the
-/// session admission accepts it.
+/// session admits every shape inside `max_nodes` and `max_edges`. The
+/// advertised couplers are the largest complete model whose whole sweep fits
+/// one chunk. A larger complete runs on dense-matrix storage through
+/// `sample_ising` when one part of a sweep fits one chunk.
 const ADVERTISED_MAX_DEGREE: u32 = {
     assert!(crate::sampler::MSA_SPARSE_MAX_DEG <= u32::MAX as usize);
     crate::sampler::MSA_SPARSE_MAX_DEG as u32
@@ -1531,10 +1529,12 @@ mod tests {
     /// of `max_edges` couplers. The harness refuses the complete model, whose
     /// degree passes the advertised bound, so it runs only through the
     /// library API. Both are admitted on unit and on wide
-    /// coefficients, at the smallest and the largest read count, and one
-    /// node more is refused as a capacity error. The default run checks unit
-    /// coefficients at the smallest read count; `long-tests` adds the wide
-    /// coefficients and the largest read count.
+    /// coefficients, at the smallest and the largest read count. One node
+    /// more fails the all-layout session admission, which prices a whole
+    /// sweep. `admit_one` may still accept that graph when a colour class or
+    /// a node block fits one chunk. The default run checks unit coefficients
+    /// at the smallest read count; `long-tests` adds the wide coefficients
+    /// and the largest read count.
     fn advertised_corners_pass_the_session_admission(
         wide_coefficients: bool,
         reads_list: &[usize],
@@ -1578,13 +1578,22 @@ mod tests {
                             );
                         }
                     }
-                    assert_eq!(
-                        crate::sampler::admit_one(&corners[2], &params, kernel)
-                            .map(|_| ())
-                            .map_err(|e| e.to_sample_error()),
-                        Err(quip_solver_core::SampleError::Capacity),
+                    assert!(
+                        !crate::capacity::session_admits(
+                            kernel,
+                            nodes + 1,
+                            edges,
+                            crate::sampler::host_device_limits(),
+                        ),
                         "{kernel:?}: {reads} reads"
                     );
+                    if let Err(error) = crate::sampler::admit_one(&corners[2], &params, kernel) {
+                        assert_eq!(
+                            error.to_sample_error(),
+                            quip_solver_core::SampleError::Capacity,
+                            "{kernel:?}: {reads} reads"
+                        );
+                    }
                 }
             }
         }

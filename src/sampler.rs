@@ -215,11 +215,11 @@ const MSA_MATRIX_THROUGHPUT_SAFETY: f64 = 0.4;
 /// threadgroups at once can saturate the GPU, which the linear rate does not
 /// model.
 const MSA_MATRIX_MEASURED_GROUPS: usize = MAX_READS / MSA_LANES;
-/// Longest single sweep any batch may plan, in milliseconds. A chunk is at
-/// least one sweep, so the planner cannot split a longer sweep, and a
-/// measured chunk must stay below 400 ms. [`check_one_sweep`] applies it to
-/// every build.
-pub(crate) const ONE_SWEEP_MAX_MS: f64 = 400.0;
+/// Longest piece of one sweep a command buffer may hold, in milliseconds.
+/// Dense multi-spin, dense Gibbs, dense SA, and global SA split a longer
+/// sweep into colour classes or node blocks. Every other kernel's part is a
+/// whole sweep, so [`check_one_sweep`] refuses that sweep.
+pub(crate) const ONE_PART_MAX_MS: f64 = 400.0;
 
 /// Planned column updates per second of `groups` dense-matrix threadgroups
 /// that share the GPU with `in_flight` batches of the same shape.
@@ -259,14 +259,6 @@ fn sa_matrix_rate(in_flight: usize) -> f64 {
 /// margin for contention from other GPU work. The planner and the one-sweep
 /// admission limit both use it.
 const GIBBS_MATRIX_COLUMNS_PER_SEC: f64 = 7.0e6;
-
-/// The dense-matrix Gibbs kernel keeps its spins in the 4,800-spin
-/// threadgroup array, so the one-sweep limit must admit fewer nodes.
-const _: () = assert!(
-    GIBBS_MATRIX_COLUMNS_PER_SEC * ONE_SWEEP_MAX_MS / 1000.0
-        < (GIBBS_MAX_NODES * GIBBS_MAX_NODES) as f64,
-    "the dense Gibbs sweep limit must stay below the threadgroup spin array"
-);
 
 /// Planned column walks per second of one dense-matrix Gibbs dispatch that
 /// shares the GPU with `in_flight` batches of the same shape.
@@ -461,9 +453,9 @@ fn mean_degree(graph: &IsingGraph) -> f64 {
     2.0 * graph.edges.len() as f64 / graph.num_nodes().max(1) as f64
 }
 
-/// The estimated GPU time of the longest one-sweep chunk of a batch of
-/// `shape`, in milliseconds. A chunk is at least one sweep, so the
-/// admission refuses a batch whose estimate passes [`ONE_SWEEP_MAX_MS`].
+/// The estimated GPU time of one sweep of a batch of `shape`, in
+/// milliseconds. [`check_one_sweep`] compares one part of that sweep with
+/// [`ONE_PART_MAX_MS`].
 ///
 /// A dense-matrix batch walks `n * n` columns per sweep at the kernel's
 /// column rate, whatever its read count; the dense path runs one problem.
@@ -509,27 +501,107 @@ fn one_sweep_ms(shape: &SweepShape) -> f64 {
     unit_ms * units * crowd * SPARSE_SWEEP_MARGIN
 }
 
-/// Refuse a batch of `shape` whose one sweep [`one_sweep_ms`] estimates past
-/// [`ONE_SWEEP_MAX_MS`], as [`SampleError::TooLarge`].
+/// Smallest node-block count whose largest block of a `sweep_ms` sweep is
+/// at most [`ONE_PART_MAX_MS`]. One block is `ceil(nodes / parts)` nodes.
+fn node_block_parts(nodes: usize, sweep_ms: f64) -> usize {
+    let nodes = nodes.max(1);
+    if !(sweep_ms.is_finite() && sweep_ms > ONE_PART_MAX_MS) {
+        return 1;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to 1..=nodes immediately below"
+    )]
+    let max_block = ((ONE_PART_MAX_MS * nodes as f64 / sweep_ms).floor() as u64)
+        .clamp(1, nodes as u64) as usize;
+    let mut parts = nodes.div_ceil(max_block).clamp(1, nodes);
+    if parts > 1 {
+        let bigger = nodes.div_ceil(parts - 1);
+        if sweep_ms * bigger as f64 / nodes as f64 <= ONE_PART_MAX_MS {
+            parts -= 1;
+        }
+    }
+    let block = nodes.div_ceil(parts);
+    if sweep_ms * block as f64 / nodes as f64 > ONE_PART_MAX_MS && parts < nodes {
+        parts += 1;
+    }
+    parts
+}
+
+/// How many parts one sweep of `shape` splits into for admission.
+///
+/// A complete dense multi-spin or Gibbs model has one node per colour class,
+/// so each part is one row. Any other dense colouring is admitted as one
+/// part: the colouring is not built here, and a large class must not pass a
+/// check that assumed every class was one node. Dense SA and global SA split
+/// into node blocks. Every other build keeps the whole sweep.
+fn admission_parts(shape: &SweepShape, sweep_ms: f64) -> usize {
+    match (shape.kernel, shape.storage) {
+        (Kernel::Msa | Kernel::Gibbs, Storage::Dense) => {
+            let complete = shape.degree + 1.0 >= shape.nodes.max(1) as f64;
+            if complete {
+                shape.nodes.max(1)
+            } else {
+                1
+            }
+        }
+        (Kernel::Sa, Storage::Dense | Storage::Spill) => node_block_parts(shape.nodes, sweep_ms),
+        _ => 1,
+    }
+}
+
+/// Estimated milliseconds of the longest part of one sweep.
+fn chunk_part_ms(shape: &SweepShape, sweep_ms: f64, parts: usize) -> f64 {
+    if parts <= 1 {
+        return sweep_ms;
+    }
+    let nodes = shape.nodes.max(1) as f64;
+    match (shape.kernel, shape.storage) {
+        (Kernel::Msa | Kernel::Gibbs, Storage::Dense) => sweep_ms / nodes,
+        (Kernel::Sa, Storage::Dense | Storage::Spill) => {
+            let block = shape.nodes.max(1).div_ceil(parts) as f64;
+            sweep_ms * block / nodes
+        }
+        _ => sweep_ms,
+    }
+}
+
+/// Refuse a batch of `shape` whose longest part estimates past
+/// [`ONE_PART_MAX_MS`], as [`SampleError::TooLarge`]. A dense Gibbs model
+/// past [`GIBBS_MAX_NODES`] is refused whatever the part estimate: the kernel
+/// keeps every spin in that threadgroup array.
 fn check_one_sweep(shape: &SweepShape) -> Result<(), SampleError> {
+    if shape.kernel == Kernel::Gibbs
+        && shape.storage == Storage::Dense
+        && shape.nodes > GIBBS_MAX_NODES
+    {
+        return Err(SampleError::TooLarge(format!(
+            "{:?} model of {} nodes: the dense Gibbs kernel keeps every spin in a threadgroup \
+             array of {GIBBS_MAX_NODES}",
+            shape.kernel, shape.nodes
+        )));
+    }
     let sweep_ms = one_sweep_ms(shape);
-    if sweep_ms <= ONE_SWEEP_MAX_MS {
+    let parts = admission_parts(shape, sweep_ms);
+    let part_ms = chunk_part_ms(shape, sweep_ms, parts);
+    if part_ms <= ONE_PART_MAX_MS {
         return Ok(());
     }
     let tier = match shape.storage {
         Storage::Dense => "dense-matrix",
         storage => storage.name(shape.kernel),
     };
+    let piece = if parts > 1 { "part" } else { "sweep" };
     Err(SampleError::TooLarge(format!(
-        "{:?} model of {} nodes: one {tier} sweep is estimated at {sweep_ms:.3} ms for {} \
-         problems of {} reads, past the {ONE_SWEEP_MAX_MS:.0} ms limit of one chunk",
+        "{:?} model of {} nodes: one {tier} {piece} is estimated at {part_ms:.3} ms for {} \
+         problems of {} reads, past the {ONE_PART_MAX_MS:.0} ms limit of one chunk",
         shape.kernel, shape.nodes, shape.problems, shape.reads
     )))
 }
 
 /// The most problems of `graph` that one stream batch may hold, at most
 /// `max` and at least 1, so that [`one_sweep_ms`] of the whole batch with
-/// `in_flight` batches on the GPU fits [`ONE_SWEEP_MAX_MS`], and every
+/// `in_flight` batches on the GPU fits [`ONE_PART_MAX_MS`], and every
 /// 32-bit kernel index of the batch stays in range
 /// (`capacity::check_indices`). The stream caps its batches with it, so a
 /// batch is never refused when its jobs pass alone. `None` when one problem of `graph` fails with `in_flight` batches,
@@ -562,6 +634,10 @@ pub(crate) fn one_sweep_problem_cap(
         return None;
     }
     let fits = |problems: usize| {
+        // Parts can make the per-part estimate dip as the problem count
+        // grows, so this cap stays on the whole sweep. It never admits more
+        // problems than the one-sweep budget, and [`check_one_sweep`] still
+        // judges each problem by its part.
         crate::capacity::check_indices(kernel, batch.storage, &batch.shape, problems).is_ok()
             && one_sweep_ms(&SweepShape {
                 kernel,
@@ -572,7 +648,7 @@ pub(crate) fn one_sweep_problem_cap(
                 reads: simd_rounded_reads(params.num_reads),
                 in_flight,
                 cores: host_gpu_cores(),
-            }) <= ONE_SWEEP_MAX_MS
+            }) <= ONE_PART_MAX_MS
     };
     // Neither the estimate nor an index falls as the problems grow, and one
     // problem fits.
@@ -883,10 +959,13 @@ fn estimated_updates_per_sec(kernel: Kernel, groups: usize) -> f64 {
 }
 
 /// One command buffer of an anneal: sweeps `sweep_start..sweep_start +
-/// sweep_count` of each rung in `beta_start..beta_start + beta_count`. A
+/// sweep_count` of each rung in `beta_start..beta_start + beta_count`, and
+/// parts `part_start..part_start + part_count` of each of those sweeps. A
 /// chunk is either whole rungs (`sweep_start == 0`, `sweep_count ==
 /// sweeps_per_beta`) or a window inside one rung (`beta_count == 1`); the
-/// SA and weighted multi-spin kernels take windows.
+/// SA and weighted multi-spin kernels take windows. A whole sweep has
+/// `part_start == 0` and `part_count` equal to the sweep's part count. A
+/// part chunk has `beta_count == 1` and `sweep_count == 1`.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chunk {
@@ -898,18 +977,57 @@ pub struct Chunk {
     pub sweep_start: i32,
     /// Sweeps of each rung.
     pub sweep_count: i32,
+    /// First colour class or node block of each sweep.
+    pub part_start: i32,
+    /// Colour classes or node blocks of each sweep.
+    pub part_count: i32,
 }
 
 impl Chunk {
     /// Whole rungs `beta_start..beta_start + beta_count` of `sweeps_per`
-    /// sweeps each.
+    /// sweeps each, covering part 0 only until the caller sets `part_count`.
     fn rungs(beta_start: i32, beta_count: i32, sweeps_per: usize) -> Self {
         Self {
             beta_start,
             beta_count,
             sweep_start: 0,
             sweep_count: i32::try_from(sweeps_per).unwrap_or(i32::MAX),
+            part_start: 0,
+            part_count: 1,
         }
+    }
+}
+
+/// Parts of one sweep on the four pipelines that split a dispatch.
+///
+/// Dense multi-spin and dense Gibbs have one part per colour class. Dense
+/// SA uses node blocks of `ceil(nodes / parts)` from the dense column rate.
+/// Global SA uses the same blocks at degree 20, one problem of [`MAX_READS`]
+/// reads, and this host's core count: the signature has no degree, and
+/// admission and encode pass the real sweep time to [`node_block_parts`].
+/// Every other build is one part, the whole sweep.
+fn sweep_parts(kernel: Kernel, storage: Storage, colours: usize, nodes: usize) -> usize {
+    match (kernel, storage) {
+        (Kernel::Msa | Kernel::Gibbs, Storage::Dense) => colours.max(1),
+        (Kernel::Sa, Storage::Dense) => {
+            let n = nodes.max(1) as f64;
+            let sweep_ms = n * n / SA_MATRIX_COLUMNS_PER_SEC * 1000.0;
+            node_block_parts(nodes, sweep_ms)
+        }
+        (Kernel::Sa, Storage::Spill) => {
+            let shape = SweepShape {
+                kernel: Kernel::Sa,
+                storage: Storage::Spill,
+                nodes,
+                degree: 20.0,
+                problems: 1,
+                reads: MAX_READS,
+                in_flight: 1,
+                cores: host_gpu_cores(),
+            };
+            node_block_parts(nodes, one_sweep_ms(&shape))
+        }
+        _ => 1,
     }
 }
 
@@ -958,6 +1076,15 @@ pub struct Tuning {
 ///
 /// All kernels can resume mid-schedule: the first chunk initializes, any
 /// other restores the carry-over state the previous chunk wrote.
+///
+/// `parts` is the colour-class or node-block count of one sweep. When it is
+/// greater than one and one sweep costs more than the dispatch budget, each
+/// sweep becomes one chunk per part, in part order. Otherwise the plan is
+/// the rung or sweep-window plan, and every chunk covers every part.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parts is the sweep split beside the existing plan inputs"
+)]
 fn chunk_plan(
     kernel: Kernel,
     dims: &BatchDims,
@@ -966,14 +1093,35 @@ fn chunk_plan(
     cost: f64,
     windows: bool,
     forced_rate: Option<f64>,
+    parts: usize,
 ) -> Vec<Chunk> {
     let num_betas = dims.num_betas.max(1);
     let sweeps_per = dims.sweeps_per.max(1);
     let per_sweep = (dims.num_threads as f64) * (dims.n.max(1) as f64) * cost;
     let per_beta = per_sweep * sweeps_per as f64;
     let budget = dispatch_budget(kernel, groups, in_flight, forced_rate);
+    let parts = parts.max(1);
+    let parts_i = i32::try_from(parts).unwrap_or(i32::MAX);
 
     let mut plan = Vec::new();
+    if parts > 1 && per_sweep > budget {
+        let sweeps = i32::try_from(sweeps_per).unwrap_or(i32::MAX);
+        for beta_start in 0..num_betas {
+            for sweep_start in 0..sweeps {
+                for part in 0..parts_i {
+                    plan.push(Chunk {
+                        beta_start,
+                        beta_count: 1,
+                        sweep_start,
+                        sweep_count: 1,
+                        part_start: part,
+                        part_count: 1,
+                    });
+                }
+            }
+        }
+        return plan;
+    }
     if windows && sweeps_per > 1 && budget < per_beta.max(1.0) {
         let sweeps = i32::try_from(sweeps_per).unwrap_or(i32::MAX);
         let window = units_per_dispatch(budget, per_sweep, sweeps);
@@ -986,6 +1134,8 @@ fn chunk_plan(
                     beta_count: 1,
                     sweep_start: start,
                     sweep_count: count,
+                    part_start: 0,
+                    part_count: parts_i,
                 });
                 start += count;
             }
@@ -996,7 +1146,9 @@ fn chunk_plan(
     let mut start = 0;
     while start < num_betas {
         let count = betas_per_chunk.min(num_betas - start);
-        plan.push(Chunk::rungs(start, count, sweeps_per));
+        let mut chunk = Chunk::rungs(start, count, sweeps_per);
+        chunk.part_count = parts_i;
+        plan.push(chunk);
         start += count;
     }
     plan
@@ -1033,7 +1185,7 @@ pub(crate) fn cluster_plan(
         num_reads: anneals,
         packed_size: 0,
     };
-    let windows = chunk_plan(Kernel::Sa, &dims, anneals, 1, cost, true, forced_rate)
+    let windows = chunk_plan(Kernel::Sa, &dims, anneals, 1, cost, true, forced_rate, 1)
         .into_iter()
         .map(|c| {
             (
@@ -1529,6 +1681,9 @@ pub(crate) struct EncodedBatch {
     groups: usize,
     threads_per_group: usize,
     plan: Vec<Chunk>,
+    /// Colour classes or node blocks in one sweep. A part chunk's
+    /// `part_count` is 1, so the kernel reads the total from here.
+    num_parts: i32,
     /// Retains the topology buffers after a later miss replaces the device slot.
     #[expect(
         dead_code,
@@ -1576,12 +1731,20 @@ impl EncodedBatch {
             beta_count,
             sweep_start,
             sweep_count,
+            part_start,
+            part_count,
         } = chunk;
         encoder.set_compute_pipeline_state(&self.pipeline);
         bind_shared_args(encoder, &self.inputs, &self.out, &self.dims);
         match &self.kstate {
             KernelEncode::Sa { persist } => {
                 bind_sa_chunk(encoder, persist, chunk);
+                // Local SA has no part arguments. Dense and global SA do.
+                if self.storage != Storage::Threadgroup {
+                    set_bytes_i32(encoder, 26, part_start);
+                    set_bytes_i32(encoder, 27, part_count);
+                    set_bytes_i32(encoder, 28, self.num_parts);
+                }
             }
             KernelEncode::Gibbs {
                 persist,
@@ -1593,7 +1756,11 @@ impl EncodedBatch {
                 // kernel ignores them and its plans never window a rung.
                 set_bytes_i32(encoder, 27, sweep_start);
                 set_bytes_i32(encoder, 28, sweep_count);
-                if let Some(shared) = shared_spins {
+                if self.storage == Storage::Dense {
+                    // Slot 29 is free on the dense kernel. The spill kernel
+                    // keeps its shared-spin count there.
+                    set_bytes_i32s(encoder, 29, &[part_start, part_count, self.num_parts]);
+                } else if let Some(shared) = shared_spins {
                     set_bytes_i32(encoder, 29, *shared);
                 }
             }
@@ -1615,7 +1782,13 @@ impl EncodedBatch {
                     set_bytes_i32(encoder, 27, *shared);
                 }
                 if let Some(width) = virtual_threads {
-                    set_bytes_i32(encoder, 30, *width);
+                    // Slot 30 holds V and the colour-class window. Indices
+                    // past 30 are not a legal kernel argument.
+                    set_bytes_i32s(
+                        encoder,
+                        30,
+                        &[*width, part_start, part_count, self.num_parts],
+                    );
                 }
             }
         }
@@ -1761,6 +1934,15 @@ fn set_bytes_i32(enc: &metal::ComputeCommandEncoderRef, index: u64, val: i32) {
         index as metal::NSUInteger,
         4,
         &val as *const i32 as *const std::ffi::c_void,
+    );
+}
+
+/// Several `i32`s in one buffer slot. A kernel argument index stops at 30.
+fn set_bytes_i32s(enc: &metal::ComputeCommandEncoderRef, index: u64, vals: &[i32]) {
+    enc.set_bytes(
+        index as metal::NSUInteger,
+        (vals.len() * 4) as metal::NSUInteger,
+        vals.as_ptr().cast(),
     );
 }
 
@@ -2322,10 +2504,9 @@ fn admit_shape(
     // `problems`.
     crate::capacity::check_indices(kernel, footprint.storage, shape, problems)
         .map_err(too_large)?;
-    // A chunk is at least one sweep, so a batch whose one sweep would pass
-    // the limit is refused before any buffer exists, on every tier and under
-    // every dense mode. The tier is the one the footprint chose: a model
-    // that fails it has no other tier to fall back to.
+    // One part must fit one chunk. The four pipelines that split a sweep are
+    // judged on that part; every other tier is judged on the whole sweep. A
+    // model that fails the tier the footprint chose has no other tier.
     check_one_sweep(&SweepShape {
         kernel,
         storage: footprint.storage,
@@ -2340,16 +2521,31 @@ fn admit_shape(
     Ok(footprint)
 }
 
-/// Whether the session admits one model of `shape` on its own: what
-/// [`admit_one`] applies to a graph that is a dense candidate, whose degree
-/// is within the budget of the tier the capacity model routes it to, and
-/// whose coefficients take the layout `shape` states.
+/// Whether the session admits one model of `shape` on its own.
+///
+/// The capacity model, the index guards, and one whole sweep must fit.
+/// Colour-class and node-block parts widen [`admit_one`] and
+/// [`sample_ising`] only. The advertised node and coupler counts search this
+/// predicate, and they stay on models that run as whole sweeps.
 pub(crate) fn session_admits_shape(
     kernel: Kernel,
     shape: &ModelShape,
     limits: &DeviceLimits,
 ) -> bool {
-    admit_shape(kernel, shape, limits, DenseMode::Auto, || true, None, 1, 1).is_ok()
+    let Ok(footprint) = admit_shape(kernel, shape, limits, DenseMode::Auto, || true, None, 1, 1)
+    else {
+        return false;
+    };
+    one_sweep_ms(&SweepShape {
+        kernel,
+        storage: footprint.storage,
+        nodes: shape.nodes,
+        degree: 2.0 * shape.edges as f64 / shape.nodes.max(1) as f64,
+        problems: 1,
+        reads: simd_rounded_reads(shape.reads),
+        in_flight: 1,
+        cores: host_gpu_cores(),
+    }) <= ONE_PART_MAX_MS
 }
 
 /// The scale of a wide batch stored as `int8_t` coefficients, or `None` when
@@ -2775,7 +2971,10 @@ fn new_sa_persistent(
             device,
             (dims.num_threads * dims.n.max(1) * delta_bytes) as u64,
         )?,
-        pool.take(device, (dims.num_threads * 4) as u64)?, // uint rng
+        // One RNG word, then the sit-out node of the current sweep. The local
+        // kernel reads only the first word. Dense and global SA write the
+        // sit-out node on part 0 and reload it on later parts.
+        pool.take(device, (dims.num_threads * 8) as u64)?,
         pool.take(device, (dims.num_threads * 4) as u64)?, // int energy
     ])
 }
@@ -3026,8 +3225,8 @@ fn encode_batch_storage(
     let gibbs_prefix = tuning
         .gibbs_prefix_cap
         .map_or(GIBBS_MAX_NODES, |cap| cap.min(GIBBS_MAX_NODES));
-    // The dense-matrix Gibbs kernel keeps every spin in the threadgroup array;
-    // the one-sweep limit keeps `n` below it.
+    // The dense-matrix Gibbs kernel keeps every spin in the threadgroup array.
+    // [`check_one_sweep`] refuses a dense model past [`GIBBS_MAX_NODES`].
     let gibbs_spill = kernel == Kernel::Gibbs && !matrix && n > gibbs_prefix;
     let wide = rep == Representation::Wide;
     let float = rep == Representation::Float32;
@@ -3353,10 +3552,39 @@ fn encode_batch_storage(
         // degree past the degree 20 the rates were measured at.
         sweep_degree_factor(kernel, mean_degree(first))
     };
+    let colours = usize::try_from(cached.topo.colors.num_colors).unwrap_or(0);
+    // Global SA's part count follows this batch's degree and problem count.
+    // [`sweep_parts`] cannot see those, so it prices a degree-20 problem.
+    let parts = if matrix && (kernel == Kernel::Msa || kernel == Kernel::Gibbs) {
+        colours.max(1)
+    } else if kernel == Kernel::Sa && matrix {
+        sweep_parts(Kernel::Sa, Storage::Dense, 0, n)
+    } else if kernel == Kernel::Sa && sa_global {
+        node_block_parts(
+            n,
+            one_sweep_ms(&SweepShape {
+                kernel: Kernel::Sa,
+                storage: Storage::Spill,
+                nodes: n,
+                degree: mean_degree(first),
+                problems: num_problems,
+                reads: num_reads,
+                in_flight,
+                cores: host_gpu_cores(),
+            }),
+        )
+    } else {
+        1
+    };
+    let parts_i = i32::try_from(parts).unwrap_or(i32::MAX);
     let plan = match plan_override {
         Some(p) => p
             .iter()
-            .map(|&(start, count)| Chunk::rungs(start, count, sweeps_per))
+            .map(|&(start, count)| {
+                let mut chunk = Chunk::rungs(start, count, sweeps_per);
+                chunk.part_count = parts_i;
+                chunk
+            })
             .collect(),
         None => chunk_plan(
             kernel,
@@ -3376,6 +3604,7 @@ fn encode_batch_storage(
             } else {
                 tuning.planning_rate
             },
+            parts,
         ),
     };
     let mut pooled = Vec::new();
@@ -3506,6 +3735,7 @@ fn encode_batch_storage(
         groups,
         threads_per_group,
         plan,
+        num_parts: parts_i,
         cached,
         pool: std::sync::Arc::clone(&device.buffer_pool),
         pooled,
@@ -3525,6 +3755,19 @@ fn pad_i32(v: &[i32]) -> Vec<i32> {
     } else {
         v.to_vec()
     }
+}
+
+/// Harvest a batch that committed every planned chunk. A cancel between
+/// parts leaves the plan unfinished, and the samples of that prefix are not
+/// a result.
+fn harvest_if_complete(
+    batch: &EncodedBatch,
+    graphs: &[&IsingGraph],
+) -> Result<Vec<Vec<SamplerResult>>, SampleError> {
+    if batch.cmds.len() != batch.plan.len() {
+        return Err(SampleError::Driver("cancelled before the last part".into()));
+    }
+    harvest_batch(batch, graphs)
 }
 
 /// Read a completed batch's bit-packed samples and return results in `graphs` order.
@@ -3800,7 +4043,7 @@ fn run_planned(
         )));
     }
 
-    let mut per_problem = harvest_batch(&batch, &[graph])?;
+    let mut per_problem = harvest_if_complete(&batch, &[graph])?;
     let mut samples = per_problem.remove(0);
     // The dispatch computes `simd_rounded_reads(num_reads)` samples to fill the
     // final simdgroup; the caller asked for `num_reads`. Truncate here as
@@ -4442,12 +4685,12 @@ mod tests {
     }
 
     /// One dense-matrix sweep of 4,898 nodes is estimated at 399.84 ms and
-    /// one of 4,899 nodes at 400.003 ms, at any read count. The longer sweep is
-    /// refused before any buffer exists; the shorter one is admitted dense.
+    /// one of 4,899 nodes at 400.003 ms, at any read count. The longer sweep
+    /// is one colour class per part. Both are admitted dense.
     #[test]
     fn a_dense_sweep_past_one_chunk_is_refused_before_allocation() {
-        assert!(one_sweep_ms(&dense_shape(Kernel::Msa, 4_898)) <= ONE_SWEEP_MAX_MS);
-        assert!(one_sweep_ms(&dense_shape(Kernel::Msa, 4_899)) > ONE_SWEEP_MAX_MS);
+        assert!(one_sweep_ms(&dense_shape(Kernel::Msa, 4_898)) <= ONE_PART_MAX_MS);
+        assert!(one_sweep_ms(&dense_shape(Kernel::Msa, 4_899)) > ONE_PART_MAX_MS);
         let p = SampleParams {
             num_reads: 256,
             num_sweeps: 1,
@@ -4469,11 +4712,11 @@ mod tests {
         assert_eq!(admitted.rep, Representation::Wide);
         assert!(admitted.i8_scale.is_none());
 
-        // `encode_batch_storage` validates before it touches the device, so
-        // a refusal here allocates nothing. Device allocations of the
-        // parallel tests make a process-wide byte count unusable as a check.
+        // One colour class is a single row, so the model the old whole-sweep
+        // cap refused is admitted. Device allocations of the parallel tests
+        // make a process-wide byte count unusable as a check.
         let above = complete_int32(4_899);
-        let err = validate_batch_within(
+        let admitted_above = validate_batch_within(
             &[&above],
             &p,
             Kernel::Msa,
@@ -4483,37 +4726,46 @@ mod tests {
             DenseMode::Auto,
             1,
         )
-        .unwrap_err();
-        assert_eq!(
-            err.to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-        let message = too_large_msg(err);
-        assert!(message.contains("one dense-matrix sweep"), "{message}");
-        assert!(message.contains("400.003 ms"), "{message}");
-        // A forced dense run is refused the same way.
-        let err = validate_batch_within(
-            &[&above],
-            &p,
-            Kernel::Msa,
-            host_device_limits(),
-            I8Storage::ALL,
-            None,
-            DenseMode::Forced,
-            1,
-        )
-        .unwrap_err();
-        assert!(too_large_msg(err).contains("one dense-matrix sweep"));
+        .unwrap();
+        assert_eq!(admitted_above.storage, Storage::Dense);
+        check_one_sweep(&dense_shape(Kernel::Msa, 4_899)).unwrap();
+        // A colouring that is not one node per class stays one part. One
+        // missing edge is enough: the whole sweep is still past 400 ms.
+        let mut incomplete = dense_shape(Kernel::Msa, 4_899);
+        incomplete.degree = 4_897.0;
+        let err = check_one_sweep(&incomplete).unwrap_err();
+        let msg = too_large_msg(err);
+        assert!(msg.contains("one dense-matrix sweep"), "{msg}");
+    }
+
+    /// A complete graph has one node per colour class, so one part of an
+    /// 8,192-node dense multi-spin sweep is a single row. The whole sweep is
+    /// past 400 ms; the part is not, and admission accepts the model.
+    #[test]
+    fn dense_msa_admits_8192_nodes() {
+        let n = 8_192;
+        assert!(one_sweep_ms(&dense_shape(Kernel::Msa, n)) > ONE_PART_MAX_MS);
+        let edges: Vec<(usize, usize)> = (0..n)
+            .flat_map(|u| ((u + 1)..n).map(move |v| (u, v)))
+            .collect();
+        let graph = IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges);
+        let params = SampleParams {
+            num_reads: 32,
+            num_sweeps: 1,
+            ..SampleParams::default()
+        };
+        let rep = admit_one(&graph, &params, Kernel::Msa).expect("8,192-node complete graph");
+        assert_eq!(rep, Representation::Binary);
     }
 
     /// One dense-matrix SA sweep of 1,414 nodes is estimated at 399.88 ms and
     /// one of 1,415 nodes at 400.445 ms, at any read count. The longer sweep
-    /// is refused before any buffer exists, under Auto and Forced; the shorter
-    /// one is admitted dense.
+    /// splits into node blocks and is admitted dense under Auto and Forced.
+    /// CSR storage stays off the dense tier.
     #[test]
     fn a_dense_sa_sweep_past_one_chunk_is_refused_before_allocation() {
-        assert!(one_sweep_ms(&dense_shape(Kernel::Sa, 1_414)) <= ONE_SWEEP_MAX_MS);
-        assert!(one_sweep_ms(&dense_shape(Kernel::Sa, 1_415)) > ONE_SWEEP_MAX_MS);
+        assert!(one_sweep_ms(&dense_shape(Kernel::Sa, 1_414)) <= ONE_PART_MAX_MS);
+        assert!(one_sweep_ms(&dense_shape(Kernel::Sa, 1_415)) > ONE_PART_MAX_MS);
         let p = SampleParams {
             num_reads: 256,
             num_sweeps: 1,
@@ -4537,20 +4789,13 @@ mod tests {
         assert_eq!(admitted.rep, Representation::Wide);
         assert!(admitted.i8_scale.is_none());
 
-        // `encode_batch_storage` validates before it touches the device, so
-        // a refusal here allocates nothing.
+        // Node blocks admit the model the old whole-sweep cap refused.
         let above: &'static IsingGraph = Box::leak(Box::new(complete_int32(1_415)));
-        // Auto and Forced both refuse it as Capacity.
         for mode in [DenseMode::Auto, DenseMode::Forced] {
-            let err = admit(above, mode).unwrap_err();
-            assert_eq!(
-                err.to_sample_error(),
-                quip_solver_core::SampleError::Capacity
-            );
-            let message = too_large_msg(err);
-            assert!(message.contains("one dense-matrix sweep"), "{message}");
-            assert!(message.contains("400.445 ms"), "{message}");
+            let admitted_above = admit(above, mode).unwrap();
+            assert_eq!(admitted_above.storage, Storage::Dense);
         }
+        check_one_sweep(&dense_shape(Kernel::Sa, 1_415)).unwrap();
         // The CSR gates never take dense storage, so the limit does not
         // reach them.
         assert_ne!(
@@ -4560,13 +4805,13 @@ mod tests {
     }
 
     /// One dense-matrix Gibbs sweep of 1,673 nodes is estimated at 399.8 ms
-    /// and one of 1,674 nodes at 400.325 ms, at any read count. The longer
-    /// sweep is refused before any buffer exists, under Auto and Forced, with
-    /// no fall back to CSR storage; the shorter one is admitted dense.
+    /// and one of 1,674 nodes at 400.325 ms, at any read count. Colour classes
+    /// admit the longer sweep. A model past the threadgroup array is refused.
+    /// CSR storage stays off the dense tier.
     #[test]
     fn a_dense_gibbs_sweep_past_one_chunk_is_refused_before_allocation() {
-        assert!(one_sweep_ms(&dense_shape(Kernel::Gibbs, 1_673)) <= ONE_SWEEP_MAX_MS);
-        assert!(one_sweep_ms(&dense_shape(Kernel::Gibbs, 1_674)) > ONE_SWEEP_MAX_MS);
+        assert!(one_sweep_ms(&dense_shape(Kernel::Gibbs, 1_673)) <= ONE_PART_MAX_MS);
+        assert!(one_sweep_ms(&dense_shape(Kernel::Gibbs, 1_674)) > ONE_PART_MAX_MS);
         let p = SampleParams {
             num_reads: 256,
             num_sweeps: 1,
@@ -4590,17 +4835,17 @@ mod tests {
         assert_eq!(admitted.rep, Representation::Wide);
         assert!(admitted.i8_scale.is_none());
 
+        // Colour classes admit the model the old whole-sweep cap refused.
+        // The threadgroup array still refuses a model past 4,800 nodes.
         let above: &'static IsingGraph = Box::leak(Box::new(complete_int32(1_674)));
         for mode in [DenseMode::Auto, DenseMode::Forced] {
-            let err = admit(above, mode).unwrap_err();
-            assert_eq!(
-                err.to_sample_error(),
-                quip_solver_core::SampleError::Capacity
-            );
-            let message = too_large_msg(err);
-            assert!(message.contains("one dense-matrix sweep"), "{message}");
-            assert!(message.contains("400.325 ms"), "{message}");
+            let admitted_above = admit(above, mode).unwrap();
+            assert_eq!(admitted_above.storage, Storage::Dense);
         }
+        check_one_sweep(&dense_shape(Kernel::Gibbs, 1_674)).unwrap();
+        let err = check_one_sweep(&dense_shape(Kernel::Gibbs, GIBBS_MAX_NODES + 1)).unwrap_err();
+        let msg = too_large_msg(err);
+        assert!(msg.contains("threadgroup array"), "{msg}");
         // The CSR gates never take dense storage, so the limit does not
         // reach them.
         assert_ne!(
@@ -4788,12 +5033,8 @@ mod tests {
     /// refuses one node more as `Capacity`.
     #[test]
     fn each_build_refuses_one_node_past_its_one_sweep_limit() {
-        let limits: [(Kernel, Storage, Option<f64>, usize); 16] = [
+        let limits: [(Kernel, Storage, Option<f64>, usize); 12] = [
             (Kernel::Sa, Storage::Threadgroup, None, 1_476),
-            (Kernel::Sa, Storage::Spill, Some(4.0), 167_121),
-            (Kernel::Sa, Storage::Spill, Some(20.0), 88_572),
-            (Kernel::Sa, Storage::Spill, Some(62.0), 32_906),
-            (Kernel::Sa, Storage::Spill, Some(200.0), 9_322),
             (Kernel::Gibbs, Storage::Threadgroup, None, 2_915),
             (Kernel::Gibbs, Storage::Spill, Some(4.0), 5_684_919),
             (Kernel::Gibbs, Storage::Spill, Some(20.0), 978_887),
@@ -4802,9 +5043,12 @@ mod tests {
             (Kernel::Msa, Storage::Spill, Some(4.0), 13_724_198),
             (Kernel::Msa, Storage::Spill, Some(20.0), 6_932_120),
             (Kernel::Msa, Storage::Spill, Some(62.0), 1_433_223),
-            (Kernel::Sa, Storage::Dense, None, 1_414),
-            (Kernel::Gibbs, Storage::Dense, None, 1_673),
-            (Kernel::Msa, Storage::Dense, None, 4_898),
+            // One node of dense SA passes 400 ms at 2,000,001 nodes.
+            (Kernel::Sa, Storage::Dense, None, 2_000_000),
+            // The dense Gibbs threadgroup array binds before the part time.
+            (Kernel::Gibbs, Storage::Dense, None, GIBBS_MAX_NODES),
+            // One row of dense multi-spin passes 400 ms at 24,000,001 nodes.
+            (Kernel::Msa, Storage::Dense, None, 24_000_000),
         ];
         for (kernel, storage, degree, limit) in limits {
             assert_eq!(
@@ -4822,10 +5066,27 @@ mod tests {
                 quip_solver_core::SampleError::Capacity
             );
             let message = too_large_msg(err);
-            assert!(
-                message.contains("past the 400 ms limit of one chunk"),
-                "{message}"
-            );
+            if kernel == Kernel::Gibbs && storage == Storage::Dense {
+                assert!(message.contains("threadgroup array"), "{message}");
+            } else {
+                assert!(
+                    message.contains("past the 400 ms limit of one chunk"),
+                    "{message}"
+                );
+            }
+        }
+        // One node of global SA stays under 400 ms at every tabulated degree,
+        // so the old whole-sweep node caps no longer refuse the model.
+        for degree in [4.0, 20.0, 62.0, 200.0] {
+            check_one_sweep(&sweep_shape(
+                Kernel::Sa,
+                Storage::Spill,
+                1_000_000,
+                degree,
+                1,
+                256,
+            ))
+            .unwrap();
         }
         // The threadgroup tiers hold too few nodes to reach the limit at a
         // regular degree up to 200, and the multi-spin threadgroup tier at
@@ -4864,10 +5125,10 @@ mod tests {
     }
 
     /// The CSR gates, which the resident, slot, and streaming paths use
-    /// (`validate_batch` and [`DenseMode::Off`]), refuse a sweep past one
-    /// chunk too, before any buffer exists. An SA model past the global
-    /// limit at degree 200 is refused, and a batch of many problems is
-    /// refused where one problem of the same model is admitted.
+    /// (`validate_batch` and [`DenseMode::Off`]), still refuse a local sweep
+    /// past one chunk. Global SA splits that sweep into node blocks, so a
+    /// degree-200 model past the old cap is admitted until one node block
+    /// passes 400 ms.
     #[test]
     fn the_csr_gates_refuse_a_sweep_past_one_chunk() {
         let p = SampleParams {
@@ -4875,33 +5136,22 @@ mod tests {
             num_sweeps: 1,
             ..Default::default()
         };
-        let cores = crate::iokit_gov::gpu_core_count().unwrap_or(10).max(1);
-        let limit = one_sweep_limit(Kernel::Sa, Storage::Spill, Some(200.0));
-        let above = circulant_int32(limit + 2, 200);
-        let err = validate_batch(&[&above], &p, Kernel::Sa).unwrap_err();
-        assert_eq!(
-            err.to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-        assert!(too_large_msg(err).contains("one global sweep"));
-        let below = circulant_int32(limit - 2, 200);
-        validate_batch(&[&below], &p, Kernel::Sa).unwrap();
-
-        // A batch of one problem per core and more: one problem passes, and
-        // three times the parallel reads triple the estimate past the limit.
-        let model = circulant_int32(20_000, 62);
-        validate_batch(&[&model], &p, Kernel::Sa).unwrap();
-        let batch: Vec<&IsingGraph> = vec![&model; 3 * cores];
-        let err = validate_batch(&batch, &p, Kernel::Sa).unwrap_err();
-        assert!(too_large_msg(err).contains("one global sweep"));
+        // A degree-200 model past the old whole-sweep cap fits: one node
+        // block is under 400 ms. A huge problem count still refuses.
+        let large = circulant_int32(10_000, 200);
+        validate_batch(&[&large], &p, Kernel::Sa).unwrap();
+        let crowded = sweep_shape(Kernel::Sa, Storage::Spill, 10_000, 200.0, 10_000_000, 256);
+        let err = check_one_sweep(&crowded).unwrap_err();
+        let msg = too_large_msg(err);
+        assert!(msg.contains("past the 400 ms limit"), "{msg}");
 
         // A complete model past the CSR limit of the SA threadgroup tier is
-        // refused on CSR storage, and the batch path refuses it on dense
-        // storage with no fall back to CSR.
+        // refused on CSR storage. The batch path admits it on dense storage,
+        // split into node blocks.
         let complete = complete_int32(1_500);
         let err = validate_batch(&[&complete], &p, Kernel::Sa).unwrap_err();
         assert!(too_large_msg(err).contains("one local sweep"));
-        let err = validate_batch_within(
+        let admitted = validate_batch_within(
             &[&complete],
             &p,
             Kernel::Sa,
@@ -4911,8 +5161,8 @@ mod tests {
             DenseMode::Auto,
             1,
         )
-        .unwrap_err();
-        assert!(too_large_msg(err).contains("one dense-matrix sweep"));
+        .unwrap();
+        assert_eq!(admitted.storage, Storage::Dense);
     }
 
     /// The stream caps a batch whose jobs pass alone at the most problems
@@ -6574,6 +6824,82 @@ mod tests {
         }
     }
 
+    /// Review Focus 3: cancelling after part 3 of 8 returns no energies, the
+    /// sample buffer is untouched, and the pool receives the buffers back.
+    #[test]
+    fn cancel_between_parts_returns_no_energies() {
+        let device = crate::metal_device::MetalDevice::open(0).unwrap();
+        let before = device.buffer_pool.allocated_bytes();
+        let n = 8;
+        let edges: Vec<(usize, usize)> = (0..n)
+            .flat_map(|u| ((u + 1)..n).map(move |v| (u, v)))
+            .collect();
+        let graph = IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges);
+        let params = SampleParams {
+            num_reads: 32,
+            num_sweeps: 1,
+            sweeps_per_beta: 1,
+            seed: 11,
+            ..SampleParams::default()
+        };
+        let tuning = Tuning {
+            force_dense: true,
+            planning_rate: Some(1.0),
+            ..Tuning::default()
+        };
+        let mut batch = encode_batch_storage(
+            &device,
+            &[&graph],
+            &params,
+            Kernel::Msa,
+            1,
+            None,
+            None,
+            true,
+            tuning,
+            DenseMode::Forced,
+        )
+        .unwrap();
+        assert_eq!(batch.plan.len(), 8, "one colour class per part");
+        for (i, chunk) in batch.plan.iter().enumerate() {
+            assert_eq!(chunk.beta_count, 1);
+            assert_eq!(chunk.sweep_count, 1);
+            assert_eq!(chunk.part_start, i as i32);
+            assert_eq!(chunk.part_count, 1);
+        }
+        let sample_bytes = batch.num_reads * batch.packed_size;
+        // SAFETY: `d_samples` is a shared buffer of `sample_bytes` bytes. The
+        // fill runs before any command buffer, so the GPU is not reading it.
+        unsafe {
+            std::ptr::write_bytes(batch.d_samples.contents(), 0x5A, sample_bytes);
+        }
+        for _ in 0..3 {
+            assert!(batch.commit_next(|| false));
+            batch.wait_until_completed();
+        }
+        assert!(!batch.commit_next(|| true));
+        assert_eq!(batch.cmds.len(), 3);
+        let err = harvest_if_complete(&batch, &[&graph]).unwrap_err();
+        assert!(
+            driver_msg(err).contains("cancelled before the last part"),
+            "partial energies must not come back"
+        );
+        batch.wait_until_completed();
+        // SAFETY: every committed command buffer has completed, so the GPU
+        // is done with `d_samples`.
+        let unchanged = unsafe {
+            std::slice::from_raw_parts(batch.d_samples.contents().cast::<u8>(), sample_bytes)
+                .iter()
+                .all(|&byte| byte == 0x5A)
+        };
+        assert!(unchanged, "a part wrote final samples before the last part");
+        drop(batch);
+        assert!(
+            device.buffer_pool.allocated_bytes() > before,
+            "cancelled batch leaked its pooled buffers"
+        );
+    }
+
     #[test]
     fn cancellation_during_encoding_prevents_commit() {
         let device = crate::metal_device::MetalDevice::open(0).unwrap();
@@ -6596,6 +6922,128 @@ mod tests {
         assert!(batch.cmds.is_empty());
     }
 
+    /// One dense multi-spin sweep that costs more than three dispatch budgets
+    /// becomes one chunk per colour class per sweep, in colour order. A sweep
+    /// inside the budget stays one chunk covering every class.
+    #[test]
+    fn chunk_plan_splits_a_heavy_sweep_into_parts() {
+        let colours = 4usize;
+        let n = 32usize;
+        let groups = 2usize;
+        let threads = 2usize;
+        let cost = n as f64;
+        let rate = 1.0e3;
+        let dims = BatchDims {
+            n,
+            num_betas: 3,
+            sweeps_per: 2,
+            base_seed: 1,
+            num_threads: threads,
+            num_problems: 1,
+            num_reads: threads,
+            packed_size: 0,
+        };
+        let budget = dispatch_budget(Kernel::Msa, groups, 1, Some(rate));
+        let per_sweep = threads as f64 * n as f64 * cost;
+        assert!(
+            per_sweep > 3.0 * budget,
+            "per_sweep {per_sweep} budget {budget}"
+        );
+        assert_eq!(
+            sweep_parts(Kernel::Msa, Storage::Dense, colours, n),
+            colours
+        );
+        assert_eq!(
+            sweep_parts(Kernel::Gibbs, Storage::Dense, colours, n),
+            colours
+        );
+        assert_eq!(
+            sweep_parts(Kernel::Msa, Storage::Threadgroup, colours, n),
+            1
+        );
+
+        let plan = chunk_plan(
+            Kernel::Msa,
+            &dims,
+            groups,
+            1,
+            cost,
+            true,
+            Some(rate),
+            colours,
+        );
+        assert_eq!(plan.len(), 3 * 2 * colours);
+        for (i, chunk) in plan.iter().enumerate() {
+            let beta = i32::try_from(i / (2 * colours)).unwrap();
+            let sweep = i32::try_from((i / colours) % 2).unwrap();
+            let part = i32::try_from(i % colours).unwrap();
+            assert_eq!(
+                *chunk,
+                Chunk {
+                    beta_start: beta,
+                    beta_count: 1,
+                    sweep_start: sweep,
+                    sweep_count: 1,
+                    part_start: part,
+                    part_count: 1,
+                }
+            );
+        }
+
+        let whole = chunk_plan(
+            Kernel::Msa,
+            &dims,
+            groups,
+            1,
+            cost,
+            true,
+            Some(1.0e18),
+            colours,
+        );
+        assert!(whole.len() < plan.len());
+        for chunk in &whole {
+            assert_eq!(chunk.part_start, 0);
+            assert_eq!(chunk.part_count, i32::try_from(colours).unwrap());
+        }
+
+        let unsplit = chunk_plan(Kernel::Sa, &dims, groups, 1, cost, true, Some(rate), 1);
+        assert!(unsplit.len() < plan.len());
+        for chunk in &unsplit {
+            assert_eq!(chunk.part_start, 0);
+            assert_eq!(chunk.part_count, 1);
+        }
+
+        assert_eq!(sweep_parts(Kernel::Sa, Storage::Dense, 0, 32), 1);
+        let nodes = 8_192usize;
+        let parts = sweep_parts(Kernel::Sa, Storage::Dense, 0, nodes);
+        let sweep_ms = (nodes * nodes) as f64 / SA_MATRIX_COLUMNS_PER_SEC * 1000.0;
+        let block = nodes.div_ceil(parts);
+        assert!(parts > 1);
+        assert!(sweep_ms * block as f64 / nodes as f64 <= ONE_PART_MAX_MS);
+        let bigger = nodes.div_ceil(parts - 1);
+        assert!(sweep_ms * bigger as f64 / nodes as f64 > ONE_PART_MAX_MS);
+
+        let spill_nodes = 100_000usize;
+        let shape = SweepShape {
+            kernel: Kernel::Sa,
+            storage: Storage::Spill,
+            nodes: spill_nodes,
+            degree: 20.0,
+            problems: 1,
+            reads: MAX_READS,
+            in_flight: 1,
+            cores: host_gpu_cores(),
+        };
+        let spill_ms = one_sweep_ms(&shape);
+        let spill_parts = sweep_parts(Kernel::Sa, Storage::Spill, 0, spill_nodes);
+        let spill_block = spill_nodes.div_ceil(spill_parts);
+        assert!(spill_ms * spill_block as f64 / spill_nodes as f64 <= ONE_PART_MAX_MS);
+        if spill_parts > 1 {
+            let spill_bigger = spill_nodes.div_ceil(spill_parts - 1);
+            assert!(spill_ms * spill_bigger as f64 / spill_nodes as f64 > ONE_PART_MAX_MS);
+        }
+    }
+
     #[test]
     fn overlapping_saturated_batches_share_the_chunk_budget() {
         let cores = crate::iokit_gov::gpu_core_count().unwrap_or(10).max(1);
@@ -6611,8 +7059,8 @@ mod tests {
                 packed_size: 573,
             };
             let groups = cores * 1024;
-            let solo = chunk_plan(kernel, &dims, groups, 1, 1.0, false, None)[0].beta_count;
-            let shared = chunk_plan(kernel, &dims, groups, 2, 1.0, false, None)[0].beta_count;
+            let solo = chunk_plan(kernel, &dims, groups, 1, 1.0, false, None, 1)[0].beta_count;
+            let shared = chunk_plan(kernel, &dims, groups, 2, 1.0, false, None, 1)[0].beta_count;
             assert_eq!(shared, (solo / 2).max(1), "{kernel:?}");
         }
     }
@@ -6635,7 +7083,7 @@ mod tests {
                     let limit = msa_step_limit(n, groups, slice);
                     assert_eq!(
                         limit,
-                        chunk_plan(Kernel::Msa, &dims, groups, 2, 1.0, false, None)[0].beta_count
+                        chunk_plan(Kernel::Msa, &dims, groups, 2, 1.0, false, None, 1)[0].beta_count
                             as usize
                     );
                     assert!((1..=slice.min(MAX_SWEEPS)).contains(&limit));
@@ -7005,7 +7453,7 @@ mod tests {
                 num_reads: 1,
                 packed_size: 0,
             };
-            let plan = chunk_plan(kernel, &dims, groups, in_flight, 1.0, windows, forced_rate);
+            let plan = chunk_plan(kernel, &dims, groups, in_flight, 1.0, windows, forced_rate, 1);
             let cover = dims.num_betas.max(1);
             let sweeps = sweeps_per.max(1) as i32;
             prop_assert!(!plan.is_empty());

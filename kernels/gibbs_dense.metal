@@ -35,10 +35,10 @@
 //   with a model whose fields round differently in another order.
 // - The heat-bath step, the spin initialisation, and the carry-over of spins
 //   and streams between chunks are the sparse kernel's.
-// The spins stay in the threadgroup array: the host admits a dense Gibbs model
-// only when one sweep fits a command buffer, which bounds N well below the
-// 4,800 spins of that array (`GIBBS_MATRIX_COLUMNS_PER_SEC` in
-// src/sampler.rs). The host scores every read, so no energy is kept on the
+// The spins stay in the threadgroup array of 4,800 entries. The host refuses
+// a dense model past that count even when one colour class fits a command
+// buffer (`GIBBS_MAX_NODES` in src/sampler.rs). The host scores every read,
+// so no energy is kept on the
 // device. The host binds heat-bath (update mode 0) for every Gibbs dispatch,
 // so this kernel has no Metropolis arm.
 
@@ -74,6 +74,14 @@ inline field_t matrix_field(
     }
     return h_eff;
 }
+
+// One slot: a kernel buffer index stops at 30, and 0..28 are already bound.
+// Slot 29 is the spill kernel's shared-spin count, which this kernel does not use.
+struct PartWindow {
+    int part_start;
+    int part_count;
+    int num_parts;
+};
 
 // The buffer slots of `block_gibbs_parallel`, with the matrix at buffer 2 and
 // the CSR slots left unread.
@@ -120,6 +128,7 @@ kernel void block_gibbs_matrix(
 
     constant int& sweep_start [[buffer(27)]],
     constant int& sweep_count [[buffer(28)]],
+    constant PartWindow& part [[buffer(29)]],              // colour-class window of this dispatch
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
@@ -148,10 +157,13 @@ kernel void block_gibbs_matrix(
     // Unpacked spins, one byte each. N stays below 4,800 (see above).
     threadgroup int8_t shared_state[4800];
 
+    int part_start = part.part_start;
+    int part_count = part.part_count;
+    int num_parts = part.num_parts;
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta);
 
     RngState rng_state;
-    if (beta_start == 0 && sweep_start == 0) {
+    if (beta_start == 0 && sweep_start == 0 && part_start == 0) {
         rng_state = seed_rng(
             (base_seed ? base_seed : 1u) ^ (sample_id * 2654435761u) ^ (thread_in_group * 2246822519u)
         );
@@ -186,7 +198,8 @@ kernel void block_gibbs_matrix(
 #endif
 
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
-            for (int color = 0; color < num_colors; color++) {
+            int color_end = min(part_start + part_count, num_colors);
+            for (int color = part_start; color < color_end; color++) {
                 int block_start = color_block_starts[color];
                 int block_count = color_block_counts[color];
 
@@ -231,6 +244,12 @@ kernel void block_gibbs_matrix(
         dst_state[var] = shared_state[var];
     }
 
+    // Final samples come only from the last part of the last sweep.
+    bool last = chunk_end >= num_betas && sweep_end >= sweeps_per_beta
+        && part_start + part_count >= num_parts;
+    if (!last) {
+        return;
+    }
     // Each thread packs whole bytes of the output: bit i of a byte is spin i,
     // set for -1.
     device int8_t* output = &final_samples[ulong(sample_id) * ulong(packed_size)];

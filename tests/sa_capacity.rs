@@ -268,11 +268,12 @@ fn complete(n: usize, path: Path) -> IsingGraph {
     IsingGraph::new(h, j, edges)
 }
 
-/// The worst admitted high-degree CSR shapes of SA, one problem of 256
-/// reads: the global build at degree 200 at its one-sweep limit of 9,322
-/// nodes, and a complete model on CSR storage at the local build's limit of
-/// 1,476 nodes. Each anneal's longest chunk stays below 400 ms, and one node
-/// more is refused as a capacity error. The limits are those of
+/// The high-degree CSR shapes of SA at the old whole-sweep caps, one problem
+/// of 256 reads: the global build at degree 200 and 9,322 nodes, and a
+/// complete model on CSR storage at the local build's limit of 1,476 nodes.
+/// Each anneal's longest chunk stays below 400 ms. One more node of the
+/// local complete model is still refused. One more node of global SA is
+/// admitted as a node block. The old limits are those of
 /// `docs/perf/2026-11-metal-capacity.md` on a 40-core GPU.
 #[test]
 #[ignore = "device timing, valid on a quiet GPU: run with --release --ignored --nocapture"]
@@ -311,11 +312,13 @@ fn the_largest_admitted_high_degree_sweeps_stay_under_400_ms() {
         )
         .unwrap();
         assert!(max_ms < 400.0, "{name} {path:?}: {max_ms} ms");
-        let err =
-            sample_ising_tuned(&dev, &build(limit + 1, path), &p, Kernel::Sa, sparse).unwrap_err();
-        assert!(
-            matches!(&err, SampleError::TooLarge(m) if m.contains("past the 400 ms limit of one chunk")),
-            "{name} {path:?}: {err:?}"
-        );
+        if name == "local complete" {
+            let err = sample_ising_tuned(&dev, &build(limit + 1, path), &p, Kernel::Sa, sparse)
+                .unwrap_err();
+            assert!(
+                matches!(&err, SampleError::TooLarge(m) if m.contains("past the 400 ms limit of one chunk")),
+                "{name} {path:?}: {err:?}"
+            );
+        }
     }
 }

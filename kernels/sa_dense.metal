@@ -154,7 +154,10 @@ kernel void sa_matrix_anneal(
     device delta_t* persistent_delta_energy [[buffer(19)]], // delta_energy, interleaved by thread
     constant int& sweep_start [[buffer(24)]],
     constant int& sweep_count [[buffer(25)]],
-    device uint* persistent_rng [[buffer(20)]],            // [num_threads]
+    constant int& part_start [[buffer(26)]],               // first node block of this dispatch
+    constant int& part_count [[buffer(27)]],               // node blocks in this dispatch
+    constant int& num_parts [[buffer(28)]],                // node blocks in one sweep
+    device uint* persistent_rng [[buffer(20)]],            // [2 * num_threads]: rng, then sit-out node
     device int* persistent_energy [[buffer(21)]],          // [num_threads], always 0
 
 #ifdef QUIP_WIDE
@@ -193,7 +196,7 @@ kernel void sa_matrix_anneal(
 
     uint rng_state;
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta_val);
-    if (beta_start == 0 && sweep_start == 0) {
+    if (beta_start == 0 && sweep_start == 0 && part_start == 0) {
         rng_state = (base_seed ? base_seed : 1u) ^ (thread_id * 12345u);
         // A zero xorshift32 state is a fixed point; see pure_simulated_annealing.
         if (rng_state == 0u) {
@@ -231,11 +234,22 @@ kernel void sa_matrix_anneal(
 
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
             // The sparse kernel's node left out: one draw per sweep, made on
-            // the last sweep too, which leaves no node out.
-            uint sit_out_draw = xorshift32(rng_state);
-            bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
-            uint skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
-            for (int var = 0; var < n; var++) {
+            // the last sweep too, which leaves no node out. Part 0 draws it
+            // and stores it; a later part of the same sweep reloads it, so
+            // the stream is not drawn again.
+            uint skip;
+            if (part_start == 0) {
+                uint sit_out_draw = xorshift32(rng_state);
+                bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
+                skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
+                persistent_rng[uint(num_threads) + thread_id] = skip;
+            } else {
+                skip = persistent_rng[uint(num_threads) + thread_id];
+            }
+            int block = (n + num_parts - 1) / num_parts;
+            int var_begin = part_start * block;
+            int var_end = min((part_start + part_count) * block, n);
+            for (int var = var_begin; var < var_end; var++) {
                 if (uint(var) == skip) {
                     continue;
                 }
@@ -281,6 +295,11 @@ kernel void sa_matrix_anneal(
     persistent_rng[thread_id] = rng_state;
     persistent_energy[thread_id] = 0;
 
+    bool last = chunk_end >= num_betas && sweep_end >= sweeps_per_beta_val
+        && part_start + part_count >= num_parts;
+    if (!last) {
+        return;
+    }
     device int8_t* output = &final_samples[ulong(thread_id) * ulong(packed_size)];
     for (int byte_idx = 0; byte_idx < packed_size; byte_idx++) {
         output[byte_idx] = packed_state[uint(byte_idx) * stride];
