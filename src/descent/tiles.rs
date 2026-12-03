@@ -66,7 +66,7 @@ pub fn instance_tiles(graph: &IsingGraph, instance: &Instance) -> Result<Vec<[u3
     {
         return Err("the job coefficients differ from the instance".to_owned());
     }
-    let payload = section(instance.metadata(), TILES_SECTION)
+    let payload = crate::families::flow_loops::section(instance.metadata(), TILES_SECTION)
         .ok_or_else(|| "the instance has no tile section".to_owned())?;
     parse_tiles(payload, n).ok_or_else(|| "the tile section is malformed".to_owned())
 }
@@ -194,20 +194,4 @@ pub fn recover_tiles(
         }
     }
     Ok(tiles)
-}
-
-/// The payload of metadata section `kind`: counted little-endian TLV
-/// sections (quip-solver-cuda 02a9597, src/families/flow_loops.rs:448-460).
-fn section(metadata: &[u8], kind: u16) -> Option<&[u8]> {
-    let (count, mut rest) = metadata.split_first_chunk::<2>()?;
-    for _ in 0..u16::from_le_bytes(*count) {
-        let (head, tail) = rest.split_first_chunk::<6>()?;
-        let len = usize::try_from(u32::from_le_bytes([head[2], head[3], head[4], head[5]])).ok()?;
-        let (payload, next) = tail.split_at_checked(len)?;
-        if u16::from_le_bytes([head[0], head[1]]) == kind {
-            return Some(payload);
-        }
-        rest = next;
-    }
-    None
 }

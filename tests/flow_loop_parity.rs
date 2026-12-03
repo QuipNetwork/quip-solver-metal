@@ -425,9 +425,10 @@ fn metal_large_instances_strides_and_determinism() {
             .unwrap()
             .params[0]
             .to_vec();
-        // Canonical TLV fields: Zephyr m=10, side=18. Keep the family-specific field 4.
+        // Canonical TLV fields: Zephyr m=10, side=12, the largest Metal admits
+        // (CUDA uses side 18). Keep the family-specific field 4.
         params[7..9].copy_from_slice(&10_u16.to_le_bytes());
-        params[22..24].copy_from_slice(&18_u16.to_le_bytes());
+        params[22..24].copy_from_slice(&12_u16.to_le_bytes());
         let i = export_instances(&contract, &params, &topology, &[[1; 32]])
             .unwrap()
             .pop()
@@ -436,9 +437,9 @@ fn metal_large_instances_strides_and_determinism() {
         let problem = FlowProblem::from_instance(&contract, &params, &i).unwrap();
         let model = graph(&i);
         let n = problem.task().positions().len();
-        assert_eq!(n, 684);
-        assert_eq!(problem.task().labels().len(), 361);
-        assert_eq!(LoopLayout::new(problem.task()).cycles().len() / 5, 324);
+        assert_eq!(n, 312);
+        assert_eq!(problem.task().labels().len(), 169);
+        assert_eq!(LoopLayout::new(problem.task()).cycles().len() / 5, 144);
         let starts: Vec<Vec<i8>> = (0..16_u64)
             .map(|k| {
                 let mut state = k + 1;
@@ -537,8 +538,140 @@ fn metal_flow_loops_matches_host_score() {
     }
 }
 
+/// Seeded xorshift starts, one per replica.
+fn random_starts(replicas: u64, n: usize) -> Vec<Vec<i8>> {
+    (0..replicas)
+        .map(|k| {
+            let mut state = k * 2_654_435_761 + 1;
+            (0..n)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    if state & 1 == 0 {
+                        -1
+                    } else {
+                        1
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn per_pass_command_buffers_match_one_launch() {
+    for contract in [FLOW_V1, POLARITON_V1] {
+        for (topology_name, nonce) in [
+            ("../topologies/routing-small.bin.gz", 1),
+            ("../topologies/polariton-l3-permuted.bin.gz", 0),
+        ] {
+            let (params, i) = instance(&contract, topology_name, nonce);
+            let problem = FlowProblem::from_instance(&contract, &params, &i).unwrap();
+            let n = problem.task().positions().len();
+            let mut starts = random_starts(32, n);
+            let Outcome::Optimal(o) = orient(problem.task(), &mut || false).unwrap() else {
+                panic!("feasible fixture")
+            };
+            starts.push(problem.task().node_spins(&o.link_spins).unwrap());
+            for passes in [1, 2, 10] {
+                let split = problem.run(0, &starts, passes).unwrap();
+                let single = problem.run_single_launch(0, &starts, passes).unwrap();
+                assert_eq!(single.pass_times.len(), 1);
+                assert!((1..=passes as usize).contains(&split.pass_times.len()));
+                assert_eq!(split.spins, single.spins, "{topology_name} {passes}");
+                assert_eq!(split.scores, single.scores, "{topology_name} {passes}");
+                assert_eq!(split.energies, single.energies);
+            }
+        }
+    }
+}
+
+/// A family instance on a Zephyr `m`, tile 4 topology with lattice side `side`.
+fn zephyr_instance(contract: &Contract, m: u16, side: u16) -> (Vec<u8>, Instance) {
+    use quip_solver_core::ising_generators::ice::topology::zephyr_lattice;
+    let (nodes, edges) = zephyr_lattice(m, 4).unwrap();
+    let topology = BaseTopology::new(nodes, &edges).unwrap();
+    let mut params = reference_revision(contract.family_id, contract.revision)
+        .unwrap()
+        .params[0]
+        .to_vec();
+    // Canonical TLV fields: Zephyr m, then the lattice side.
+    params[7..9].copy_from_slice(&m.to_le_bytes());
+    params[22..24].copy_from_slice(&side.to_le_bytes());
+    let i = export_instances(contract, &params, &topology, &[[1; 32]])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    (params, i)
+}
+
+#[test]
+#[ignore = "measures device time at the largest sizes: run with --release --ignored --nocapture"]
+#[expect(clippy::print_stderr, reason = "report measured pass times")]
+fn largest_flow_jobs_pass_times() {
+    let sides: Vec<u16> = std::env::var("FLOW_TIMING_SIDES").map_or_else(
+        |_| vec![4, 6, 8, 10, 12],
+        |v| v.split(',').map(|s| s.parse().unwrap()).collect(),
+    );
+    let replicas: u64 = std::env::var("FLOW_TIMING_REPLICAS").map_or(256, |v| v.parse().unwrap());
+    for contract in [FLOW_V1, POLARITON_V1] {
+        for &side in &sides {
+            let (params, i) = zephyr_instance(&contract, side.div_ceil(2) + 1, side);
+            let problem = FlowProblem::from_instance(&contract, &params, &i).unwrap();
+            let n = problem.task().positions().len();
+            let Outcome::Optimal(o) = orient(problem.task(), &mut || false).unwrap() else {
+                panic!("feasible")
+            };
+            let cold = vec![problem.task().node_spins(&o.link_spins).unwrap(); replicas as usize];
+            for (label, starts) in [("random", random_starts(replicas, n)), ("cold", cold)] {
+                let run = problem.run(0, &starts, 10).unwrap();
+                let max = run.pass_times.iter().max().unwrap();
+                eprintln!(
+                    "{} side {side} links {n} replicas {replicas} {label}: passes {} max pass {max:?} total {:?}",
+                    contract.family_id,
+                    run.pass_times.len(),
+                    run.launch_time
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn jobs_past_the_per_pass_bound_are_declined_before_any_device_work() {
+    use quip_solver_metal::families::flow_loops::{MAX_LINKS, METAL_FLOW_LOOPS_IDENTITY};
+    // Open side 12 has 312 links; side 13 has 364. A flow-static pass at
+    // 684 links measured 510 ms on an M4 Max, past the 400 ms budget.
+    assert_eq!(MAX_LINKS, 312);
+    assert_eq!(METAL_FLOW_LOOPS_IDENTITY.max_nodes as usize, MAX_LINKS);
+    for contract in [FLOW_V1, POLARITON_V1] {
+        let (params, i) = zephyr_instance(&contract, 7, 12);
+        let fits = FlowProblem::from_instance(&contract, &params, &i).unwrap();
+        assert_eq!(fits.task().positions().len(), MAX_LINKS);
+        let starts = vec![vec![1; MAX_LINKS]; 256];
+        fits.admit(&starts, 10, usize::MAX).unwrap();
+        let (params, i) = zephyr_instance(&contract, 8, 13);
+        let past = FlowProblem::from_instance(&contract, &params, &i).unwrap();
+        let n = past.task().positions().len();
+        assert_eq!(n, 364);
+        assert!(matches!(
+            past.admit(&[vec![1; n]], 10, usize::MAX),
+            Err(LoopError::Parameter(_))
+        ));
+        assert!(matches!(
+            past.run(usize::MAX, &[vec![1; n]], 10),
+            Err(LoopError::Parameter(_))
+        ));
+    }
+}
+
 #[test]
 fn sampler_declines_mismatched_graphs_before_opening_a_device() {
+    if !flow_session::in_child("sampler_declines_mismatched_graphs_before_opening_a_device") {
+        return;
+    }
     for (family, _) in flow_session::contexts() {
         let model = graph(family.instance());
         for part in 0..6 {
@@ -567,6 +700,9 @@ fn sampler_declines_mismatched_graphs_before_opening_a_device() {
 
 #[test]
 fn metal_sampler_cold_count_warm_order_and_fixed_policy() {
+    if !flow_session::in_child("metal_sampler_cold_count_warm_order_and_fixed_policy") {
+        return;
+    }
     let sampler = FlowLoopsSampler::new(0);
     for (family, template) in flow_session::contexts() {
         let model = graph(family.instance());

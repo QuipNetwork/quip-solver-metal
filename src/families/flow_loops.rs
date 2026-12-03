@@ -28,6 +28,16 @@ use quip_solver_core::ising_generators::square::{Axis, Boundary};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+/// Largest link count Metal admits: open side 12. One pass of one command
+/// buffer must stay under the 400 ms budget of one GPU part
+/// (`sampler::ONE_PART_MAX_MS`). On an Apple M4 Max (40 GPU cores) the
+/// longest flow-static pass from random starts measured 137 ms at 312 links,
+/// 326 ms at 420, 304 ms at 544, and 510 ms at 684, with nearly the same time
+/// from 16 to 256 replicas; polariton passes ran about five times faster.
+/// The cap keeps the measured worst case under half of the budget, for
+/// slower Apple GPUs. CUDA advertises 8,320.
+pub const MAX_LINKS: usize = 312;
+
 /// Score ordered first by pin loss, then by mismatched link costs.
 /// CPU-12 flow_loops.rs:94-136.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -298,6 +308,11 @@ impl FlowProblem {
         if starts.is_empty() {
             return Err(LoopError::Empty);
         }
+        if self.task.positions().len() > MAX_LINKS {
+            return Err(LoopError::Parameter(
+                "links exceed the Metal per-pass watchdog bound",
+            ));
+        }
         if passes == 0 || passes > 10_000 || i32::try_from(starts.len()).is_err() {
             return Err(LoopError::Parameter(
                 "passes must be in 1..=10000 and replicas must fit i32",
@@ -372,7 +387,24 @@ impl FlowProblem {
         passes: u32,
     ) -> Result<FlowRun, LoopError> {
         self.admit(starts, passes, usize::MAX)?;
-        device::run(self, device, starts, passes)
+        device::run(self, device, starts, passes, device::Dispatch::PerPass)
+    }
+
+    /// [`Self::run`] with every pass in one command buffer, as the CUDA
+    /// launch runs them. A reference for the per-pass split; production
+    /// calls [`Self::run`].
+    ///
+    /// # Errors
+    /// The errors of [`Self::run`].
+    #[doc(hidden)]
+    pub fn run_single_launch(
+        &self,
+        device: usize,
+        starts: &[Vec<i8>],
+        passes: u32,
+    ) -> Result<FlowRun, LoopError> {
+        self.admit(starts, passes, usize::MAX)?;
+        device::run(self, device, starts, passes, device::Dispatch::Single)
     }
 
     // CPU-12 flow_loops.rs:488-530, extended to compare each final replica
@@ -462,6 +494,9 @@ pub struct FlowRun {
     pub energies: Vec<i64>,
     /// Synchronized kernel execution time, excluding compilation and transfers.
     pub launch_time: Duration,
+    /// GPU time of each command buffer, in order: one per pass that ran,
+    /// or one for a single launch.
+    pub pass_times: Vec<Duration>,
     /// Synchronized upload and download time.
     pub transfer_time: Duration,
     /// Final direct host validation time.

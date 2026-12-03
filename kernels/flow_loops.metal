@@ -5,6 +5,10 @@
 // CPU-12 ec84be8a, src/families/flow_loops.rs:472-530: signed charge,
 // per-pin admission, balanced boundary flux, and exact direct rescoring.
 // One independent threadgroup per start. No atomics, floating point, or RNG.
+// The host may split the passes across command buffers: each replica's
+// spins, charges, scores, status, and `done` flag stay in device buffers,
+// and a replica that stopped in an earlier dispatch returns at once, so a
+// split run equals one dispatch of every pass.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -176,7 +180,8 @@ static void worm_path(int first, device const int *ends, device const int *inc,
     }
 }
 
-// CUDA quip_flow_loops. Buffer indices follow the CUDA argument order.
+// CUDA quip_flow_loops. Buffer indices follow the CUDA argument order;
+// buffer 15, the per-replica stop flag, is the Metal addition.
 kernel void flow_loops(
     constant int &n [[buffer(0)]],
     constant int &vertices [[buffer(1)]],
@@ -193,6 +198,7 @@ kernel void flow_loops(
     device ScoreInt *all_scores [[buffer(12)]],
     device int *all_scratch [[buffer(13)]],
     device int *all_status [[buffer(14)]],
+    device int *all_done [[buffer(15)]],
     uint group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_position_in_threadgroup]]) {
     ulong replica = group;
@@ -201,8 +207,12 @@ kernel void flow_loops(
     device ScoreInt *scores = all_scores + 2 * replica;
     device int *scratch = all_scratch + replica * vertices * 3;
     device int *status = all_status + replica;
+    device int *done = all_done + replica;
     int t = int(thread_index);
     threadgroup Shared w;
+    // Every thread reads the flag before thread 0 can write it, which
+    // happens only after the barriers of a whole pass.
+    if (*done) return;
     for (int pass = 0; pass < passes; ++pass) {
         if (t == 0) w.changed = 0;
         SYNC();
@@ -260,6 +270,9 @@ kernel void flow_loops(
         int stop = !w.changed || *status;
         // Finish every read before the next pass clears w.changed.
         SYNC();
-        if (stop) break;
+        if (stop) {
+            if (t == 0) *done = 1;
+            break;
+        }
     }
 }

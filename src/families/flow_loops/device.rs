@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 QUIP Protocol Contributors
 
-//! Compilation on first use and a checked dispatch of the constrained chain
+//! Compilation on first use and checked dispatches of the constrained chain
 //! kernel. Port of the CUDA `src/families/flow_loops/device.rs`: one
 //! threadgroup of [`THREADS`] threads per replica, as one CUDA block each.
+//!
+//! CUDA runs every pass in one launch. Metal runs one command buffer per
+//! pass, so no command buffer holds more than one pass of work under the
+//! macOS GPU watchdog. Replica state stays in device buffers between passes,
+//! and the kernel's per-replica `done` flag ends a replica exactly where the
+//! single launch would, so the result equals one launch of every pass.
 
 use super::{score, FlowProblem, FlowRun, LoopError};
 use crate::metal_device::{check_threadgroup_width, compile_pipeline, MetalError};
@@ -76,13 +82,24 @@ fn with_device<R>(
     }
 }
 
+/// How the passes of one run are split into command buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Dispatch {
+    /// One command buffer per pass, the production path.
+    PerPass,
+    /// Every pass in one command buffer, as the CUDA launch. A reference
+    /// for tests and measurements.
+    Single,
+}
+
 pub(super) fn run(
     problem: &FlowProblem,
     device: usize,
     starts: &[Vec<i8>],
     passes: u32,
+    dispatch: Dispatch,
 ) -> Result<FlowRun, LoopError> {
-    with_device(device, |dev| launch(dev, problem, starts, passes))
+    with_device(device, |dev| launch(dev, problem, starts, passes, dispatch))
 }
 
 #[expect(
@@ -94,6 +111,7 @@ fn launch(
     problem: &FlowProblem,
     starts: &[Vec<i8>],
     passes: u32,
+    dispatch: Dispatch,
 ) -> Result<FlowRun, LoopError> {
     problem.admit(
         starts,
@@ -152,37 +170,54 @@ fn launch(
     let scores = dev.upload(&scores)?;
     let scratch = dev.upload(&vec![0_i32; v * 3 * starts.len()])?;
     let status = dev.upload(&vec![0_i32; starts.len()])?;
+    let done = dev.upload(&vec![0_i32; starts.len()])?;
     let mut transfer_time = t.elapsed();
     let t = Instant::now();
-    let cmd = dev.queue.new_command_buffer();
-    let encoder = cmd.new_compute_command_encoder();
-    encoder.set_compute_pipeline_state(&dev.pipeline);
-    for (index, value) in [n_i, v_i, c_i, passes].iter().enumerate() {
-        encoder.set_bytes(
-            index as u64,
-            std::mem::size_of::<i32>() as u64,
-            std::ptr::from_ref(value).cast(),
+    let (commands, per_command) = match dispatch {
+        Dispatch::PerPass => (passes, 1),
+        Dispatch::Single => (1, passes),
+    };
+    let mut pass_times = Vec::new();
+    for _ in 0..commands {
+        let cmd = dev.queue.new_command_buffer();
+        let encoder = cmd.new_compute_command_encoder();
+        encoder.set_compute_pipeline_state(&dev.pipeline);
+        for (index, value) in [n_i, v_i, c_i, per_command].iter().enumerate() {
+            encoder.set_bytes(
+                index as u64,
+                std::mem::size_of::<i32>() as u64,
+                std::ptr::from_ref(value).cast(),
+            );
+        }
+        // Buffers 4 through 14 in the argument order of CUDA
+        // `quip_flow_loops`, then the stop flags at 15.
+        for (index, buffer) in uploads
+            .iter()
+            .chain([&spins, &charges, &scores, &scratch, &status, &done])
+            .enumerate()
+        {
+            encoder.set_buffer(4 + index as u64, Some(buffer), 0);
+        }
+        // Each threadgroup owns one replica's slices, as each CUDA block does.
+        encoder.dispatch_thread_groups(
+            MTLSize::new(starts.len() as u64, 1, 1),
+            MTLSize::new(THREADS as u64, 1, 1),
         );
-    }
-    // Buffers 4 through 14 in the argument order of CUDA `quip_flow_loops`.
-    for (index, buffer) in uploads
-        .iter()
-        .chain([&spins, &charges, &scores, &scratch, &status])
-        .enumerate()
-    {
-        encoder.set_buffer(4 + index as u64, Some(buffer), 0);
-    }
-    // Each threadgroup owns one replica's slices, as each CUDA block does.
-    encoder.dispatch_thread_groups(
-        MTLSize::new(starts.len() as u64, 1, 1),
-        MTLSize::new(THREADS as u64, 1, 1),
-    );
-    encoder.end_encoding();
-    cmd.commit();
-    cmd.wait_until_completed();
-    let state = cmd.status();
-    if state != metal::MTLCommandBufferStatus::Completed {
-        return Err(LoopError::CommandBuffer(format!("{state:?}")));
+        encoder.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        let state = cmd.status();
+        if state != metal::MTLCommandBufferStatus::Completed {
+            return Err(LoopError::CommandBuffer(format!("{state:?}")));
+        }
+        pass_times.push(Duration::from_micros(crate::sampler::gpu_time_us(cmd)));
+        // A replica sets `done` when it stops; later passes leave it unchanged.
+        if read_slice::<i32>(&done, starts.len())
+            .iter()
+            .all(|&d| d != 0)
+        {
+            break;
+        }
     }
     let launch_time = t.elapsed();
     let t = Instant::now();
@@ -197,6 +232,7 @@ fn launch(
         scores: Vec::with_capacity(starts.len()),
         energies: Vec::with_capacity(starts.len()),
         launch_time,
+        pass_times,
         transfer_time,
         validation_time: Duration::ZERO,
     };

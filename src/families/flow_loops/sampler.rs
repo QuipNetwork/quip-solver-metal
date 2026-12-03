@@ -19,7 +19,8 @@ use quip_solver_core::{
 pub const METAL_FLOW_LOOPS_IDENTITY: BackendIdentity = BackendIdentity {
     backend: quip_solver_core::quip_proto::v1::Backend::Metal,
     algorithm: quip_solver_core::quip_proto::v1::Algorithm::FlowLoops,
-    max_nodes: 8320,
+    // One node per link. `MAX_LINKS` is 312, exact in `u32`.
+    max_nodes: super::MAX_LINKS as u32,
     max_edges: 50000,
     features: &["streaming"],
     adapt: quip_solver_core::adapt::AdaptBounds {

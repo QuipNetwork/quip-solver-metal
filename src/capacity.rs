@@ -342,8 +342,9 @@ pub fn cluster_footprint(shape: ClusterShape) -> Footprint {
 /// Device bytes for independent constrained loop chains, as the CUDA
 /// `flow_loop_footprint`. `shared_bytes` counts signed incidence, endpoints,
 /// labels, costs, targets, and short cycles. `per_instance_bytes` counts one
-/// replica's spins, running charges, three BFS arrays, scores, and
-/// validation flag. The CUDA pool allowance does not apply on Metal. The
+/// replica's spins, running charges, three BFS arrays, scores, validation
+/// flag, and the Metal stop flag that carries a replica across per-pass
+/// command buffers. The CUDA pool allowance does not apply on Metal. The
 /// caller passes the replica count and `batches = 1` to [`Footprint::total`].
 /// Products saturate so an oversized launch cannot wrap into admission.
 #[must_use]
@@ -352,7 +353,7 @@ pub fn flow_loop_footprint(links: usize, vertices: usize, cycles: usize) -> Foot
         storage: Storage::Spill,
         per_instance_bytes: links
             .saturating_add(vertices.saturating_mul(16))
-            .saturating_add(20),
+            .saturating_add(24),
         shared_bytes: links
             .saturating_mul(17)
             .saturating_add(vertices.saturating_mul(20))
