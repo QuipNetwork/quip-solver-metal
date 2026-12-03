@@ -614,8 +614,9 @@ fn every_later_portfolio_fixture_runs_dense() {
 }
 
 /// A parted dense run matches the whole-sweep run of the same seed. The low
-/// planning rate forces one chunk per colour class; the high rate keeps each
-/// sweep in one chunk that still covers every class.
+/// planning rate forces one chunk per colour class, the middle rate groups
+/// two or three classes into each chunk, and the high rate keeps each sweep
+/// in one chunk that still covers every class.
 #[test]
 fn parted_dense_msa_matches_whole_sweeps() {
     let dev = MetalDevice::open(0).unwrap();
@@ -659,10 +660,48 @@ fn parted_dense_msa_matches_whole_sweeps() {
         assert_eq!(chunk.part_start, i32::try_from(i % n).unwrap());
         assert_eq!(chunk.part_count, 1);
     }
+    let grouped = run(
+        &dev,
+        &graph,
+        &p,
+        dense(Tuning {
+            planning_rate: Some(1.6e3),
+            ..Tuning::default()
+        }),
+    );
+    assert_eq!(grouped.storage, Storage::Dense);
+    let mut next = 0;
+    for chunk in &grouped.plan {
+        assert_eq!(
+            chunk.part_start,
+            next,
+            "grouped plan {:#?}",
+            plan_view(&grouped.plan)
+        );
+        next = (next + chunk.part_count) % n as i32;
+    }
+    assert_eq!(next, 0, "the last sweep is not finished");
+    assert!(
+        grouped
+            .plan
+            .iter()
+            .all(|chunk| (1..=3).contains(&chunk.part_count))
+            && grouped
+                .plan
+                .iter()
+                .filter(|chunk| chunk.part_count >= 2)
+                .count()
+                > grouped.plan.len() / 2,
+        "two or three classes a chunk {:#?}",
+        plan_view(&grouped.plan)
+    );
     assert_eq!(spins(&parted.reads), spins(&whole.reads));
+    assert_eq!(spins(&grouped.reads), spins(&whole.reads));
     let whole_energy: Vec<i64> = whole.reads.iter().map(|read| read.energy_milli).collect();
     let parted_energy: Vec<i64> = parted.reads.iter().map(|read| read.energy_milli).collect();
+    let grouped_energy: Vec<i64> = grouped.reads.iter().map(|read| read.energy_milli).collect();
     assert_eq!(parted_energy, whole_energy);
+    assert_eq!(grouped_energy, whole_energy);
 }
 
 fn plan_view(plan: &[Chunk]) -> Vec<(i32, i32, i32, i32, i32, i32)> {
