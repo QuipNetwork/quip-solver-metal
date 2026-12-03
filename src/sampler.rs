@@ -1626,7 +1626,9 @@ impl TopologyCache {
 
     /// The device topology of `graph` from [`Self::csr_or_host`]: the cached
     /// entry as it is, or a host build uploaded and cached in place of the
-    /// current entry.
+    /// current entry. The upload runs under the cache lock and first rechecks
+    /// the entry, so batches that missed on the same graph at the same time
+    /// share one upload.
     pub(crate) fn upload(
         &self,
         device: &crate::metal_device::MetalDevice,
@@ -1638,6 +1640,16 @@ impl TopologyCache {
             CsrTopology::Cached(entry) => return Ok(entry),
             CsrTopology::Host(topo) => topo,
         };
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(entry) = slot
+            .as_ref()
+            .filter(|entry| Self::holds(entry, graph, four_color))
+        {
+            return Ok(std::sync::Arc::clone(entry));
+        }
         let cached = std::sync::Arc::new(build_cached_topology(
             device,
             graph,
@@ -1645,10 +1657,7 @@ impl TopologyCache {
             TopologyKind::Csr,
             topo,
         )?);
-        *self
-            .slot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(std::sync::Arc::clone(&cached));
+        *slot = Some(std::sync::Arc::clone(&cached));
         Ok(cached)
     }
 }
@@ -7513,6 +7522,21 @@ mod tests {
         assert_eq!(other.n, b.num_nodes());
         let colored = dev.topology_cache.get_or_build(&dev, &b, true).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&other, &colored));
+        // Two batches that both missed on `a` hold host builds. The first
+        // upload allocates and caches; the second finds that entry under the
+        // lock and allocates nothing.
+        let host = || dev.topology_cache.csr_or_host(&a, false);
+        let (one, two) = (host(), host());
+        assert!(matches!(
+            (&one, &two),
+            (CsrTopology::Host(_), CsrTopology::Host(_))
+        ));
+        let uploaded = dev.topology_cache.upload(&dev, &a, false, one).unwrap();
+        let shared = dev.topology_cache.upload(&dev, &a, false, two).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&uploaded, &shared));
+        assert!(
+            matches!(host(), CsrTopology::Cached(entry) if std::sync::Arc::ptr_eq(&entry, &uploaded))
+        );
     }
 
     #[test]
