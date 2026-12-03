@@ -26,12 +26,15 @@ default:
   interruptible: true
   timeout: 15m
 
-# A new branch starts from the cache of the default branch. Only the test job
-# saves the cache; the build reads it.
-cache:
-  key: cargo-$CI_COMMIT_REF_SLUG
-  fallback_keys: [cargo-$CI_DEFAULT_BRANCH]
-  paths: [.cargo/registry/, .cargo/git/, .cargo/bin/, target/]
+# The Cargo cache belongs to the two jobs that run Cargo. A new branch starts
+# from the cache of the default branch. The test job writes it and the build
+# reads it. Other jobs have no cache.
+.cargo-cache:
+  cache:
+    key: cargo-$CI_COMMIT_REF_SLUG
+    fallback_keys: [cargo-$CI_DEFAULT_BRANCH]
+    paths: [.cargo/registry/, .cargo/git/, .cargo/bin/, target/]
+    policy: pull-push
 
 # Shared macOS runner setup. This crate depends on Metal and IOKit and does not
 # build on any other platform (`compile_error!` in `src/lib.rs`), so there is no
@@ -76,7 +79,7 @@ tag-on-main:
 # and timings, so a second test job on the same card disturbs them. The
 # resource group runs one test job at a time across the project.
 test:
-  extends: .macos
+  extends: [.macos, .cargo-cache]
   stage: test
   timeout: 30m
   resource_group: metal-card
@@ -105,19 +108,17 @@ test:
     paths: [dist/]
     expire_in: 1 week
 
-# Binaries are cut for tagged releases only; branch pipelines stop at the
-# `test` stage. The build shares no artifact with the test job, so it starts
-# with the tag guard instead of waiting for the test stage.
+# Branch pipelines run the build to exercise the packaging commands. Only a tag
+# uploads and releases the binaries. The build shares no artifact with the test
+# job, so it starts with the pipeline. On a tag it waits for tag-on-main.
 build-macos-arm64:
-  extends: [.build, .macos]
+  extends: [.build, .macos, .cargo-cache]
   needs: [{job: tag-on-main, optional: true}]
   cache:
-    key: cargo-$CI_COMMIT_REF_SLUG
-    fallback_keys: [cargo-$CI_DEFAULT_BRANCH]
-    paths: [.cargo/registry/, .cargo/git/, .cargo/bin/, target/]
     policy: pull
   rules:
     - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH
   script:
     - cargo build --release --bins
     - mkdir -p dist
