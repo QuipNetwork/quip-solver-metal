@@ -36,7 +36,11 @@ using namespace metal;
 // value divided by the batch's common divisor s) and accepts each flip
 // against a host-built fixed -ln(u) table and per-rung fixed-point beta
 // (`wide_tables::wide_accept_buffer`), so it holds any model whose local fields
-// fit `WIDE_MAX_FIELD`; the host scores its energies. A row of at most
+// fit `WIDE_MAX_FIELD`; the host scores its energies. The integer lane visits
+// every node. It accepts `de < 0`, accepts a flat move when `k < MSA_ZERO_ACCEPT`
+// of 65,536, and keeps the Metropolis test for a positive cost. `k` is the
+// high 16 bits of `lane_hash(base, replica)`, and `base` mixes the word seed,
+// the anneal-relative rung, the sweep, and the spin. A row of at most
 // MSA_ROW_CHUNK neighbours takes
 // the one-chunk code. In the QUIP_MSA_DENSE build, which the host selects for
 // a model with a denser row, such a row takes `weighted_accept_dense`, which
@@ -319,6 +323,7 @@ struct ModelCouplings {
     }
     inline int field(int var) const { return int(h[var]); }
     inline int coupling(int p, int r) const { return int(j[p]); }
+    inline bool visits_every_node() const { return false; }
 };
 
 // Eight models per word, couplings +-1 and no fields. Lane r belongs to
@@ -333,6 +338,7 @@ struct ScreenCouplings {
     inline int coupling(int p, int r) const {
         return ((uint(masks[p]) >> uint(r & 7)) & 1u) ? -1 : 1;
     }
+    inline bool visits_every_node() const { return false; }
 };
 
 #ifdef QUIP_FLOAT
@@ -342,6 +348,7 @@ struct WeightedCouplings {
     device const float* h;
     inline float field(int var) const { return h[var]; }
     inline float coupling(int p) const { return j[p]; }
+    inline bool visits_every_node() const { return false; }
 };
 typedef float weighted_coef_t;
 typedef float weighted_field_t;
@@ -362,6 +369,7 @@ struct WeightedCouplings {
     device const long* rungs;   // this problem's (beta_fixed, cut) pairs
     inline int field(int var) const { return int(h[var]); }
     inline int coupling(int p) const { return int(j[p]); }
+    inline bool visits_every_node() const { return true; }
 };
 typedef int8_t weighted_coef_t;
 typedef int weighted_field_t;
@@ -373,6 +381,7 @@ struct WeightedCouplings {
     device const long* rungs;   // this problem's (beta_fixed, cut) pairs
     inline int field(int var) const { return h[var]; }
     inline int coupling(int p) const { return j[p]; }
+    inline bool visits_every_node() const { return true; }
 };
 typedef int weighted_coef_t;
 typedef int weighted_field_t;
@@ -649,7 +658,7 @@ inline uint flip_mask(
     device const int* my_csr_col_ind,
     Spins state,
     int var, int beta_idx, float two_beta, float q1, float q2,
-    thread RngState& rng
+    thread RngState& rng, uint word_seed, int rung, int sweep
 ) {
     int pstart = my_csr_row_ptr[var];
     int pend = my_csr_row_ptr[var + 1];
@@ -736,7 +745,7 @@ inline uint flip_mask(
     device const int* my_csr_col_ind,
     Spins state,
     int var, int beta_idx, float two_beta, float q1, float q2,
-    thread RngState& rng
+    thread RngState& rng, uint word_seed, int rung, int sweep
 ) {
     int pstart = my_csr_row_ptr[var];
     int pend = my_csr_row_ptr[var + 1];
@@ -758,7 +767,34 @@ inline uint flip_mask(
     return accept;
 }
 #else
-// `flip_mask` for a row denser than MSA_ROW_CHUNK: the same fields, draw, and
+// Flat moves on the integer lane accept k < MSA_ZERO_ACCEPT of 65,536.
+// CUDA spells this MSA_ZERO_ACCEPT (quip-solver-cuda 24e46eca).
+#define MSA_ZERO_ACCEPT 61440u
+
+// Keyed hash of the word seed, anneal-relative rung, sweep, and spin.
+// The first two multipliers are the ones `sit_out_node` uses; the spin uses
+// the next splitmix constant. `lane_hash` then mixes the replica.
+inline uint msa_draw_base(uint word_seed, int rung, int sweep, int spin) {
+    return word_seed ^ (uint(rung) * 0x9e3779b9u) ^ (uint(sweep) * 0x85ebca6bu)
+        ^ (uint(spin) * 0xc2b2ae35u);
+}
+
+// Accept de < 0. A flat move accepts when k < MSA_ZERO_ACCEPT. A positive
+// cost keeps the fixed-point Metropolis test. k = h >> 16 is the I32 table
+// index. cut keeps long(de) * beta_fixed inside the table's range
+// (Metal has no 64-bit multiply overflow trap).
+inline bool weighted_metropolis(int de, long beta_fixed, int cut, device const long* table, uint h) {
+    uint k = h >> 16;
+    if (de < 0) {
+        return true;
+    }
+    if (de == 0) {
+        return k < MSA_ZERO_ACCEPT;
+    }
+    return de <= cut && long(de) * beta_fixed < table[k];
+}
+
+// `flip_mask` for a row denser than MSA_ROW_CHUNK: the same fields and
 // threshold test as the one-chunk code. Integer sums are exact in any order,
 // so the chunking does not change the result. Only the QUIP_MSA_DENSE build
 // calls it, which the host selects for a model with a row denser than
@@ -773,10 +809,10 @@ inline uint weighted_accept_dense(
     device const int* my_csr_col_ind,
     Spins state,
     int var, int pstart, int pend, int beta_idx,
-    thread RngState& rng
+    uint word_seed, int rung, int sweep
 ) {
     uint bi = state.get(var);
-    uint draw = xoshiro128starstar(rng);
+    uint draw_base = msa_draw_base(word_seed, rung, sweep, var);
     ulong rung_off = ulong(beta_idx) * 2ul;
     long beta_fixed = couplings.rungs[rung_off];
     int cut = int(couplings.rungs[rung_off + 1ul]);
@@ -786,21 +822,18 @@ inline uint weighted_accept_dense(
     uint accept = 0u;
     for (int lane = 0; lane < MSA_LANES; ++lane) {
         int de = ((bi >> uint(lane)) & 1u) ? 2 * field[lane] : -2 * field[lane];
-        // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
-        // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
-        // long(de) * beta_fixed <= table[0] << i64::MAX
-        // (Metal has no 64-bit multiply overflow trap).
-        bool ok = de <= 0 || (de <= cut && long(de) * beta_fixed <
-            couplings.wide_accept[lane_hash(draw, lane) & uint(NEGLOG_LEN - 1)]);
+        bool ok = weighted_metropolis(de, beta_fixed, cut, couplings.wide_accept,
+            lane_hash(draw_base, lane));
         accept |= uint(ok) << uint(lane);
     }
     return accept;
 }
 
 // The weighted overload sums each lane's local field in scale units and flips where
-// `de = -2 s field` passes the fixed-point Metropolis test against a per-lane
-// `-ln(u)` table draw (`lane_hash(draw, lane)`). The host bounds each field by
-// WIDE_MAX_FIELD, so `2 * field` stays inside `int`.
+// `de = -2 s field` passes `weighted_metropolis`. The draw is
+// `lane_hash(msa_draw_base(word_seed, rung, sweep, var), lane)`, so it does
+// not depend on the thread, the colour-class size, or the chunk. The host
+// bounds each field by WIDE_MAX_FIELD, so `2 * field` stays inside `int`.
 template <typename Spins>
 inline uint flip_mask(
     WeightedCouplings couplings,
@@ -808,14 +841,14 @@ inline uint flip_mask(
     device const int* my_csr_col_ind,
     Spins state,
     int var, int beta_idx, float two_beta, float q1, float q2,
-    thread RngState& rng
+    thread RngState& rng, uint word_seed, int rung, int sweep
 ) {
     int pstart = my_csr_row_ptr[var];
     int pend = my_csr_row_ptr[var + 1];
 #ifdef QUIP_MSA_DENSE
     if (pend - pstart > MSA_ROW_CHUNK) {
         return weighted_accept_dense(couplings, my_csr_col_ind, state,
-                                     var, pstart, pend, beta_idx, rng);
+                                     var, pstart, pend, beta_idx, word_seed, rung, sweep);
     }
 #endif
     int h = couplings.field(var);
@@ -831,7 +864,7 @@ inline uint flip_mask(
     }
     uint bi = state.get(var);
 
-    uint draw = xoshiro128starstar(rng);
+    uint draw_base = msa_draw_base(word_seed, rung, sweep, var);
     ulong rung_off = ulong(beta_idx) * 2ul;
     long beta_fixed = couplings.rungs[rung_off];
     int cut = int(couplings.rungs[rung_off + 1ul]);
@@ -845,12 +878,8 @@ inline uint flip_mask(
             field += ((sw[q] >> uint(lane)) & 1u) ? -jj[q] : jj[q];
         }
         int de = ((bi >> uint(lane)) & 1u) ? 2 * field : -2 * field;
-        // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
-        // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
-        // long(de) * beta_fixed <= table[0] << i64::MAX
-        // (Metal has no 64-bit multiply overflow trap).
-        bool ok = de <= 0 || (de <= cut && long(de) * beta_fixed <
-            couplings.wide_accept[lane_hash(draw, lane) & uint(NEGLOG_LEN - 1)]);
+        bool ok = weighted_metropolis(de, beta_fixed, cut, couplings.wide_accept,
+            lane_hash(draw_base, lane));
         accept |= uint(ok) << uint(lane);
     }
     return accept;
@@ -944,8 +973,12 @@ static inline void msa_body(
             // is settled at the coldest rung. `sweep` counts from the start
             // of the rung, whatever window this dispatch runs.
             bool last_sweep = beta_idx == last_beta && sweep == sweeps_per_beta - 1;
-            uint skip = last_sweep ? MSA_NO_SIT_OUT
-                                   : sit_out_node(word_seed, beta_idx - first_beta, sweep, n);
+            // Weighted integer visits every node. Unit, screen, and the float
+            // lane still leave one node out, except on the last sweep.
+            int rung = beta_idx - first_beta;
+            uint skip = (last_sweep || couplings.visits_every_node())
+                ? MSA_NO_SIT_OUT
+                : sit_out_node(word_seed, rung, sweep, n);
             for (int color = 0; color < num_colors; color++) {
                 int block_start = color_block_starts[color];
                 int block_count = color_block_counts[color];
@@ -956,7 +989,8 @@ static inline void msa_body(
                         continue;
                     }
                     uint accept = flip_mask(couplings, my_csr_row_ptr, my_csr_col_ind,
-                                            state, var, beta_idx, two_beta, q1, q2, rng);
+                                            state, var, beta_idx, two_beta, q1, q2, rng,
+                                            word_seed, rung, sweep);
                     state.set(var, state.get(var) ^ accept);
 #ifdef QUIP_MSA_DIAGNOSTICS
                     accept_count += ulong(popcount(accept));

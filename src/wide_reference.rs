@@ -3,9 +3,13 @@
 
 //! Integer host model of the wide SA, Gibbs, and weighted MSA kernels.
 //!
-//! Kernel rules mirrored here (`r = rng & (NEGLOG_LEN - 1)` for SA/Gibbs,
-//! `r = lane_hash(draw, lane) & (NEGLOG_LEN - 1)` for weighted MSA):
-//! - Metropolis: accept when `de <= 0 || (de <= cut && i64::from(de) * beta_fixed < table[r])`.
+//! Kernel rules mirrored here (`r = rng & (NEGLOG_LEN - 1)` for SA/Gibbs;
+//! weighted MSA draws `h = lane_hash(base, lane)` and takes `k = h >> 16`):
+//! - SA Metropolis: accept when `de <= 0 || (de <= cut && i64::from(de) * beta_fixed < table[r])`.
+//! - Weighted MSA Metropolis: accept when `de < 0`, when `de == 0` and
+//!   `k < MSA_ZERO_ACCEPT`, or when `de > 0 && de <= cut && i64::from(de) * beta_fixed < table[k]`.
+//!   `base` mixes the word seed, anneal-relative rung, sweep, and spin. Every
+//!   node is visited.
 //! - Heat-bath: set `+1` when `f < -cut`, set `-1` when `f > cut`, and otherwise
 //!   set `+1` when `2 * i64::from(f) * beta_fixed < -table[r]`.
 
@@ -36,6 +40,25 @@ fn splitmix32(z: &mut u32) -> u32 {
 fn lane_hash(draw: u32, lane: u32) -> u32 {
     let mut z = draw ^ lane;
     splitmix32(&mut z)
+}
+
+/// Weighted integer flat moves accept `k < MSA_ZERO_ACCEPT` of 65,536.
+/// `k` is the high 16 bits of the lane draw, the same index as the I32 table.
+const MSA_ZERO_ACCEPT: u32 = 61_440;
+
+/// Keyed draw for one weighted integer update: word seed, anneal-relative
+/// rung, sweep within the rung, and spin. The constants are the ones
+/// `sit_out_node` uses for seed, rung, and sweep, plus the next splitmix
+/// constant for the spin.
+fn msa_draw_base(word_seed: u32, rung: u32, sweep: u32, spin: u32) -> u32 {
+    word_seed
+        ^ rung.wrapping_mul(0x9e37_79b9)
+        ^ sweep.wrapping_mul(0x85eb_ca6b)
+        ^ spin.wrapping_mul(0xc2b2_ae35)
+}
+
+fn weighted_flat_accepts(h: u32) -> bool {
+    (h >> 16) < MSA_ZERO_ACCEPT
 }
 
 struct Xoshiro([u32; 4]);
@@ -110,15 +133,6 @@ fn heat_bath_spin(f: i32, beta_fixed: i64, cut: i64, table: &[i64], rng: &mut Xo
             -1
         }
     }
-}
-
-fn msa_sit_out_node(word_seed: u32, beta_idx: u32, sweep: u32, n: usize) -> usize {
-    if n < 2 {
-        return usize::MAX;
-    }
-    let mut z = word_seed ^ beta_idx.wrapping_mul(0x9e37_79b9) ^ sweep.wrapping_mul(0x85eb_ca6b);
-    let h = splitmix32(&mut z);
-    ((u64::from(h) * n as u64) >> 32) as usize
 }
 
 pub(crate) fn reference_sa(graph: &IsingGraph, params: &SampleParams) -> Vec<Vec<i8>> {
@@ -311,49 +325,43 @@ pub(crate) fn reference_msa(
                 state[var] = rng.next();
             }
         }
-        let last_beta = betas.len() - 1;
         for (beta_idx, &[beta_fixed, cut]) in rungs.as_chunks::<2>().0.iter().enumerate() {
             for sweep in 0..sweeps_per {
-                let last_sweep = beta_idx == last_beta && sweep == sweeps_per - 1;
-                let skip = if last_sweep {
-                    usize::MAX
-                } else {
-                    msa_sit_out_node(word_seed, beta_idx as u32, sweep as u32, n)
-                };
                 for color in 0..colors.num_colors as usize {
                     let start = colors.starts[color] as usize;
                     let count = colors.counts[color] as usize;
-                    for (tid, rng) in rngs.iter_mut().enumerate() {
-                        for k in (tid..count).step_by(group) {
-                            let var = colors.nodes[start + k] as usize;
-                            if var == skip {
-                                continue;
+                    for k in 0..count {
+                        let var = colors.nodes[start + k] as usize;
+                        // Anneal-relative rung: this reference runs one whole schedule.
+                        let draw_base =
+                            msa_draw_base(word_seed, beta_idx as u32, sweep as u32, var as u32);
+                        let bi = state[var];
+                        let mut flip = 0_u32;
+                        for lane in 0..32_u32 {
+                            let mut f = c.h[var];
+                            for p in c.row[var] as usize..c.row[var + 1] as usize {
+                                let sj = state[c.col[p] as usize];
+                                f += if (sj >> lane) & 1 == 1 {
+                                    -c.j[p]
+                                } else {
+                                    c.j[p]
+                                };
                             }
-                            let draw = rng.next();
-                            let bi = state[var];
-                            let mut flip = 0_u32;
-                            for lane in 0..32_u32 {
-                                let mut f = c.h[var];
-                                for p in c.row[var] as usize..c.row[var + 1] as usize {
-                                    let sj = state[c.col[p] as usize];
-                                    f += if (sj >> lane) & 1 == 1 {
-                                        -c.j[p]
-                                    } else {
-                                        c.j[p]
-                                    };
-                                }
-                                let de = if (bi >> lane) & 1 == 1 { 2 * f } else { -2 * f };
-                                // Metropolis rule: accept when de <= 0 || (de <= cut && i64::from(de) * beta_fixed < table[r]),
-                                // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut keeps de * beta_fixed inside i64.
-                                let ok = de <= 0
-                                    || (i64::from(de) <= cut && {
-                                        let r = (lane_hash(draw, lane) as usize) & (NEGLOG_LEN - 1);
-                                        i64::from(de) * beta_fixed < table[r]
-                                    });
-                                flip |= u32::from(ok) << lane;
-                            }
-                            state[var] = bi ^ flip;
+                            let de = if (bi >> lane) & 1 == 1 { 2 * f } else { -2 * f };
+                            // k = h >> 16 indexes the I32 table and the flat test.
+                            // cut keeps de * beta_fixed inside i64.
+                            let h = lane_hash(draw_base, lane);
+                            let index = (h >> 16) as usize;
+                            let ok = if de < 0 {
+                                true
+                            } else if de == 0 {
+                                weighted_flat_accepts(h)
+                            } else {
+                                i64::from(de) <= cut && i64::from(de) * beta_fixed < table[index]
+                            };
+                            flip |= u32::from(ok) << lane;
                         }
+                        state[var] = bi ^ flip;
                     }
                 }
             }
@@ -459,10 +467,46 @@ mod tests {
 
     #[test]
     fn wide_msa_runs_16384_rungs() {
+        assert!(weighted_flat_accepts(0xEFFF_FFFF));
+        assert!(!weighted_flat_accepts(0xF000_0000));
         if MetalDevice::device_count() == 0 {
             return;
         }
         let dev = MetalDevice::open(0).unwrap();
+        let ring_n = 12;
+        let ring_edges: Vec<(usize, usize)> = (0..ring_n).map(|i| (i, (i + 1) % ring_n)).collect();
+        let ring = IsingGraph::new(vec![0.0; ring_n], vec![-0.25; ring_n], ring_edges);
+        let ring_params = SampleParams {
+            num_reads: 64,
+            num_sweeps: 1_000,
+            sweeps_per_beta: 1,
+            seed: 7,
+            ..Default::default()
+        };
+        let group = crate::sampler::MSA_THREADS
+            .min(
+                dev.pipeline(crate::metal_device::PipelineId::MsaWeightedI8)
+                    .unwrap()
+                    .max_total_threads_per_threadgroup() as usize,
+            )
+            .max(1);
+        let got: Vec<Vec<i8>> = sample_ising(&dev, &ring, &ring_params, Kernel::Msa)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.spins)
+            .collect();
+        let want = reference_msa(&ring, &ring_params, group);
+        assert_eq!(
+            got, want,
+            "weighted I32 decisions differ from the flat-move reference"
+        );
+        let at_ground = got
+            .iter()
+            .filter(|spins| {
+                crate::sampler::energy_milli(spins, &ring.h, &ring.j, &ring.edges) == -3_000
+            })
+            .count();
+        assert!(at_ground >= 48, "{at_ground}/64 reads at -3000 milli");
         let n = 64;
         let edges: Vec<(usize, usize)> = (0..n).map(|v| (v, (v + 1) % n)).collect();
         // Include a 0.127 coupler so gcd is 1 milli (plain `msa_weighted` path).

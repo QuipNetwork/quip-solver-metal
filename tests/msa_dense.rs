@@ -3,8 +3,10 @@
 
 //! The dense-matrix multi-spin kernel (`kernels/msa_dense.metal`): each
 //! update reads one row of an `N * N` coupling matrix instead of a CSR row.
-//! It keeps the update order and the RNG streams of the sparse kernels, so a
-//! model that both paths hold returns the same reads on each.
+//! Float paths keep one update rule, so a model both paths hold returns the
+//! same reads. Integer weighted sparse visits every node and accepts a flat
+//! move 15 times in 16; the dense matrix keeps the earlier rule, so those
+//! reads are rescored against the graph.
 //!
 //! ```sh
 //! cargo test --release --test msa_dense
@@ -373,13 +375,15 @@ fn a_complete_model_reaches_its_ground_state_at_each_precision() {
     }
 }
 
-/// The dense kernel keeps the sparse kernels' update order, RNG streams, and
-/// acceptance arithmetic on weighted and float paths, so a model both paths
-/// hold returns the same reads, bit for bit. Dense unit (`msa_matrix_bits_unit`)
-/// hashes one draw per lane while sparse unit (`msa_anneal`) reads bit-sliced
+/// Float sparse and float dense keep one update rule, so a model both hold
+/// returns the same reads. Integer weighted sparse visits every node and
+/// accepts a flat move 15 times in 16; the dense matrix keeps the earlier
+/// rule, so those reads are rescored against the graph instead of compared
+/// spin for spin. Dense layouts that share a rule (a spilled matrix, a sweep
+/// window) still match exactly. Dense unit (`msa_matrix_bits_unit`) hashes
+/// one draw per lane while sparse unit (`msa_anneal`) reads bit-sliced
 /// Bernoulli masks, so unit models agree in distribution
-/// (`dense_and_sparse_unit_agree_in_distribution`). Spilled spin words and
-/// sweep windows change nothing at any precision.
+/// (`dense_and_sparse_unit_agree_in_distribution`).
 #[test]
 fn the_dense_path_matches_the_sparse_path() {
     let dev = MetalDevice::open(0).unwrap();
@@ -398,7 +402,7 @@ fn the_dense_path_matches_the_sparse_path() {
         let expected = if precision == Precision::Binary {
             // Dense unit hashes per lane; sparse unit reads Bernoulli masks.
             &dense_run.reads
-        } else {
+        } else if precision == Precision::Float32 {
             assert_eq!(
                 spins(&dense_run.reads),
                 spins(&sparse.reads),
@@ -406,6 +410,17 @@ fn the_dense_path_matches_the_sparse_path() {
             );
             assert_eq!(dense_run.reads, sparse.reads, "{precision:?} energies");
             &sparse.reads
+        } else {
+            // Sparse integer visits every node and relaxes flat moves. The
+            // dense matrix keeps the earlier rule. Both must score the graph.
+            for read in sparse.reads.iter().chain(dense_run.reads.iter()) {
+                assert_eq!(
+                    read.energy_milli,
+                    energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+                    "{precision:?}"
+                );
+            }
+            &dense_run.reads
         };
         // The anneal moved: the reads are not all one state.
         assert!(
@@ -457,19 +472,33 @@ fn the_dense_path_matches_the_sparse_path() {
             "{label} degree 30 moved"
         );
     }
-    let mut shapes = vec![(circulant(200, 30, Precision::Int8), p)];
+    let mut shapes = vec![(circulant(200, 30, Precision::Int8), p, false)];
     for precision in [Precision::Int8, Precision::Int32, Precision::Float32] {
-        shapes.push((circulant(3_000, 4, precision), params(64, 16, 4, 7)));
+        shapes.push((
+            circulant(3_000, 4, precision),
+            params(64, 16, 4, 7),
+            precision == Precision::Float32,
+        ));
     }
     // Fields that round differently in another order of addition.
-    shapes.push((cancelling_float_model(10), cold(params(64, 64, 4, 7))));
-    for (graph, p) in shapes {
+    shapes.push((cancelling_float_model(10), cold(params(64, 64, 4, 7)), true));
+    for (graph, p, same_rule) in shapes {
         let label = format!("{} nodes, {} edges", graph.num_nodes(), graph.edges.len());
         let sparse = run(&dev, &graph, &p, csr);
         assert_ne!(sparse.storage, Storage::Dense, "{label}");
         let dense_run = run(&dev, &graph, &p, dense(Tuning::default()));
         assert_eq!(dense_run.storage, Storage::Dense, "{label}");
-        assert_eq!(dense_run.reads, sparse.reads, "{label}");
+        if same_rule {
+            assert_eq!(dense_run.reads, sparse.reads, "{label}");
+        } else {
+            for read in sparse.reads.iter().chain(dense_run.reads.iter()) {
+                assert_eq!(
+                    read.energy_milli,
+                    energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+                    "{label}"
+                );
+            }
+        }
         assert!(
             sparse
                 .reads

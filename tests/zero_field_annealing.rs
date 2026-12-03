@@ -109,9 +109,50 @@ fn quip_metal_sa_anneals_the_zero_field_unit_ring() {
     assert_anneals_zero_field_ring(env!("CARGO_BIN_EXE_quip-metal-sa"), 1.0);
 }
 
+/// A 12-spin ferromagnetic ring, `h = 0` and `J = -0.25`, has ground energy
+/// −3,000 milli. The weighted sparse kernel visits every node. A flat move
+/// accepts when `k < 61_440` of 65,536, with `k` the high 16 bits of the lane
+/// draw: `h = 0xEFFF_FFFF` accepts and `h = 0xF000_0000` rejects.
 #[test]
 fn quip_metal_msa_anneals_the_zero_field_ring() {
     assert_anneals_zero_field_ring(env!("CARGO_BIN_EXE_quip-metal-msa"), 1000.0);
+    assert!(
+        flat_move_accepts(0xEFFF_FFFF),
+        "k = 61439 accepts a flat move"
+    );
+    assert!(
+        !flat_move_accepts(0xF000_0000),
+        "k = 61440 rejects a flat move"
+    );
+    let n = 12_usize;
+    let edges: Vec<[usize; 2]> = (0..n)
+        .map(|i| {
+            let k = (i + 1) % n;
+            [i.min(k), i.max(k)]
+        })
+        .collect();
+    let problem = json!({
+        "h": vec![0.0; n],
+        "j": vec![-0.25; n],
+        "edges": edges,
+        "num_reads": READS,
+        "num_sweeps": 1000,
+        "sweeps_per_beta": 1,
+        "beta_range": null,
+        "seed": 7,
+    });
+    let got = energies(&solve(env!("CARGO_BIN_EXE_quip-metal-msa"), &problem));
+    assert_eq!(got.len(), READS);
+    let at_ground = got.iter().filter(|&&e| e == -3_000).count();
+    assert!(
+        at_ground >= 48,
+        "{at_ground}/{READS} reads at -3000 milli; energies {got:?}"
+    );
+}
+
+/// `k = h >> 16` accepts a weighted integer flat move when `k < 61_440`.
+fn flat_move_accepts(h: u32) -> bool {
+    (h >> 16) < 61_440
 }
 
 /// Unit couplings select the unit multi-spin kernel.

@@ -217,6 +217,8 @@ fn every_read_is_valid_and_scored_exactly() {
     // had its own ladder and seed: fingerprints of `sample_ising` on the unit
     // and the wide ring, taken before that change on `PINNED_GPU`. The MSA
     // unit value was taken again when each unit MSA replica got its own draw.
+    // The MSA wide value was taken again when sparse weighted flat moves
+    // accepted 61,440 of 65,536 draws and every node was visited.
     // Another GPU may round the float acceptance tests differently, so it
     // skips only this comparison.
     const PINNED_GPU: &str = "Apple M4 Max";
@@ -232,7 +234,7 @@ fn every_read_is_valid_and_scored_exactly() {
         (
             Kernel::Msa,
             16_515_902_271_904_283_283,
-            6_673_568_924_231_886_361,
+            15_359_705_872_343_673_799,
         ),
         (
             Kernel::Gibbs,
