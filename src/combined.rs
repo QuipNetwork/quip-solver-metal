@@ -43,6 +43,8 @@ pub(crate) struct CombinedSampler {
     edge_facts: Mutex<EdgeFactsCache>,
     /// Set by the first lease and never cleared.
     leases_started: AtomicBool,
+    /// The Metal stream's no-completion watchdog.
+    stall: crate::streaming::StallPolicy,
 }
 
 impl CombinedSampler {
@@ -62,7 +64,13 @@ impl CombinedSampler {
             ane: Mutex::new(None),
             edge_facts: Mutex::new(EdgeFactsCache::default()),
             leases_started: AtomicBool::new(false),
+            stall: crate::streaming::StallPolicy::default(),
         }
+    }
+
+    /// Apply the command-line stall watchdog before the Metal engine opens.
+    pub(crate) fn with_stall(self, stall: crate::streaming::StallPolicy) -> Self {
+        Self { stall, ..self }
     }
 
     /// Apply command-line engine settings before the first job.
@@ -86,7 +94,7 @@ impl CombinedSampler {
                 cfg.utilization,
                 cfg.yielding,
             );
-            Ok(MetalSampler::new(device, gov, self.kernel))
+            Ok(MetalSampler::new(device, gov, self.kernel).with_stall(self.stall))
         });
         let metal = result
             .as_ref()

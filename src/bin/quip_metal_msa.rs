@@ -12,6 +12,7 @@
 
 use clap::Parser;
 use quip_solver_core::CommonArgs;
+use quip_solver_metal::streaming::StallPolicy;
 use quip_solver_metal::{host_identity, run_metal, EngineOverride, Kernel, MsaTag};
 use std::process::ExitCode;
 
@@ -32,6 +33,8 @@ struct Cli {
     /// Yield to other GPU users under thermal/display pressure.
     #[arg(long, default_value_t = false)]
     yielding: bool,
+    #[command(flatten)]
+    stall: StallPolicy,
     /// Turn off the Apple Neural Engine and run every job on the Metal GPU,
     /// as `enable_ane = false` in the backend TOML does.
     #[arg(long)]
@@ -78,6 +81,7 @@ fn main() -> ExitCode {
         cli.utilization,
         cli.yielding,
         engines(&cli),
+        cli.stall,
     )
 }
 

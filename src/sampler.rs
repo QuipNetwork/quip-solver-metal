@@ -1844,6 +1844,23 @@ impl EncodedBatch {
         set_bytes_i32(encoder, 20, self.num_colors);
     }
 
+    /// True once the last committed chunk has retired, completed or failed,
+    /// or when nothing is committed yet.
+    pub(crate) fn retired(&self) -> bool {
+        self.cmds.last().is_none_or(|cmd| {
+            matches!(
+                cmd.status(),
+                metal::MTLCommandBufferStatus::Completed | metal::MTLCommandBufferStatus::Error
+            )
+        })
+    }
+
+    /// Commit the remaining chunks on `queue`. The stream moves new batches to
+    /// a fresh queue after its stall watchdog abandons a wedged one.
+    pub(crate) fn set_queue(&mut self, queue: &metal::CommandQueue) {
+        self.queue = queue.clone();
+    }
+
     /// Block until the last chunk retires. Earlier chunks are ordered ahead of
     /// it on the same queue, so waiting on the tail waits for all of them.
     pub(crate) fn wait_until_completed(&self) {

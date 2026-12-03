@@ -231,7 +231,8 @@ pub struct OtsukaSampler<D = ClusterDevice, S = MetalSa> {
 impl OtsukaSampler {
     /// Open the cluster kernel on Metal device `device`, and bind the SA
     /// engine of `quip-metal-sa` to the same device. The SA engine opens on
-    /// first use, unless `check` opens it now.
+    /// first use, unless `check` opens it now. `stall` sets the SA stream's
+    /// no-completion watchdog.
     ///
     /// # Errors
     /// The cluster device or kernel fails to open, or `check` fails.
@@ -240,11 +241,12 @@ impl OtsukaSampler {
         utilization: u32,
         yielding: bool,
         check: bool,
+        stall: crate::streaming::StallPolicy,
     ) -> Result<Self, OpenError> {
         let cluster =
             ClusterDevice::open(device).map_err(|e| OpenError(format!("cluster device: {e}")))?;
         let limits = cluster.limits();
-        let sa = CombinedSampler::new(Kernel::Sa, device, utilization, yielding);
+        let sa = CombinedSampler::new(Kernel::Sa, device, utilization, yielding).with_stall(stall);
         if check {
             sa.check()?;
         }

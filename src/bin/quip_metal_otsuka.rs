@@ -14,6 +14,7 @@ use clap::Parser;
 use quip_solver_core::{run, CommonArgs, OpenError};
 use quip_solver_metal::cluster::sampler::OtsukaSampler;
 use quip_solver_metal::host_otsuka_identity;
+use quip_solver_metal::streaming::StallPolicy;
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -30,6 +31,8 @@ struct Cli {
     /// Yield to other GPU users under thermal/display pressure.
     #[arg(long, default_value_t = false)]
     yielding: bool,
+    #[command(flatten)]
+    stall: StallPolicy,
     /// Advertise at most this many nodes. Default: the largest count the SA
     /// capacity model and the one-sweep limit admit on this host. A value
     /// past that limit is a configuration error.
@@ -52,6 +55,12 @@ fn main() -> ExitCode {
         });
     }
     run(identity, &cli.common, || {
-        OtsukaSampler::open(cli.device, cli.utilization, cli.yielding, cli.common.check)
+        OtsukaSampler::open(
+            cli.device,
+            cli.utilization,
+            cli.yielding,
+            cli.common.check,
+            cli.stall,
+        )
     })
 }

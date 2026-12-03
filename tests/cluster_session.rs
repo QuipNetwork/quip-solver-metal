@@ -1202,7 +1202,14 @@ mod gpu {
     /// entropy, so this compares the engines in process.
     #[test]
     fn a_plain_job_returns_the_sa_reads_for_the_same_seed() {
-        let sampler = OtsukaSampler::open(0, 100, false, false).unwrap();
+        let sampler = OtsukaSampler::open(
+            0,
+            100,
+            false,
+            false,
+            quip_solver_metal::streaming::StallPolicy::default(),
+        )
+        .unwrap();
         let graph = ring(64);
         let params = SampleParams {
             num_reads: 64,

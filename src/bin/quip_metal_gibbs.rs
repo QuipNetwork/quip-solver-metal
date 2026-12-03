@@ -7,6 +7,7 @@
 
 use clap::Parser;
 use quip_solver_core::CommonArgs;
+use quip_solver_metal::streaming::StallPolicy;
 use quip_solver_metal::{host_identity, run_metal, EngineOverride, GibbsTag, Kernel};
 use std::process::ExitCode;
 
@@ -24,6 +25,8 @@ struct Cli {
     /// Yield to other GPU users under thermal/display pressure.
     #[arg(long, default_value_t = false)]
     yielding: bool,
+    #[command(flatten)]
+    stall: StallPolicy,
     /// Advertise at most this many nodes. Default: the largest count the
     /// capacity model and the one-sweep limit admit on this host. A value
     /// past that limit is a configuration error.
@@ -63,5 +66,6 @@ fn main() -> ExitCode {
         cli.utilization,
         cli.yielding,
         EngineOverride::default(),
+        cli.stall,
     )
 }

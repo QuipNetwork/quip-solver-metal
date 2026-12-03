@@ -494,6 +494,8 @@ pub struct MetalSampler {
     lease_round: std::sync::atomic::AtomicU64,
     /// Stage F for chain-topology leases, built by the first such lease.
     prefilter: std::sync::Mutex<Option<frustration::Prefilter>>,
+    /// The batched stream's no-completion watchdog.
+    stall: streaming::StallPolicy,
 }
 
 /// Stores a value into a flag when dropped, on every exit path.
@@ -573,7 +575,14 @@ impl MetalSampler {
             lease_turns: lease_turn::LeaseTurns::default(),
             lease_round: std::sync::atomic::AtomicU64::new(0),
             prefilter: std::sync::Mutex::new(None),
+            stall: streaming::StallPolicy::default(),
         }
+    }
+
+    /// Use `stall` for the batched stream's no-completion watchdog.
+    #[must_use]
+    pub(crate) fn with_stall(self, stall: streaming::StallPolicy) -> Self {
+        Self { stall, ..self }
     }
 
     /// Report a lease's outcomes until every queued salt has one, the
@@ -982,7 +991,15 @@ impl quip_solver_core::Sampler for MetalSampler {
                 &cancel,
             );
         } else {
-            streaming::run_stream(&self.device, self.kernel, jobs, &out, &self.gov, &cancel);
+            streaming::run_stream(
+                &self.device,
+                self.kernel,
+                jobs,
+                &out,
+                &self.gov,
+                &cancel,
+                self.stall,
+            );
         }
     }
 
@@ -1161,7 +1178,8 @@ pub struct EngineOverride {
     pub enable_ane: Option<bool>,
 }
 
-/// Run one miner identity with the selected engines. Session engines open on
+/// Run one miner identity with the selected engines and the stream's stall
+/// watchdog (`stall`). Session engines open on
 /// first use, after backend configuration arrives. `--check` opens the enabled
 /// engines: Metal for every algorithm, plus ANE for MSA unless `engines` turns
 /// it off.
@@ -1170,6 +1188,7 @@ pub struct EngineOverride {
 ///
 /// ```no_run
 /// use quip_solver_core::CommonArgs;
+/// use quip_solver_metal::streaming::StallPolicy;
 /// use quip_solver_metal::{host_identity, run_metal, EngineOverride, Kernel, SaTag};
 ///
 /// let common = CommonArgs {
@@ -1182,7 +1201,15 @@ pub struct EngineOverride {
 ///     sweeps_per_beta: None,
 /// };
 /// let identity = host_identity(Kernel::Sa, None).unwrap();
-/// let _code = run_metal::<SaTag>(identity, &common, 0, 100, false, EngineOverride::default());
+/// let _code = run_metal::<SaTag>(
+///     identity,
+///     &common,
+///     0,
+///     100,
+///     false,
+///     EngineOverride::default(),
+///     StallPolicy::default(),
+/// );
 /// ```
 pub fn run_metal<A: KernelTag>(
     id: BackendIdentity,
@@ -1191,10 +1218,12 @@ pub fn run_metal<A: KernelTag>(
     utilization: u32,
     yielding: bool,
     engines: EngineOverride,
+    stall: streaming::StallPolicy,
 ) -> ExitCode {
     run(id, common, || {
         let inner = combined::CombinedSampler::new(A::KERNEL, device, utilization, yielding)
-            .with_engines(engines);
+            .with_engines(engines)
+            .with_stall(stall);
         if common.check {
             inner.check()?;
         }
