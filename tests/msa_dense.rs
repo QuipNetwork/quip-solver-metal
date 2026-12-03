@@ -704,6 +704,67 @@ fn parted_dense_msa_matches_whole_sweeps() {
     assert_eq!(grouped_energy, whole_energy);
 }
 
+/// A dense model whose colour classes differ in size runs the same with its
+/// sweeps split as whole. Nodes 0 to 39 share no coupler, so they can share
+/// one class of many rows; every other node is a class of its own. At the
+/// middle rate that class runs alone while the one-row classes share chunks.
+#[test]
+fn parted_dense_msa_with_unequal_classes_matches_whole_sweeps() {
+    let dev = MetalDevice::open(0).unwrap();
+    let n = 128;
+    let (complete, _) = planted_complete(n, Precision::Int32);
+    let keep: Vec<usize> = (0..complete.edges.len())
+        .filter(|&k| {
+            let (u, v) = complete.edges[k];
+            u >= 40 || v >= 40
+        })
+        .collect();
+    let graph = IsingGraph::new(
+        complete.h.clone(),
+        keep.iter().map(|&k| complete.j[k]).collect(),
+        keep.iter().map(|&k| complete.edges[k]).collect(),
+    );
+    let p = params(32, 2, 2, 9);
+    let at = |rate: f64| {
+        run(
+            &dev,
+            &graph,
+            &p,
+            dense(Tuning {
+                planning_rate: Some(rate),
+                ..Tuning::default()
+            }),
+        )
+    };
+    let whole = at(1.0e18);
+    assert_eq!(whole.storage, Storage::Dense);
+    let classes = whole.plan[0].part_count;
+    assert!(classes < n as i32, "nodes 0 to 39 do not share a class");
+    for rate in [1.0, 1.6e3] {
+        let parted = at(rate);
+        assert_eq!(parted.storage, Storage::Dense);
+        let mut next = 0;
+        for chunk in &parted.plan {
+            assert_eq!(chunk.part_start, next, "{:#?}", plan_view(&parted.plan));
+            next = (next + chunk.part_count) % classes;
+        }
+        assert_eq!(next, 0, "the last sweep is not finished");
+        if rate > 1.0 {
+            assert!(
+                parted.plan.iter().any(|chunk| chunk.part_count == 1)
+                    && parted.plan.iter().any(|chunk| chunk.part_count > 1),
+                "{:#?}",
+                plan_view(&parted.plan)
+            );
+        }
+        assert_eq!(spins(&parted.reads), spins(&whole.reads), "rate {rate}");
+        let energies = |run: &TunedRun| -> Vec<i64> {
+            run.reads.iter().map(|read| read.energy_milli).collect()
+        };
+        assert_eq!(energies(&parted), energies(&whole), "rate {rate}");
+    }
+}
+
 fn plan_view(plan: &[Chunk]) -> Vec<(i32, i32, i32, i32, i32, i32)> {
     plan.iter()
         .map(|chunk| {

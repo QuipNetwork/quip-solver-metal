@@ -528,6 +528,16 @@ fn node_block_parts(nodes: usize, sweep_ms: f64) -> usize {
     parts
 }
 
+/// Nodes of each of the `parts` node blocks of an `nodes`-node sweep, as the
+/// SA kernels cut them: blocks of `ceil(nodes / parts)`, the last one short.
+fn node_block_sizes(nodes: usize, parts: usize) -> Vec<usize> {
+    let parts = parts.max(1);
+    let block = nodes.div_ceil(parts);
+    (0..parts)
+        .map(|part| nodes.saturating_sub(part * block).min(block))
+        .collect()
+}
+
 /// How many parts one sweep of `shape` splits into for admission.
 ///
 /// A complete dense multi-spin or Gibbs model has one node per colour class,
@@ -1077,15 +1087,17 @@ pub struct Tuning {
 /// All kernels can resume mid-schedule: the first chunk initializes, any
 /// other restores the carry-over state the previous chunk wrote.
 ///
-/// `parts` is the colour-class or node-block count of one sweep. When it is
-/// greater than one and one sweep costs more than the dispatch budget, each
-/// sweep splits into chunks of consecutive parts, in part order. Each chunk
-/// holds as many parts as fit the budget, at least one, and the chunks of
-/// one sweep are balanced. Otherwise the plan is the rung or sweep-window
+/// `part_nodes` holds the nodes of each colour class or node block of one
+/// sweep, in part order; an empty slice is one part, the whole sweep. A part
+/// costs its share of the sweep's nodes. When there is more than one part
+/// and one sweep costs more than the dispatch budget, each sweep splits into
+/// chunks of consecutive parts, in part order. Each chunk takes parts while
+/// their summed cost fits the budget, and holds one part when that part
+/// alone costs the budget. Otherwise the plan is the rung or sweep-window
 /// plan, and every chunk covers every part.
 #[expect(
     clippy::too_many_arguments,
-    reason = "parts is the sweep split beside the existing plan inputs"
+    reason = "part_nodes is the sweep split beside the existing plan inputs"
 )]
 fn chunk_plan(
     kernel: Kernel,
@@ -1095,39 +1107,48 @@ fn chunk_plan(
     cost: f64,
     windows: bool,
     forced_rate: Option<f64>,
-    parts: usize,
+    part_nodes: &[usize],
 ) -> Vec<Chunk> {
     let num_betas = dims.num_betas.max(1);
     let sweeps_per = dims.sweeps_per.max(1);
     let per_sweep = (dims.num_threads as f64) * (dims.n.max(1) as f64) * cost;
     let per_beta = per_sweep * sweeps_per as f64;
     let budget = dispatch_budget(kernel, groups, in_flight, forced_rate);
-    let parts = parts.max(1);
+    let parts = part_nodes.len().max(1);
     let parts_i = i32::try_from(parts).unwrap_or(i32::MAX);
 
     let mut plan = Vec::new();
     if parts > 1 && per_sweep > budget {
         let sweeps = i32::try_from(sweeps_per).unwrap_or(i32::MAX);
-        // Parts of one sweep cost about the same: one row per colour class,
-        // or node blocks of `ceil(nodes / parts)`.
-        let per_part = per_sweep / parts as f64;
-        let fit = usize::try_from(units_per_dispatch(budget, per_part, parts_i)).unwrap_or(1);
-        let pieces = parts.div_ceil(fit);
-        let size = i32::try_from(parts.div_ceil(pieces)).unwrap_or(parts_i);
+        let total = part_nodes.iter().sum::<usize>().max(1) as f64;
+        let part_cost = |part: usize| per_sweep * part_nodes[part] as f64 / total;
+        // `(first part, parts)` of each chunk of one sweep.
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        while start < parts {
+            let mut end = start + 1;
+            let mut cost = part_cost(start);
+            while end < parts && cost + part_cost(end) <= budget {
+                cost += part_cost(end);
+                end += 1;
+            }
+            pieces.push((
+                i32::try_from(start).unwrap_or(i32::MAX),
+                i32::try_from(end - start).unwrap_or(i32::MAX),
+            ));
+            start = end;
+        }
         for beta_start in 0..num_betas {
             for sweep_start in 0..sweeps {
-                let mut part = 0;
-                while part < parts_i {
-                    let count = size.min(parts_i - part);
+                for &(part_start, part_count) in &pieces {
                     plan.push(Chunk {
                         beta_start,
                         beta_count: 1,
                         sweep_start,
                         sweep_count: 1,
-                        part_start: part,
-                        part_count: count,
+                        part_start,
+                        part_count,
                     });
-                    part += count;
                 }
             }
         }
@@ -1196,7 +1217,7 @@ pub(crate) fn cluster_plan(
         num_reads: anneals,
         packed_size: 0,
     };
-    let windows = chunk_plan(Kernel::Sa, &dims, anneals, 1, cost, true, forced_rate, 1)
+    let windows = chunk_plan(Kernel::Sa, &dims, anneals, 1, cost, true, forced_rate, &[])
         .into_iter()
         .map(|c| {
             (
@@ -3588,6 +3609,22 @@ fn encode_batch_storage(
         1
     };
     let parts_i = i32::try_from(parts).unwrap_or(i32::MAX);
+    // The nodes of each part, which price the chunks of a split sweep. A
+    // colour class costs its rows, so unequal classes are not averaged.
+    let part_nodes: Vec<usize> = if parts <= 1 {
+        Vec::new()
+    } else if matrix && (kernel == Kernel::Msa || kernel == Kernel::Gibbs) {
+        cached
+            .topo
+            .colors
+            .counts
+            .iter()
+            .map(|&count| usize::try_from(count).unwrap_or(0))
+            .collect()
+    } else {
+        node_block_sizes(n, parts)
+    };
+    debug_assert!(part_nodes.is_empty() || part_nodes.len() == parts);
     let plan = match plan_override {
         Some(p) => p
             .iter()
@@ -3615,7 +3652,7 @@ fn encode_batch_storage(
             } else {
                 tuning.planning_rate
             },
-            parts,
+            &part_nodes,
         ),
     };
     let mut pooled = Vec::new();
@@ -6953,7 +6990,21 @@ mod tests {
             num_reads: MAX_READS,
             packed_size: 0,
         };
-        let plan = chunk_plan(kernel, &dims, groups, 1, cost, true, Some(rate), parts);
+        let part_nodes = if parts > 1 {
+            node_block_sizes(n, parts)
+        } else {
+            Vec::new()
+        };
+        let plan = chunk_plan(
+            kernel,
+            &dims,
+            groups,
+            1,
+            cost,
+            true,
+            Some(rate),
+            &part_nodes,
+        );
         (plan, dims)
     }
 
@@ -6992,9 +7043,13 @@ mod tests {
                     "{kernel:?} {n}: {} chunks for {sweeps} sweeps",
                     plan.len()
                 );
+                // The first chunk of a sweep takes every class that fits;
+                // only the last may hold the remainder.
                 let third = i32::try_from(n / 3).unwrap();
                 assert!(
-                    plan.iter().all(|chunk| chunk.part_count >= third),
+                    plan.iter()
+                        .filter(|chunk| chunk.part_start == 0)
+                        .all(|chunk| chunk.part_count >= third),
                     "{kernel:?} {n}"
                 );
             }
@@ -7003,14 +7058,17 @@ mod tests {
 
     /// Checks that `plan` covers the parts of every sweep of `dims` in order,
     /// with no gap or overlap, one sweep of one rung per chunk, and that each
-    /// chunk of more than one part fits `budget` at `per_part` updates a part.
+    /// chunk of more than one part fits `budget`, pricing each part by its
+    /// share of `part_nodes` of a `per_sweep` sweep.
     fn assert_part_chunks(
         plan: &[Chunk],
         dims: &BatchDims,
-        parts: i32,
+        part_nodes: &[usize],
         budget: f64,
-        per_part: f64,
+        per_sweep: f64,
     ) {
+        let parts = i32::try_from(part_nodes.len()).unwrap();
+        let total = part_nodes.iter().sum::<usize>() as f64;
         let mut next = (0, 0, 0);
         for chunk in plan {
             assert_eq!(
@@ -7021,16 +7079,21 @@ mod tests {
             assert_eq!(chunk.beta_count, 1, "{chunk:?}");
             assert_eq!(chunk.sweep_count, 1, "{chunk:?}");
             assert!(chunk.part_count >= 1, "{chunk:?}");
-            assert!(
-                chunk.part_count == 1 || f64::from(chunk.part_count) * per_part <= budget,
-                "{chunk:?} costs {} past the budget {budget}",
-                f64::from(chunk.part_count) * per_part
-            );
             let (beta, sweep, part) = next;
-            let part = part + chunk.part_count;
-            assert!(part <= parts, "{chunk:?} overruns {parts} parts");
-            next = if part < parts {
-                (beta, sweep, part)
+            let end = part + chunk.part_count;
+            assert!(end <= parts, "{chunk:?} overruns {parts} parts");
+            let first = usize::try_from(part).unwrap();
+            let last = usize::try_from(end).unwrap();
+            let cost = part_nodes[first..last]
+                .iter()
+                .map(|&nodes| per_sweep * nodes as f64 / total)
+                .sum::<f64>();
+            assert!(
+                chunk.part_count == 1 || cost <= budget,
+                "{chunk:?} costs {cost} past the budget {budget}"
+            );
+            next = if end < parts {
+                (beta, sweep, end)
             } else if usize::try_from(sweep + 1).unwrap() < dims.sweeps_per {
                 (beta, sweep + 1, 0)
             } else {
@@ -7038,6 +7101,54 @@ mod tests {
             };
         }
         assert_eq!(next, (dims.num_betas, 0, 0), "the plan stops early");
+    }
+
+    /// Chunks of a split sweep are priced by the nodes of their colour
+    /// classes, not by the mean class. Classes 4 and 5 each fit the budget
+    /// but not together, so they land in separate chunks, although the mean
+    /// class would fit four to a chunk.
+    #[test]
+    fn chunk_plan_prices_unequal_colour_classes_by_their_nodes() {
+        let class_nodes = [1, 1, 1, 1, 10, 10, 1, 1, 1, 1, 4];
+        let n: usize = class_nodes.iter().sum();
+        let groups = 2usize;
+        let threads = 2usize;
+        let cost = n as f64;
+        let rate = 1.5e3;
+        let dims = BatchDims {
+            n,
+            num_betas: 2,
+            sweeps_per: 2,
+            base_seed: 1,
+            num_threads: threads,
+            num_problems: 1,
+            num_reads: threads,
+            packed_size: 0,
+        };
+        let per_sweep = threads as f64 * n as f64 * cost;
+        let budget = dispatch_budget(Kernel::Msa, groups, 1, Some(rate));
+        let class_cost = |class: usize| per_sweep * class_nodes[class] as f64 / n as f64;
+        assert!(class_cost(4) <= budget && class_cost(5) <= budget);
+        assert!(class_cost(4) + class_cost(5) > budget);
+        assert!(4.0 * per_sweep / class_nodes.len() as f64 <= budget);
+
+        let plan = chunk_plan(
+            Kernel::Msa,
+            &dims,
+            groups,
+            1,
+            cost,
+            true,
+            Some(rate),
+            &class_nodes,
+        );
+        assert_part_chunks(&plan, &dims, &class_nodes, budget, per_sweep);
+        let sweep: Vec<(i32, i32)> = plan[..4]
+            .iter()
+            .map(|chunk| (chunk.part_start, chunk.part_count))
+            .collect();
+        assert_eq!(sweep, [(0, 4), (4, 1), (5, 2), (7, 4)]);
+        assert_eq!(plan.len(), 4 * 2 * 2);
     }
 
     /// A dense multi-spin sweep past the dispatch budget splits into chunks
@@ -7064,6 +7175,7 @@ mod tests {
         };
         let per_sweep = threads as f64 * n as f64 * cost;
         let per_part = per_sweep / colours as f64;
+        let class_nodes = vec![n / colours; colours];
         assert_eq!(
             sweep_parts(Kernel::Msa, Storage::Dense, colours, n),
             colours
@@ -7082,7 +7194,7 @@ mod tests {
             (500.0, &[1, 1, 1, 1, 1, 1, 1, 1]),
             (1.5e3, &[2, 2, 2, 2]),
             (2.0e3, &[3, 3, 2]),
-            (3.5e3, &[4, 4]),
+            (3.5e3, &[6, 2]),
         ];
         for (rate, counts) in cases {
             let budget = dispatch_budget(Kernel::Msa, groups, 1, Some(rate));
@@ -7095,9 +7207,9 @@ mod tests {
                 cost,
                 true,
                 Some(rate),
-                colours,
+                &class_nodes,
             );
-            assert_part_chunks(&plan, &dims, colours_i, budget, per_part);
+            assert_part_chunks(&plan, &dims, &class_nodes, budget, per_sweep);
             let got: Vec<i32> = plan.iter().map(|chunk| chunk.part_count).collect();
             let want: Vec<i32> = counts.repeat(3 * 2);
             assert_eq!(got, want, "rate {rate}");
@@ -7113,7 +7225,7 @@ mod tests {
             cost,
             true,
             Some(1.0e18),
-            colours,
+            &class_nodes,
         );
         assert_eq!(whole.len(), 1);
         for chunk in &whole {
@@ -7121,7 +7233,7 @@ mod tests {
             assert_eq!(chunk.part_count, colours_i);
         }
 
-        let unsplit = chunk_plan(Kernel::Sa, &dims, groups, 1, cost, true, Some(500.0), 1);
+        let unsplit = chunk_plan(Kernel::Sa, &dims, groups, 1, cost, true, Some(500.0), &[]);
         assert_eq!(unsplit.len(), 3 * 2, "one sweep per chunk, not parts");
         for chunk in &unsplit {
             assert_eq!(chunk.part_start, 0);
@@ -7174,8 +7286,8 @@ mod tests {
                 packed_size: 573,
             };
             let groups = cores * 1024;
-            let solo = chunk_plan(kernel, &dims, groups, 1, 1.0, false, None, 1)[0].beta_count;
-            let shared = chunk_plan(kernel, &dims, groups, 2, 1.0, false, None, 1)[0].beta_count;
+            let solo = chunk_plan(kernel, &dims, groups, 1, 1.0, false, None, &[])[0].beta_count;
+            let shared = chunk_plan(kernel, &dims, groups, 2, 1.0, false, None, &[])[0].beta_count;
             assert_eq!(shared, (solo / 2).max(1), "{kernel:?}");
         }
     }
@@ -7198,8 +7310,8 @@ mod tests {
                     let limit = msa_step_limit(n, groups, slice);
                     assert_eq!(
                         limit,
-                        chunk_plan(Kernel::Msa, &dims, groups, 2, 1.0, false, None, 1)[0].beta_count
-                            as usize
+                        chunk_plan(Kernel::Msa, &dims, groups, 2, 1.0, false, None, &[])[0]
+                            .beta_count as usize
                     );
                     assert!((1..=slice.min(MAX_SWEEPS)).contains(&limit));
                     let work = limit as f64 * groups as f64 * n as f64;
@@ -7568,7 +7680,7 @@ mod tests {
                 num_reads: 1,
                 packed_size: 0,
             };
-            let plan = chunk_plan(kernel, &dims, groups, in_flight, 1.0, windows, forced_rate, 1);
+            let plan = chunk_plan(kernel, &dims, groups, in_flight, 1.0, windows, forced_rate, &[]);
             let cover = dims.num_betas.max(1);
             let sweeps = sweeps_per.max(1) as i32;
             prop_assert!(!plan.is_empty());
