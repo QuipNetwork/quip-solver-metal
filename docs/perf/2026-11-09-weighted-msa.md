@@ -1,4 +1,4 @@
-# Weighted MSA measurements, 2026-11-09
+# Weighted multi-spin annealing measurements, 2026-11-09
 
 Weighted multi-spin annealing (MSA) takes 3.3 times the unit kernel's time per job on the Advantage2 ±1.5 jobs. The unit MSA kernel returns the same reads as the committed kernel on ±1 jobs. `WEIGHTED_MSA_COST_FACTOR` in `src/sampler.rs` is 3.5, the measured ratio rounded up.
 
@@ -8,14 +8,23 @@ The host was an Apple M4 Max with 16 logical CPUs and 128 GiB of memory. No mine
 
 ## Commands and method
 
-The baseline is a `git archive` export of `8034ac0`, the branch head before this change, with the new `tests/pm1_rates.rs` copied in. The runs were sequential in one supervised script. Each result covers eight generated jobs on the 4,577-node, 41,515-edge Advantage2 topology, with 64 reads and 4,096 sweeps per job. `median_s` is the upper middle of the eight sorted job times. The digest is the `FNV-1a` hash of every read, described in `2026-10-11-wide-path.md`.
+The baseline is a `git archive` export of `8034ac0`, the branch head before this change, with `tests/pm1_rates.rs` from `7bb6181` copied in. The recipe runs in a subshell with `set -euo pipefail`, so it stops at the first failed command. A failed Cargo run fails its `tee` pipeline, and a `grep` fails when a run prints no result record. The other commands ran at `7bb6181`, which needs no Cargo feature for the driver. On a tree with the `measurements` feature, add `--features measurements` to each command. The runs were sequential in one supervised script. Each result covers eight generated jobs on the 4,577-node, 41,515-edge Advantage2 topology, with 64 reads and 4,096 sweeps per job. `median_s` is the upper middle of the eight sorted job times. The digest is the `FNV-1a` hash of every read, described in `2026-10-11-wide-path.md`.
 
 ```sh
-git archive 8034ac0 | tar -x -C base && cp tests/pm1_rates.rs base/tests/
-(cd base && cargo test --release --test pm1_rates -- --ignored --nocapture)
-cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
-QUIP_PM1_SCALE=wide cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
-(cd base && cargo test --release --test pm1_rates -- --ignored --nocapture)
+(
+  set -euo pipefail
+  mkdir -p base
+  git archive 8034ac0 | tar -x -C base
+  git show 7bb6181:tests/pm1_rates.rs > base/tests/pm1_rates.rs
+  (cd base && cargo test --release --test pm1_rates -- --ignored --nocapture) | tee pm1-base-1.log
+  grep -q '"digest"' pm1-base-1.log
+  cargo test --release --test pm1_rates -- --ignored --nocapture | tee pm1-unit.log
+  grep -q '"digest"' pm1-unit.log
+  QUIP_PM1_SCALE=wide cargo test --release --test pm1_rates -- --ignored --nocapture | tee pm1-wide.log
+  grep -q '"digest"' pm1-wide.log
+  (cd base && cargo test --release --test pm1_rates -- --ignored --nocapture) | tee pm1-base-2.log
+  grep -q '"digest"' pm1-base-2.log
+)
 ```
 
 ## Raw measurements

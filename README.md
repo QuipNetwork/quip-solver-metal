@@ -336,7 +336,11 @@ proofs per second of 128 reads at 16384 sweeps. The chance per job is flat
 from 14336 to 16384 sweeps.
 Three rounds at 7392 sweeps covered 1, 2, 5, 10, and 40 jobs.
 Their largest `max_chunk_ms` was 261. The sweep-range runs peaked at 258 ms.
-See `tests/msa_bench.rs` for the commands to repeat each run.
+Commit `44a4126` removed `tests/msa_bench.rs`, the benchmark that made these
+runs. Its module comment holds the commands to repeat each run, at
+the last revision that holds the file:
+[`tests/msa_bench.rs` at `802af94`](https://gitlab.com/quip.network/quip-solver-metal/-/blob/802af944573e43b1f20ada2ec454cd0f6f3bc374/tests/msa_bench.rs).
+Print it with `git show 802af94:tests/msa_bench.rs`.
 
 ## Tests
 

@@ -192,7 +192,7 @@ pub const MSA_SESSION_MAX_WORDS: usize = 16;
 /// Most reads one multi-spin job gets on CSR storage (CUDA's
 /// `MSA_JOB_MAX_READS`): [`MSA_SESSION_MAX_WORDS`] logical words. A job runs
 /// the count it asks for where its footprint fits the device. Dense-matrix
-/// storage, SA, and Gibbs stay at [`MAX_READS`].
+/// storage, SA, and Gibbs stay at `MAX_READS`.
 pub const MSA_JOB_MAX_READS: usize = MSA_LOGICAL_LANES * MSA_SESSION_MAX_WORDS;
 
 /// Logical 64-lane words per spin that hold `reads` reads, rounded up to a
@@ -7554,16 +7554,27 @@ mod tests {
         for (reads, want) in [
             (0, 32),
             (1, 32),
+            (16, 32),
             (31, 32),
             (32, 32),
             (33, 64),
+            (64, 64),
+            (100, 128),
+            (255, 256),
             (MAX_READS, MAX_READS),
+            (1000, 1024),
             (cap - 1, cap),
             (cap, cap),
             (cap + 1, cap),
             (usize::MAX, cap),
         ] {
-            assert_eq!(simd_rounded_reads(reads), want, "reads {reads}");
+            let rounded = simd_rounded_reads(reads);
+            assert_eq!(rounded, want, "reads {reads}");
+            assert_eq!(rounded % MSA_LANES, 0, "reads {reads} rounded to {rounded}");
+            assert!(
+                (1..=cap / MSA_LANES).contains(&(rounded / MSA_LANES)),
+                "reads {reads} rounded to {rounded}"
+            );
         }
     }
 

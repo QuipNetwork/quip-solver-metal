@@ -1458,7 +1458,7 @@ const MSA_F32_LANE_LIMIT: usize = 4;
 /// Weighted acceptance lane for a colouring and a read count.
 ///
 /// `counts` is `topology.colors.counts`. The largest class times
-/// [`msa_words`] selects [`MsaLane::F32`] at or below [`MSA_F32_LANE_LIMIT`].
+/// [`msa_words`] selects [`MsaLane::F32`] at or below `MSA_F32_LANE_LIMIT`.
 /// A negative count is not a class size.
 #[must_use]
 pub fn msa_weighted_lane(counts: &[i32], reads: usize) -> MsaLane {

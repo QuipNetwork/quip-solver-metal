@@ -231,11 +231,20 @@ pub(crate) const DEFAULT_FIXTURES: std::ops::Range<usize> = 0..6;
 
 /// Port of CUDA `933088c`: each fixture in `range` of the proven list, forced
 /// dense on `kernel`, reaches its proven ground energy with 128 reads of
-/// 8,192 sweeps in 64 beta steps at seed 42.
+/// 8,192 sweeps in 64 beta steps at seed 42. The proven list must hold at
+/// least the six fixtures of the default run.
 pub(crate) fn portfolio_fixtures_run_dense(kernel: Kernel, range: std::ops::Range<usize>) {
     let dev = MetalDevice::open(0).unwrap();
     let p = params(128, 8_192, 128, 42);
     let proven = proven_ground_states();
+    // Fewer proven records would shrink the default run, and an empty list
+    // would pass it without a device run.
+    assert!(
+        proven.len() >= DEFAULT_FIXTURES.end,
+        "{} proven fixtures, fewer than the {} of the default run",
+        proven.len(),
+        DEFAULT_FIXTURES.end
+    );
     let end = range.end.min(proven.len());
     let mut failures = Vec::new();
     for (file, ground) in &proven[range.start..end] {

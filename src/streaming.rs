@@ -113,7 +113,7 @@ const STALL_FACTOR: u32 = 4;
 const STALL_POLL: Duration = Duration::from_micros(250);
 
 /// How long the stream may hold jobs with no chunk completing before it is
-/// treated as wedged: [`STALL_FACTOR`] times the longest gap between
+/// treated as wedged: `STALL_FACTOR` times the longest gap between
 /// completions so far, and never less than `floor`.
 ///
 /// # Examples

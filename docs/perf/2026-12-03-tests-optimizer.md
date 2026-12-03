@@ -4,6 +4,41 @@ The root package now registers 719 tests, down from 785. A plain `cargo test` ru
 
 This change applies the tests-optimizer review of commit `8af1bcc`. The review rules are in the tests-optimizer skill. Since that commit, the branch added 11 tests and removed 6, so the starting count is 785, not the review's 780. The review projected 714 tests. The 719 here is that projection plus the 5 later tests.
 
+## Pipeline baseline at the review
+
+The review measured GitLab data for 50 pipelines from October 10 to November 19, 2026. All 50 came from pushes, and none from merge requests. The times are GitLab's recorded seconds. The p95 column is the nearest-rank percentile at 95 percent.
+
+| Population | Runs | Duration median / p95 | Queue median / p95 | Failed |
+|---|---:|---:|---:|---:|
+| All pipelines | 50 | 206 / 567 s | 1 / 3 s | 5 of 50 |
+| `main` | 15 | 200 / 567 s | 1 / 2 s | 0 of 15 |
+| Other branch pushes | 24 | 138.5 / 470 s | 1 / 3 s | 5 of 24 |
+| Version tags | 11 | 379 / 871 s | 2 / 246 s | 0 of 11 |
+| Successful pipelines | 45 | 218 / 567 s | 1 / 3 s | 0 of 45 |
+
+Across five successful pipelines, the `test` job took 323.3 to 468.9 seconds, with a median of 397.4 seconds. The other job medians were 119 seconds for `build-macos-arm64`, 39 seconds for `dependency-report`, 25 seconds for `upload`, 23 seconds for `release`, and 16 seconds for `dependency-gate`.
+
+The review split one successful `test` job, `18210269282` on `main` at `5155f169`, by command timestamps.
+
+| Job step | Seconds |
+|---|---:|
+| Executor, environment, and checkout | 1.77 |
+| Restore cache | 14.04 |
+| Install rustup, `clippy`, and `rustfmt` | 76.97 |
+| `cargo fmt --check` | 0.27 |
+| `cargo clippy` | 0.26 |
+| `cargo doc` | 4.61 |
+| Debug binary build | 0.11 |
+| Release binary build | 0.08 |
+| `cargo test`, through the last doctest | 209.93 |
+| Archive cache and clean up | 14.27 |
+
+GitLab recorded 323.31 seconds for that job.
+
+## Bottleneck
+
+Test execution takes 209.93 seconds, 65 percent of the traced `test` job and 59 percent of its 353-second pipeline. The median pipeline takes 3 minutes 26 seconds, inside the ten-minute guideline of the tests-optimizer skill. For that reason the review asked for no shards, test selection, or remote cache, and limited pipeline changes to cheap guardrails.
+
 ## Counts
 
 | Run | Registered | Passed | Ignored | Harness seconds |
@@ -34,7 +69,7 @@ Each merge keeps every case of the tests it replaces. A table row names its kern
 | `tests/zero_field_annealing.rs` · all 19 | Ten tests. The four ring wrappers became one table of eight runs. The SA and MSA pairs of the repeat, Max-Cut, one-sweep, Float32, spill, and dense cases each became one test. | 19 → 10 |
 | `src/sampler.rs` · six `unpack_spins_*` tests | One table of four rows. `unpack_spins_round_trips` stays separate. | 6 → 1 |
 | `src/sampler.rs` · `{sa,gibbs,msa}_reads_follow_the_full_seed` | One test over the three kernels. | 3 → 1 |
-| `src/streaming.rs` · `reads_round_up_to_a_full_simdgroup`, `src/sampler.rs` · `simd_rounded_reads_are_whole_msa_words` | One table in `src/sampler.rs`: 0, 1, 31, 32, 33, `MAX_READS`, the cap minus one, the cap, the cap plus one, and `usize::MAX`. | 2 → 1 |
+| `src/streaming.rs` · `reads_round_up_to_a_full_simdgroup`, `src/sampler.rs` · `simd_rounded_reads_are_whole_msa_words` | One table in `src/sampler.rs` with the inputs 0, 1, 16, 31, 32, 33, 64, 100, 255, 256, 1000, 1023, 1024, 1025, and `usize::MAX`. Each row checks the exact result. It also checks that the result divides by `MSA_LANES` and stays within the allowed word count. | 2 → 1 |
 | **Total** | | **38 fewer** |
 
 The MSA ring wrapper in `tests/zero_field_annealing.rs` also checked a copy of the weighted flat-move cutoff, defined in the test file. That check could not fail on a product change, and `src/wide_reference.rs` already tests the product function at the same two hash values. The merged test drops the copy and keeps the 12-spin ferromagnetic ring run.
@@ -72,7 +107,19 @@ The 26 drivers:
 - `tests/msa_dense.rs`: `dense_rates`
 - `tests/sa_dense.rs`: `dense_rates`, `sparse_rates`
 
-This change leaves the other 28 ignored tests as they were. They are release, hardware, or quiet-GPU checks with their own pass conditions, as the review lists.
+This change leaves the other 28 ignored tests as they were. They are release, hardware, or quiet-GPU checks with their own pass conditions. The review proposes one job for each group in the table. The checked-in CI runs none of these jobs, because they have no owner or schedule yet.
+
+| Proposed job | Tests | Count |
+|---|---|---:|
+| Release run with `--features long-tests` | `src/frustration.rs` `prefilter_keeps_the_salts_stage_f_passes`, `src/slots.rs` `observe_points_write_output_without_becoming_checkpoints` and `two_observe_points_do_not_change_the_final_energies_or_spins`, `src/streaming.rs` `a_job_that_passes_only_alone_runs_as_the_only_batch`, `src/lib.rs` `the_advertised_corners_pass_the_session_admission` | 5 |
+| Same release run | `tests/arbitrary_models.rs` `a_degree_62_model_runs_on_msa`, `tests/cluster_device.rs` `a_4577_node_instance_runs`, `tests/gibbs_dense.rs` and `tests/sa_dense.rs` `every_later_portfolio_fixture_runs_dense`, `tests/stream_contract.rs` `a_complete_model_runs_dense_in_the_stream` | 5 |
+| Named hardware or release job | `src/combined.rs` `hardware_all_three_msa_modes_rescore_every_result` (needs the worker binary), `src/sampler.rs` `unit_27545_node_slice_runs_bit_sliced`, `src/streaming.rs` `a_queue_past_one_sweep_runs_in_several_batches`, `tests/msa_dense.rs` `every_later_portfolio_fixture_runs_dense` (plain `#[ignore]`) | 4 |
+| Quiet Metal runner, chunk ceilings | `src/sampler.rs` `float_msa_high_degree_chunks_stay_under_the_ceiling` and `weighted_msa_high_degree_chunks_stay_under_the_ceiling`, `tests/cluster_device.rs` `cluster_chunks_on_other_schedules` and `cluster_chunks_stay_under_the_ceiling`, `tests/dipolar_parity.rs` `largest_dipolar_jobs_command_buffer_times` | 5 |
+| Quiet Metal runner, admission limits | `tests/gibbs_capacity.rs` and `tests/sa_capacity.rs` `the_largest_admitted_high_degree_sweeps_stay_under_400_ms`, `tests/gibbs_dense.rs`, `tests/msa_dense.rs`, and `tests/sa_dense.rs` `the_largest_admitted_dense_sweep_runs`, `tests/gibbs_dense.rs` `dense_rates` | 6 |
+| Hardware job | `tests/msa_spill.rs` `a_200k_node_model_completes`, `spill_layout_rates`, and `the_largest_admitted_spill_sweep_stays_under_400_ms` | 3 |
+| **Total** | | **28** |
+
+A run of `cargo test --all-features -- --ignored` selects 18 of these tests and the 26 measurement drivers together. The `long-tests` feature removes `#[ignore]` from the ten tests in the first two rows, so that run executes them as ordinary tests. Some drivers need environment variables: `capacity_run` reads the `QUIP_BENCH_*` variables, and `checkpoint_trace` reads `QUIP_TRACE_PROBLEMS`. Select tests by name instead of running every ignored test.
 
 ## Binary paths
 
@@ -80,7 +127,7 @@ The conformance and lease tests now start each miner through `env!("CARGO_BIN_EX
 
 `tests/family_compatibility.rs` put its coordinator sockets in `/tmp`. It now takes them from `local_session::scratch_socket`, which places them under `CARGO_TARGET_TMPDIR` with a per-call name.
 
-## Pipeline
+## Pipeline guardrails
 
 Task 25 already pinned the `upload` and `release` images by digest and set a 15-minute default timeout that covers every tag job. This change adds no other timeout.
 
@@ -96,7 +143,11 @@ The review asked for the cause of the three failed attempts in pipeline `3091278
 | `18199773467` | `tesla.local` | `git fetch` could not connect to gitlab.com. No test ran. |
 | `18206198883` | `Mac.carback.int` | Three library tests failed: `the_stream_cap_runs_alone_a_job_that_fails_only_beside_a_second_batch`, `the_advertised_corners_pass_the_session_admission_on_unit_coefficients`, and `the_identity_matches_the_capacity_model`. |
 
-The job that passed ran the same commit, `5155f169`, on `tesla.local`. The three failures compare admission results with the memory of the device that runs them, so they depend on the runner and on other GPU work at the time. Task 25 added the `metal-card` resource group, which runs one test job at a time. No test is flaky under rule 3 on this evidence, because no test passed and failed on the same runner and commit.
+The job that passed ran the same commit, `5155f169`, on `tesla.local`. Rule 3 needs a pass and a failure on the same commit, and nothing more. By that rule, these three tests are flaky candidates. Each one checks admission against the limits of the device that runs it. A runner difference or other GPU work may explain the failures. This evidence does not prove that cause.
+
+Task 25 added the `metal-card` resource group, which runs one test job at a time.
+
+To investigate, rerun the three tests on both runners at one commit while no other GPU work runs. A failure on `Mac.carback.int` alone points to the runner, and the tests then need limits that follow the device. A failure on both runners makes them rule 3 tests to fix or delete.
 
 ## Tests added since the review
 
