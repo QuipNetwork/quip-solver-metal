@@ -720,10 +720,13 @@ pub(crate) fn yield_gate(out: &Sender<StreamResult>, gov: &dyn GpuGovernor) {
 }
 
 /// Emit an empty-graph job's answer directly (no GPU work needed). A job
-/// past `kernel`'s read cap is refused as capacity, as a job with nodes is.
+/// past `kernel`'s read cap or the sweep limit is refused as capacity, as
+/// the direct path refuses it.
 pub(crate) fn answer_empty(out: &Sender<StreamResult>, job: StreamJob, kernel: Kernel) {
     let reads = job.params.num_reads.max(1);
-    let outcome = if reads > sampler::kernel_max_reads(kernel) {
+    let outcome = if reads > sampler::kernel_max_reads(kernel)
+        || job.params.num_sweeps > sampler::MAX_SWEEPS
+    {
         Err(quip_solver_core::SampleError::Capacity)
     } else {
         Ok((0..reads)

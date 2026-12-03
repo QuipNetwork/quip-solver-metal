@@ -331,16 +331,22 @@ fn buffer_sizes(
 }
 
 impl SlotPool {
-    /// Bytes of the buffers [`Self::new`] allocates for the same arguments,
-    /// without allocating them: the admission prices a pool before it builds
-    /// one. A model without a self-loop has two CSR entries per edge.
-    pub(crate) fn bytes(
+    /// Lengths of the buffers [`Self::new`] takes from the buffer pool for
+    /// the same arguments, in the order it takes them, without allocating:
+    /// the runner prices a pool before it builds one. A model without a
+    /// self-loop has two CSR entries per edge.
+    ///
+    /// # Errors
+    ///
+    /// [`SampleError::TooLarge`] when a buffer passes the kernel's 32-bit
+    /// indexing or the device's largest buffer.
+    pub(crate) fn buffer_lens(
         device: &MetalDevice,
         graph: &IsingGraph,
         num_reads: usize,
         capacity: usize,
         sched_stride: usize,
-    ) -> Result<usize, SampleError> {
+    ) -> Result<[u64; 8], SampleError> {
         let threads = MSA_THREADS
             .min(
                 device
@@ -356,10 +362,18 @@ impl SlotPool {
             sched_stride,
             threads,
         )?;
-        Ok(sizes
-            .iter()
-            .map(|&(_, bytes)| usize::try_from(bytes).unwrap_or(usize::MAX))
-            .fold(0, usize::saturating_add))
+        let max = sampler::device_limits(&device.device).max_buffer_bytes as u64;
+        if let Some(&(_, len)) = sizes.iter().find(|&&(_, len)| len > max) {
+            return Err(SampleError::TooLarge(format!(
+                "slot buffer needs {len} bytes, limit is {max}"
+            )));
+        }
+        Ok(sizes.map(|(_, len)| len))
+    }
+
+    /// The topology this pool's CSR and colour buffers come from.
+    pub(crate) fn topology(&self) -> &Arc<CachedTopology> {
+        &self.cached
     }
 
     pub(crate) fn new(

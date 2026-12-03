@@ -528,21 +528,23 @@ impl Pool {
 /// capacity footprint bounds ([`admit_batch`]). The edge bound is the one the
 /// backend identity advertises (`crate::advertised_edges`).
 fn validate(job: &StreamJob) -> Result<(), SampleError> {
-    if job.graph.edges.len() > crate::advertised_edges(Kernel::Msa)
-        || job.params.num_sweeps > sampler::MAX_SWEEPS
-    {
-        return Err(SampleError::TooLarge(
-            "resident job exceeds edge or sweep limit".into(),
-        ));
-    }
     // A slot unit on a cached topology skips `sampler::admit_one`, so the
     // read cap of CSR storage, the only storage a slot runs, applies here.
+    // The read cap and the sweep limit come first, in the order the direct
+    // path checks them, and apply to an empty model too.
     if job.params.num_reads > sampler::MSA_JOB_MAX_READS {
         return Err(SampleError::TooLarge(format!(
             "{} reads exceed the {} reads a multi-spin job gets",
             job.params.num_reads,
             sampler::MSA_JOB_MAX_READS
         )));
+    }
+    if job.graph.edges.len() > crate::advertised_edges(Kernel::Msa)
+        || job.params.num_sweeps > sampler::MAX_SWEEPS
+    {
+        return Err(SampleError::TooLarge(
+            "resident job exceeds edge or sweep limit".into(),
+        ));
     }
     if job.graph.j.len() != job.graph.edges.len() {
         return Err(SampleError::TooLarge(
@@ -1897,25 +1899,86 @@ enum UnitAdmission {
     Fault(SampleError),
 }
 
+/// The bytes the device holds once the two slot pools of `capacity` slots
+/// and schedule stride `stride` for `job` are built beside the `held` pair
+/// and the `screen_bytes` of the screen banks. It counts:
+///
+/// - the held pools' buffers and the topology they share;
+/// - the buffer pool's free list, which stays allocated;
+/// - the topology cache's entry, when the held pools do not hold it;
+/// - the CSR and colour buffers of `job`'s topology, when the cache does
+///   not hold it yet;
+/// - each new pool buffer that no free buffer serves
+///   (`BufferPool::new_bytes`).
+///
+/// # Errors
+///
+/// [`SampleError::TooLarge`] when a new buffer passes the kernel's 32-bit
+/// indexing or the device's largest buffer.
+fn pools_needed(
+    device: &MetalDevice,
+    job: &StreamJob,
+    capacity: usize,
+    stride: usize,
+    held: Option<&[Pool; 2]>,
+    screen_bytes: usize,
+) -> Result<usize, SampleError> {
+    let reads = job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS);
+    let lens = SlotPool::buffer_lens(device, &job.graph, reads, capacity, stride)?;
+    let topology = sampler::csr_topology_bytes(&job.graph);
+    let max = sampler::device_limits(&device.device).max_buffer_bytes;
+    if let Some(&len) = topology.iter().find(|&&len| len > max) {
+        return Err(SampleError::TooLarge(format!(
+            "slot topology buffer needs {len} bytes, limit is {max}"
+        )));
+    }
+    let held_topology = held.map(|pools| pools[0].slots.topology());
+    let held_bytes = held.map_or(0, |pools| {
+        pools.iter().map(|pool| pool.slots.allocated_bytes()).fold(
+            pools[0].slots.topology().allocated_bytes(),
+            usize::saturating_add,
+        )
+    });
+    let entry = device.topology_cache.entry();
+    let entry_bytes = entry
+        .as_ref()
+        .filter(|entry| !held_topology.is_some_and(|held| Arc::ptr_eq(held, entry)))
+        .map_or(0, |entry| entry.allocated_bytes());
+    let new_topology = if entry
+        .as_ref()
+        .is_some_and(|entry| sampler::TopologyCache::holds(entry, &job.graph, true))
+    {
+        0
+    } else {
+        topology
+            .iter()
+            .fold(0usize, |sum, &len| sum.saturating_add(len))
+    };
+    let pair: Vec<u64> = lens.iter().chain(&lens).copied().collect();
+    Ok(held_bytes
+        .saturating_add(screen_bytes)
+        .saturating_add(device.buffer_pool.allocated_bytes())
+        .saturating_add(entry_bytes)
+        .saturating_add(new_topology)
+        .saturating_add(device.buffer_pool.new_bytes(&pair)))
+}
+
 /// The two slot pools of `capacity` slots and schedule stride `stride` for
 /// `job`'s topology and read count. Refuses before allocating when one
 /// sweep of both pools passes the chunk limit (`sampler::check_slot_sweep`),
-/// or when the pair does not fit `usable_bytes` beside the
-/// `reserved_bytes` that the old pools, the screen banks, and the free
-/// buffers hold.
+/// or when [`pools_needed`] beside the `held` pair passes `usable_bytes`.
 fn build_pools(
     device: &MetalDevice,
     job: &StreamJob,
     capacity: usize,
     stride: usize,
-    reserved_bytes: usize,
+    held: Option<&[Pool; 2]>,
+    screen_bytes: usize,
     usable_bytes: usize,
 ) -> Result<[Pool; 2], SampleError> {
     let reads = job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS);
     sampler::check_slot_sweep(&job.graph, reads, capacity, 2)?;
-    let needed = SlotPool::bytes(device, &job.graph, reads, capacity, stride)?
-        .saturating_mul(2)
-        .saturating_add(reserved_bytes);
+    let needed = pools_needed(device, job, capacity, stride, held, screen_bytes)?;
     if needed > usable_bytes {
         let error = crate::capacity::CapacityError::Memory {
             needed,
@@ -2032,17 +2095,17 @@ fn admit_unit(
         } else {
             schedule_len
         };
-        // The old pair stays allocated while the new pair is built.
-        let reserved = pools.as_ref().map_or(0, |ps| {
-            ps.iter()
-                .map(|p| p.slots.allocated_bytes())
-                .fold(0, usize::saturating_add)
-        });
-        let reserved = reserved
-            .saturating_add(screener.map_or(0, Screener::allocated_bytes))
-            .saturating_add(device.buffer_pool.allocated_bytes());
-        // Both pools are empty, so changing storage cannot discard work.
-        match build_pools(device, &job, capacity, stride, reserved, usable_bytes) {
+        // Both pools are empty, so changing storage cannot discard work. The
+        // old pair stays allocated while the new pair is built.
+        match build_pools(
+            device,
+            &job,
+            capacity,
+            stride,
+            pools.as_ref(),
+            screener.map_or(0, Screener::allocated_bytes),
+            usable_bytes,
+        ) {
             Ok(rebuilt) => {
                 *pools = Some(rebuilt);
             }
@@ -5199,9 +5262,9 @@ mod tests {
 
         // Slot pools: a topology cached at 64 reads is hit again at 1,024
         // reads, which skips `admit_one`. The new pair of pools is priced
-        // beside the old pair, so a budget that holds only a 64-read pair
-        // refuses the 1,024-read job with no device time, and the 64-read
-        // job after it runs.
+        // beside the old pair, so a budget just short of that price refuses
+        // the 1,024-read job with no device time, and the 64-read job after
+        // it runs on the held pools.
         let mut preparer = Preparer::default();
         let mut prepare = |reads: usize| {
             let mut unit = job(7, 16);
@@ -5272,24 +5335,22 @@ mod tests {
             UnitAdmission::Done
         ));
         serve(&mut pools, &mut controller, &mut replies);
-        let pair = |reads: usize| {
-            let capacity = batch_size_for_reads(Kernel::Msa, reads);
-            2 * SlotPool::bytes(&device, &job(7, 16).graph, reads, capacity, stride).unwrap()
-        };
-        assert!(pair(sampler::MSA_JOB_MAX_READS) > pair(64));
-        let held = pools
-            .iter()
-            .flatten()
-            .map(|pool| pool.slots.allocated_bytes())
-            .sum::<usize>();
-        let budget = held + device.buffer_pool.allocated_bytes() + pair(64);
+        // The budget falls one byte short of what the 1,024-read pair needs
+        // beside the held 64-read pair, whatever the threadgroup budget makes
+        // of the two pools' widths.
+        let wide_job = prepare(sampler::MSA_JOB_MAX_READS);
+        let budget = pools_needed(
+            &device,
+            &wide_job.job,
+            batch_size_for_reads(Kernel::Msa, sampler::MSA_JOB_MAX_READS),
+            stride,
+            pools.as_ref(),
+            0,
+        )
+        .unwrap()
+            - 1;
         assert!(matches!(
-            admit(
-                prepare(sampler::MSA_JOB_MAX_READS),
-                &mut pools,
-                &mut controller,
-                budget
-            ),
+            admit(wide_job, &mut pools, &mut controller, budget),
             UnitAdmission::Done
         ));
         let reply = replies.try_recv().unwrap();
@@ -5305,7 +5366,15 @@ mod tests {
         serve(&mut pools, &mut controller, &mut replies);
         // A threadgroup budget wide enough that one sweep of both pools
         // passes the chunk limit is refused before any buffer exists.
-        let wide = build_pools(&device, &job(7, 16), 100_000_000, stride, 0, usize::MAX);
+        let wide = build_pools(
+            &device,
+            &job(7, 16),
+            100_000_000,
+            stride,
+            None,
+            0,
+            usize::MAX,
+        );
         assert!(
             matches!(&wide, Err(SampleError::TooLarge(message)) if message.contains("one chunk")),
             "{:?}",

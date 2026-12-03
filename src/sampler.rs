@@ -877,7 +877,7 @@ pub(crate) const fn msa_max_degree(rep: Representation) -> usize {
 /// `capacity::check_ladders` bounds a batch's ladders. It must stay at least
 /// `2 * METAL_ADAPT.max_sweeps`, which a `const _: () = assert!(..)` in
 /// `lib.rs` enforces at compile time.
-pub(crate) const MAX_SWEEPS: usize = 16_777_216;
+pub const MAX_SWEEPS: usize = 16_777_216;
 
 /// Target GPU time for one command buffer, in milliseconds.
 ///
@@ -1496,6 +1496,33 @@ pub(crate) struct CachedTopology {
     pub(crate) col: metal::Buffer,
 }
 
+impl CachedTopology {
+    /// Bytes of the device buffers this topology holds.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        std::iter::once(&self.row)
+            .chain([&self.col])
+            .chain(&self.colors)
+            .map(|buffer| usize::try_from(buffer.length()).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add)
+    }
+}
+
+/// Largest bytes [`TopologyCache::get_or_build`] allocates for the CSR
+/// topology of `graph`: `row_ptr`, `col_ind`, and the three colour arrays,
+/// each at least one `int`. A colouring has at most one class per node, so
+/// its starts and counts hold at most `n` entries each.
+pub(crate) fn csr_topology_bytes(graph: &IsingGraph) -> [usize; 5] {
+    let n = graph.num_nodes();
+    let int = |entries: usize| entries.max(1).saturating_mul(4);
+    [
+        int(n.saturating_add(1)),
+        int(graph.edges.len().saturating_mul(2)),
+        int(n),
+        int(n),
+        int(n),
+    ]
+}
+
 /// Single cached topology. A miss replaces the entry.
 #[derive(Debug, Default)]
 pub(crate) struct TopologyCache {
@@ -1503,6 +1530,22 @@ pub(crate) struct TopologyCache {
 }
 
 impl TopologyCache {
+    /// The cached entry, whatever topology it holds.
+    pub(crate) fn entry(&self) -> Option<std::sync::Arc<CachedTopology>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Whether `entry` is what [`Self::get_or_build`] returns for `graph`.
+    pub(crate) fn holds(entry: &CachedTopology, graph: &IsingGraph, four_color: bool) -> bool {
+        entry.n == graph.num_nodes()
+            && entry.four_color == four_color
+            && entry.kind == TopologyKind::Csr
+            && entry.edges == graph.edges
+    }
+
     pub(crate) fn get_or_build(
         &self,
         device: &crate::metal_device::MetalDevice,
@@ -1648,6 +1691,35 @@ impl BufferPool {
                 checked_buffer(device.new_buffer(len, metal::MTLResourceOptions::StorageModeShared))
             }
         }
+    }
+
+    /// Bytes that [`Self::take`] of each of `lens`, in order, allocates
+    /// anew: a length that a free buffer of `len..=2 * len` bytes serves
+    /// reuses it and allocates nothing.
+    pub(crate) fn new_bytes(&self, lens: &[u64]) -> usize {
+        let mut free: Vec<u64> = self
+            .free
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .map(|buffer| buffer.length())
+            .collect();
+        let mut new = 0usize;
+        for &len in lens {
+            let reused = free
+                .iter()
+                .enumerate()
+                .filter(|&(_, &length)| length >= len && length <= len.saturating_mul(2))
+                .min_by_key(|&(_, &length)| length)
+                .map(|(index, _)| index);
+            match reused {
+                Some(index) => {
+                    free.swap_remove(index);
+                }
+                None => new = new.saturating_add(usize::try_from(len).unwrap_or(usize::MAX)),
+            }
+        }
+        new
     }
 
     /// The smallest free buffer that fits `len`, if any.
@@ -4211,11 +4283,19 @@ fn run_planned(
     wide_i8: bool,
     tuning: Tuning,
 ) -> Result<TunedRun, SampleError> {
+    // The read cap and the sweep limit apply to an empty model too, as the
+    // stream applies them (`resident::validate`).
     if params.num_reads > kernel_max_reads(kernel) {
         return Err(SampleError::TooLarge(format!(
             "{} reads exceed the {} reads a {kernel:?} job gets",
             params.num_reads,
             kernel_max_reads(kernel)
+        )));
+    }
+    if params.num_sweeps > MAX_SWEEPS {
+        return Err(SampleError::TooLarge(format!(
+            "num_sweeps={} exceeds Metal sampler limit {MAX_SWEEPS}",
+            params.num_sweeps
         )));
     }
     if graph.num_nodes() == 0 {

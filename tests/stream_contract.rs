@@ -854,7 +854,9 @@ fn assert_rescored(reads: &[quip_solver_core::SamplerResult], graph: &IsingGraph
 /// 64-read job after them completes.
 #[test]
 fn msa_serves_each_requested_read_count() {
-    use quip_solver_metal::sampler::{msa_words, sample_ising_tuned, Tuning, MSA_JOB_MAX_READS};
+    use quip_solver_metal::sampler::{
+        msa_words, sample_ising_tuned, Tuning, MAX_SWEEPS, MSA_JOB_MAX_READS,
+    };
     let Some(sampler) = open(Kernel::Msa) else {
         return;
     };
@@ -892,12 +894,23 @@ fn msa_serves_each_requested_read_count() {
     let sparse = ring(12);
     let dense = complete_int32(70);
     let empty = IsingGraph::new(Vec::new(), Vec::new(), Vec::new());
-    for (graph, reads) in [
-        (&sparse, MSA_JOB_MAX_READS + 1),
-        (&dense, 257),
-        (&empty, MSA_JOB_MAX_READS + 1),
+    // An empty model past the sweep limit is refused like one past the
+    // read cap.
+    let too_long = SampleParams {
+        num_sweeps: MAX_SWEEPS + 1,
+        ..params(1, 64, 1)
+    };
+    for (graph, reads, sweeps) in [
+        (&sparse, MSA_JOB_MAX_READS + 1, 64),
+        (&dense, 257, 64),
+        (&empty, MSA_JOB_MAX_READS + 1, 64),
+        (&empty, 1, too_long.num_sweeps),
     ] {
-        let refused = sample_ising(&dev, graph, &params(reads, 64, 1), Kernel::Msa).unwrap_err();
+        let asked = SampleParams {
+            num_sweeps: sweeps,
+            ..params(reads, 64, 1)
+        };
+        let refused = sample_ising(&dev, graph, &asked, Kernel::Msa).unwrap_err();
         assert_eq!(
             refused.to_sample_error(),
             SampleError::Capacity,
@@ -934,13 +947,14 @@ fn msa_serves_each_requested_read_count() {
         jobs.len() - 1,
         job(
             "empty-1025",
-            empty,
+            empty.clone(),
             params(MSA_JOB_MAX_READS + 1, 64, 1),
             None,
         ),
     );
+    jobs.insert(jobs.len() - 1, job("empty-sweeps", empty, too_long, None));
     let results = stream(&sampler, jobs, &CancelToken::default(), || {});
-    assert_eq!(results.len(), rows.len() + 3);
+    assert_eq!(results.len(), rows.len() + 4);
     for result in &results {
         let id = id_of(result);
         match (id.strip_prefix("row-"), &result.outcome) {
