@@ -126,17 +126,21 @@ fn a_spilled_run_matches_an_all_threadgroup_run() {
         let all = run(&dev, &graph, &p, whole);
         assert_eq!(all.plan.len(), 1, "{path:?} degree {degree}");
         assert_eq!(all.reads.len(), 64);
-        for (cap, rate) in [
-            (1_000, Some(ONE_CHUNK)),
-            (0, Some(ONE_CHUNK)),
-            (4_999, Some(ONE_CHUNK)),
+        for (cap, rate, exact) in [
+            (1_000, Some(ONE_CHUNK), false),
+            (0, Some(ONE_CHUNK), false),
+            (4_999, Some(ONE_CHUNK), false),
             // Spilled and split into one-sweep windows: the threadgroup
             // prefix persists across every chunk.
-            (1_000, Some(1.0)),
+            (1_000, Some(1.0), false),
+            // The exact -ln(u) comparison in place of the integer lane's
+            // rung threshold table takes the same decisions.
+            (1_000, Some(1.0), true),
         ] {
             let tuning = Tuning {
                 shared_spins_cap: Some(cap),
                 planning_rate: rate,
+                msa_exact_neglog: exact,
                 ..Tuning::default()
             };
             let spilled = run(&dev, &graph, &p, tuning);
@@ -211,6 +215,216 @@ fn a_long_rung_splits_into_sweep_windows() {
             assert_eq!(chunk.sweep_count, 1, "{chunk:?}");
         }
         assert_eq!(split.reads, unsplit.reads, "{path:?}");
+        // Each window rebuilds the rung threshold table of the integer lane,
+        // and the exact -ln(u) comparison takes the same decisions.
+        let exact = run(
+            &dev,
+            &graph,
+            &p,
+            Tuning {
+                planning_rate: Some(1.0),
+                msa_exact_neglog: true,
+                ..Tuning::default()
+            },
+        );
+        assert_eq!(exact.reads, unsplit.reads, "{path:?}");
+    }
+}
+
+/// A planted model on `nodes` nodes and `edges` whose every node has the
+/// local field bound `|h_i| + sum_j |J_ij|` of exactly `bound` milli. An
+/// edge has coupling magnitude `c` milli, or `c - 1` where its flag is set,
+/// so the coefficients have gcd 1 milli and the kernel works in milli
+/// steps. Half the edges of every node are flagged. Every term is
+/// satisfied by the planted state, so its energy is the ground energy,
+/// which the function returns.
+fn planted(
+    nodes: usize,
+    edges: Vec<(usize, usize, bool)>,
+    degree: usize,
+    bound: i64,
+) -> (IsingGraph, i64) {
+    let planted: Vec<f64> = (0..nodes)
+        .map(|i| if (i * 7 + i / 3) % 5 < 2 { -1.0 } else { 1.0 })
+        .collect();
+    let degree = i64::try_from(degree).unwrap();
+    let c = bound * 2 / 3 / degree;
+    let field = bound - (degree * c - degree / 2);
+    assert!(field >= 1 && c >= 2, "bound {bound} degree {degree}");
+    let milli = |m: i64| m as f64 / 1_000.0;
+    let j: Vec<f64> = edges
+        .iter()
+        .map(|&(u, v, less)| -milli(c - i64::from(less)) * planted[u] * planted[v])
+        .collect();
+    let h: Vec<f64> = planted.iter().map(|&s| -milli(field) * s).collect();
+    let spins: Vec<i8> = planted.iter().map(|&s| s as i8).collect();
+    let graph = IsingGraph::new(h, j, edges.iter().map(|&(u, v, _)| (u, v)).collect());
+    let ground = energy_milli(&spins, &graph.h, &graph.j, &graph.edges);
+    (graph, ground)
+}
+
+/// A ring of `n` nodes, `n` even: edge `i` joins `i` and `i + 1` and is
+/// flagged for odd `i`, so each node has one flagged edge.
+fn ring(n: usize, bound: i64) -> (IsingGraph, i64) {
+    let edges = (0..n).map(|i| (i, (i + 1) % n, i % 2 == 1)).collect();
+    planted(n, edges, 2, bound)
+}
+
+/// A bipartite model of degree 30 with `side` nodes per side: left node `i`
+/// joins right node `side + (i + d) % side` for `d` in `0..30`, flagged for
+/// odd `d`, so each node has 15 flagged edges.
+fn bipartite(side: usize, bound: i64) -> (IsingGraph, i64) {
+    let edges = (0..30)
+        .flat_map(|d| (0..side).map(move |i| (i, side + (i + d) % side, d % 2 == 1)))
+        .collect();
+    planted(2 * side, edges, 30, bound)
+}
+
+/// Every replica byte of every word update: per-lane, 1-byte, 2-byte, and
+/// 4-byte work items, at the field bounds on both sides of the 8-bit and
+/// 16-bit packed sums. Each group of eight reads (one replica byte) must
+/// hold a ground-state read, and the host scores every read. The integer
+/// lane keyed by seed, replica, rung, sweep, and spin must return the same
+/// reads whole, in one-sweep windows, with spilled spin words, and with the
+/// exact `-ln(u)` comparison in place of the rung threshold table, including
+/// a ladder that starts at beta zero. The forced float lane runs the same
+/// layouts.
+#[test]
+fn weighted_msa_updates_every_replica_byte() {
+    use quip_solver_core::BetaSchedule;
+    use quip_solver_metal::capacity::MsaLane;
+    use quip_solver_metal::sampler::ReplicaSplit;
+
+    let dev = MetalDevice::open(0).unwrap();
+    let sweeps = 256;
+    // (fixture, (model, ground energy), reads, packed sum bits, ladder from beta 0)
+    let cases = [
+        ("ring", ring(200, 255), 200, 8, false),
+        ("ring", ring(200, 256), 512, 16, false),
+        ("ring", ring(200, 65_535), 1_024, 16, false),
+        ("ring from beta 0", ring(200, 255), 200, 8, true),
+        ("bipartite 30", bipartite(30, 65_536), 200, 32, false),
+        ("bipartite 300", bipartite(300, 255), 512, 8, false),
+        ("bipartite 300", bipartite(300, 65_535), 512, 16, false),
+        ("bipartite 600", bipartite(600, 255), 200, 8, false),
+        ("bipartite 600", bipartite(600, 65_536), 1_024, 32, false),
+    ];
+    let mut splits = HashSet::new();
+    for (name, (graph, ground), reads, bits, from_zero) in cases {
+        let mut p = params(reads, sweeps, 4, 17);
+        // At least beta 2 per unit, where a cost of 2 * 4,286 milli steps
+        // stays inside the cut, so the rungs past it read the threshold
+        // table while the hotter rungs of a large bound keep the exact
+        // comparison.
+        let (hot, cold) = quip_solver_core::beta::default_ising_beta_range(&graph);
+        p.beta_range = Some((if from_zero { 0.0 } else { hot }, cold.max(2.0)));
+        if from_zero {
+            p.schedule = BetaSchedule::Linear;
+        }
+        let label = format!("{name}, {reads} reads, {bits}-bit sums");
+        let check = |out: &TunedRun, what: &str| {
+            assert_eq!(out.reads.len(), reads, "{label} {what}");
+            for read in &out.reads {
+                assert_eq!(
+                    read.energy_milli,
+                    energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+                    "{label} {what}"
+                );
+            }
+            for (group, byte) in out.reads.chunks(8).enumerate() {
+                assert!(
+                    byte.iter().any(|read| read.energy_milli == ground),
+                    "{label} {what}: no ground state in reads {}..{}",
+                    group * 8,
+                    group * 8 + byte.len()
+                );
+            }
+        };
+        let whole = run(
+            &dev,
+            &graph,
+            &p,
+            Tuning {
+                planning_rate: Some(ONE_CHUNK),
+                ..Tuning::default()
+            },
+        );
+        check(&whole, "whole");
+        assert_eq!(whole.plan.len(), 1, "{label}");
+        let layout = whole.weighted_layout.clone().expect("a weighted layout");
+        assert_eq!(layout.sum_bits, bits, "{label}");
+        assert!(
+            layout.table_rungs > 0,
+            "{label}: no rung reads the threshold table"
+        );
+        writeln!(
+            io::stdout().lock(),
+            "{label}: threshold table on {} of {} rungs, splits {:?}",
+            layout.table_rungs,
+            sweeps / 4,
+            layout.splits
+        )
+        .unwrap();
+        splits.extend(layout.splits.iter().copied());
+        let variants = [
+            (
+                "windows",
+                Tuning {
+                    planning_rate: Some(1.0),
+                    ..Tuning::default()
+                },
+            ),
+            (
+                "spilled",
+                Tuning {
+                    planning_rate: Some(ONE_CHUNK),
+                    shared_spins_cap: Some(graph.num_nodes() / 3),
+                    ..Tuning::default()
+                },
+            ),
+            (
+                "exact -ln(u)",
+                Tuning {
+                    planning_rate: Some(ONE_CHUNK),
+                    msa_exact_neglog: true,
+                    ..Tuning::default()
+                },
+            ),
+        ];
+        for (what, tuning) in variants {
+            let out = run(&dev, &graph, &p, tuning);
+            let table_rungs = out.weighted_layout.map(|l| l.table_rungs);
+            let want = if tuning.msa_exact_neglog {
+                0
+            } else {
+                layout.table_rungs
+            };
+            assert_eq!(table_rungs, Some(want), "{label} {what}");
+            assert_eq!(spins(&out.reads), spins(&whole.reads), "{label} {what}");
+        }
+        let float = run(
+            &dev,
+            &graph,
+            &p,
+            Tuning {
+                msa_weighted_lane: Some(MsaLane::F32),
+                ..Tuning::default()
+            },
+        );
+        check(&float, "F32");
+        assert_eq!(
+            float.weighted_layout.map(|l| l.sum_bits),
+            Some(bits),
+            "{label}"
+        );
+    }
+    for split in [
+        ReplicaSplit::Lanes,
+        ReplicaSplit::Bytes(1),
+        ReplicaSplit::Bytes(2),
+        ReplicaSplit::Bytes(4),
+    ] {
+        assert!(splits.contains(&split), "{split:?} never ran: {splits:?}");
     }
 }
 

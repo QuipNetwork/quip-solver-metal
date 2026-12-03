@@ -810,6 +810,116 @@ pub(crate) fn msa_shared_spins(tg_bytes: usize, cap: Option<usize>) -> usize {
     MSA_MAX_NODES.min(fits).min(cap.unwrap_or(usize::MAX))
 }
 
+/// Entries of the I32 rung threshold table at most: quip-solver-cuda's
+/// `MSA_KT_LEN`, `((MSA_MAX_FIELD + 1) * 8 + MSA_ROW) / 2`. The table holds
+/// one unsigned 16-bit entry per cost step and lives in threadgroup memory
+/// beside the spin words, which it never displaces: a dispatch gets the
+/// entries that fit what the spins leave (4,288 beside 6,016 words in 32 KB).
+pub(crate) const MSA_KT_LEN: usize = ((63 + 1) * 8 + 8192) / 2;
+
+/// How the sparse weighted integer-coefficient kernel splits one colour
+/// class's word updates among the threads of a threadgroup
+/// (quip-solver-cuda 62b6dc6a).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplicaSplit {
+    /// One thread per replica lane: a SIMD group updates one word.
+    Lanes,
+    /// A thread updates this many bytes (1, 2, or 4) of one word.
+    Bytes(u8),
+}
+
+/// The work layout of a sparse weighted integer-coefficient dispatch,
+/// bound at buffer 29 of `msa_anneal_weighted`.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightedLayout {
+    /// Largest `|h_i| + sum_j |J_ij|` of the batch, in coefficient steps.
+    pub field_max: i32,
+    /// Bits of one packed partial field sum: 8 below a bound of 256, 16
+    /// below 65,536, else 32. At 16 and 32 bits only a row past one chunk
+    /// of [`MSA_UNIT_MAX_DEG`] neighbours packs its sums; a shorter row sums
+    /// each lane's field on its own, which measured faster.
+    pub sum_bits: u32,
+    /// Entries of the I32 rung threshold table; zero on the F32 lane and
+    /// when every rung keeps the exact `-ln(u)` comparison.
+    pub threshold_entries: usize,
+    /// Rungs of the first problem's ladder that read the table: those whose
+    /// thresholds fit its entries and 16 bits (`rung_test` in
+    /// `kernels/msa.metal`). The others keep the exact comparison.
+    pub table_rungs: usize,
+    /// The split of each colour class, in class order.
+    pub splits: Vec<ReplicaSplit>,
+}
+
+impl WeightedLayout {
+    /// The layout for colour classes of `counts` nodes, `threads` threads
+    /// per threadgroup in SIMD groups of `simd_width`. A class of at most
+    /// one node per full 32-thread SIMD group runs one thread per lane.
+    /// A larger class gives each thread 4, 2, or 1 bytes of a word: the
+    /// fewest bytes whose work items still fit in the threads.
+    fn new(
+        field_max: i32,
+        threshold_entries: usize,
+        rungs: &[(i64, i64, i64)],
+        counts: &[i32],
+        threads: usize,
+        simd_width: usize,
+    ) -> Self {
+        // `(beta_fixed, cut, neglog[65535])` per rung.
+        let table_rungs = rungs
+            .iter()
+            .filter(|&&(beta_fixed, cut, neglog_last)| {
+                let g_lim = i64::from(field_max).min(cut >> 1);
+                g_lim + 2 <= i64::try_from(threshold_entries).unwrap_or(i64::MAX)
+                    && beta_fixed >= (neglog_last + 1) / 2
+            })
+            .count();
+        let sum_bits = if field_max < 256 {
+            8
+        } else if field_max < 65_536 {
+            16
+        } else {
+            32
+        };
+        let splits = counts
+            .iter()
+            .map(|&count| {
+                let count = usize::try_from(count).unwrap_or(0);
+                if simd_width == MSA_LANES && count <= threads / MSA_LANES {
+                    return ReplicaSplit::Lanes;
+                }
+                let mut bytes = 4_usize;
+                while bytes > 1 && count.saturating_mul(4 / bytes * 2) <= threads {
+                    bytes /= 2;
+                }
+                ReplicaSplit::Bytes(bytes as u8)
+            })
+            .collect();
+        Self {
+            field_max,
+            sum_bits,
+            threshold_entries,
+            table_rungs,
+            splits,
+        }
+    }
+
+    /// Buffer 29: `MSA_LAYOUT_*` in `kernels/msa.metal`.
+    fn words(&self) -> Vec<i32> {
+        let mut words = vec![
+            self.field_max,
+            self.sum_bits as i32,
+            i32::try_from(self.threshold_entries).unwrap_or(i32::MAX),
+        ];
+        words.extend(self.splits.iter().map(|split| match split {
+            ReplicaSplit::Lanes => 0,
+            ReplicaSplit::Bytes(bytes) => i32::from(*bytes),
+        }));
+        words
+    }
+}
+
 /// Largest CSR degree the unit kernel's unrolled 20-neighbour prefetch
 /// admits, and the neighbours per row chunk of the weighted lanes' walk.
 /// Zephyr (Advantage2) is degree 20. A nonzero field is a 21st input, which
@@ -1116,6 +1226,10 @@ pub struct Tuning {
     /// model to wide integer coefficients and selects that lane. `None`
     /// selects the lane from the colouring and the read count.
     pub msa_weighted_lane: Option<MsaLane>,
+    /// Gives the sparse weighted I32 lane no rung threshold table, so every
+    /// lane takes the exact `-ln(u)` comparison and tests can compare the
+    /// two on the same draws.
+    pub msa_exact_neglog: bool,
 }
 
 /// Split a beta schedule into chunks whose dispatches each land near
@@ -1889,6 +2003,8 @@ pub(crate) struct EncodedBatch {
     pipeline: metal::ComputePipelineState,
     /// [`PipelineId::name`] of `pipeline`.
     pipeline_name: &'static str,
+    /// The work layout of a sparse weighted integer-coefficient batch.
+    weighted_layout: Option<WeightedLayout>,
     inputs: InputBuffers,
     out: DispatchBuffers,
     dims: BatchDims,
@@ -1994,6 +2110,7 @@ impl EncodedBatch {
                 state_bytes,
                 shared_spins,
                 virtual_threads,
+                weighted,
             } => {
                 self.bind_colors(encoder, *words);
                 bind_color_kernel_chunk(encoder, persist, beta_start, beta_count);
@@ -2013,6 +2130,12 @@ impl EncodedBatch {
                         29,
                         &[*width, part_start, part_count, self.num_parts],
                     );
+                }
+                if let Some((words, table_bytes)) = weighted {
+                    set_bytes_i32s(encoder, 29, words);
+                    if *table_bytes > 0 {
+                        encoder.set_threadgroup_memory_length(1, *table_bytes);
+                    }
                 }
             }
         }
@@ -3429,6 +3552,11 @@ enum KernelEncode {
         /// `V`, the sparse dispatch width the dense-matrix kernel emulates,
         /// bound at slot 29; `None` on CSR storage.
         virtual_threads: Option<i32>,
+        /// The sparse weighted integer-coefficient layout bound at slot 29
+        /// ([`WeightedLayout::words`]), and the bytes of the I32 rung
+        /// threshold table at threadgroup index 1 (zero on the F32 lane,
+        /// which declares no table). `None` on every other entry.
+        weighted: Option<(Vec<i32>, u64)>,
     },
 }
 
@@ -3717,6 +3845,9 @@ fn encode_batch_storage(
             *value = (f64::from(*value) * scale) as f32;
         }
     }
+    // The first problem's (beta_fixed, cut) rungs, which say where the
+    // multi-spin I32 lane builds its rung threshold table.
+    let mut first_rungs = Vec::new();
     let wide_accept = if accept_table {
         let (index, rule) = match kernel {
             Kernel::Sa => (22, crate::wide_tables::AcceptRule::Metropolis),
@@ -3724,6 +3855,16 @@ fn encode_batch_storage(
             Kernel::Msa => (25, crate::wide_tables::AcceptRule::Metropolis),
         };
         let table = crate::wide_tables::wide_accept_buffer(&beta, wide_unit, rule);
+        if kernel == Kernel::Msa {
+            let neglog_last = table[crate::wide_tables::NEGLOG_LEN - 1];
+            first_rungs = table[crate::wide_tables::NEGLOG_LEN..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(rungs)
+                .map(|&[beta_fixed, cut]| (beta_fixed, cut, neglog_last))
+                .collect();
+        }
         Some((index, checked_buffer(device.new_buffer_from_slice(&table))?))
     } else {
         None
@@ -3916,10 +4057,43 @@ fn encode_batch_storage(
     // A unit CSR model past `K` does too, so its threadgroup array is `K`.
     let shared_spins = (weighted_msa || matrix || (unit && past_k)).then_some(k);
     let state_bytes = (shared_spins.map_or(n, |k| k.min(n)).max(1) * 4).div_ceil(16) * 16;
+    // The sparse weighted integer-coefficient entry packs its field sums by
+    // the batch's largest local field, in coefficient steps. Its I32 lane
+    // keeps a rung threshold table of up to MSA_KT_LEN 16-bit entries in the
+    // threadgroup memory the spin words leave, and a rung whose table does
+    // not fit keeps the exact -ln(u) comparison.
+    let packed_msa = kernel == Kernel::Msa && wide && !matrix;
+    let field_max = if packed_msa {
+        let milli = graphs
+            .iter()
+            .filter_map(|graph| crate::representation::max_field_milli(graph))
+            .max()
+            .unwrap_or(0);
+        i32::try_from(milli / i64::from(wide_unit)).map_err(|_| {
+            SampleError::Driver(format!(
+                "a local field of {milli} milli passes the kernel's index"
+            ))
+        })?
+    } else {
+        0
+    };
+    let rung_table_entries = if packed_msa && !weighted_f32 && !tuning.msa_exact_neglog {
+        let spare = tg_limit.saturating_sub(state_bytes + MSA_STATIC_TG_BYTES) / 16 * 8;
+        (usize::try_from(field_max).unwrap_or(0) + 2)
+            .min(MSA_KT_LEN)
+            .min(spare)
+    } else {
+        0
+    };
+    let rung_table_bytes = if packed_msa && !weighted_f32 {
+        (rung_table_entries.max(1) * 2).div_ceil(16) * 16
+    } else {
+        0
+    };
     // `validate_batch_within` refused every batch whose 32-bit kernel
     // indices would pass their range (`capacity::check_indices`).
     if kernel == Kernel::Msa {
-        let need = state_bytes + MSA_STATIC_TG_BYTES;
+        let need = state_bytes + MSA_STATIC_TG_BYTES + rung_table_bytes;
         let have = tg_limit;
         if need > have {
             return Err(SampleError::TooLarge(format!(
@@ -3965,6 +4139,27 @@ fn encode_batch_storage(
         (cached, inputs)
     };
 
+    let weighted_layout = packed_msa.then(|| {
+        WeightedLayout::new(
+            field_max,
+            rung_table_entries,
+            &first_rungs,
+            &cached.topo.colors.counts,
+            threads_per_group,
+            pipeline.thread_execution_width() as usize,
+        )
+    });
+    if let Some(layout) = &weighted_layout {
+        // `set_bytes` takes at most 4 KB; a sparse multi-spin colouring has
+        // at most MSA_SPARSE_MAX_DEG + 1 classes.
+        if layout.words().len() * 4 > 4096 {
+            return Err(SampleError::TooLarge(format!(
+                "{} colour classes pass the weighted multi-spin layout",
+                layout.splits.len()
+            )));
+        }
+    }
+    let rung_table_bytes = rung_table_bytes as u64;
     let cost = match (rep, kernel) {
         // Every word update of the dense-matrix kernel walks all `n`
         // columns, planned at `msa_matrix_rate` column updates per second.
@@ -4190,6 +4385,9 @@ fn encode_batch_storage(
                     state_bytes: state_bytes as u64,
                     shared_spins: shared_spins.map(|k| i32::try_from(k).unwrap_or(i32::MAX)),
                     virtual_threads: matrix.then(|| i32::try_from(msa_width).unwrap_or(i32::MAX)),
+                    weighted: weighted_layout
+                        .as_ref()
+                        .map(|layout| (layout.words(), rung_table_bytes)),
                 },
             )
         }
@@ -4213,6 +4411,7 @@ fn encode_batch_storage(
         queue: device.queue.clone(),
         pipeline: pipeline.clone(),
         pipeline_name: pipeline_id.name(),
+        weighted_layout,
         inputs,
         out,
         dims,
@@ -4455,6 +4654,9 @@ pub struct TunedRun {
     pub storage: crate::capacity::Storage,
     /// Name of the pipeline that ran the anneal. Empty when the graph has no nodes.
     pub pipeline: &'static str,
+    /// How the sparse weighted integer-coefficient kernel split its work.
+    /// `None` on every other pipeline.
+    pub weighted_layout: Option<WeightedLayout>,
 }
 
 /// [`sample_ising`] with the batch kernels' test `tuning`, so tests can
@@ -4537,6 +4739,7 @@ fn run_planned(
             gpu_time_us: 0,
             storage: crate::capacity::Storage::Threadgroup,
             pipeline: "",
+            weighted_layout: None,
         });
     }
 
@@ -4578,6 +4781,7 @@ fn run_planned(
         gpu_time_us: batch.gpu_time_us(),
         storage: batch.storage,
         pipeline: batch.pipeline_name,
+        weighted_layout: batch.weighted_layout.clone(),
     })
 }
 

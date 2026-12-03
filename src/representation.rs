@@ -225,7 +225,7 @@ struct Survey {
 /// The largest local field `|h_i| + Σ_j |J_ij|` of the couplings a kernel
 /// sees, in milli, or `None` when a coefficient is off the milli grid. The
 /// caller checked every endpoint.
-fn max_field_milli(graph: &IsingGraph) -> Option<i64> {
+pub(crate) fn max_field_milli(graph: &IsingGraph) -> Option<i64> {
     let mut field = vec![0_i64; graph.h.len()];
     for (i, &h) in graph.h.iter().enumerate() {
         field[i] = i64::from(to_milli(h)?).abs();
