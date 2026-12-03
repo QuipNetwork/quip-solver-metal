@@ -752,6 +752,14 @@ fn accept_rungs(shape: &ModelShape) -> Option<usize> {
         .then(|| shape.betas.saturating_mul(RUNG_PAIR_BYTES))
 }
 
+/// Bytes of one model's ladder in the slot that holds it: the `f32` beta of
+/// each rung, and on the wide tier each rung's `(beta_fixed, cut)` pair in
+/// the acceptance buffer. Every tier charges them per model.
+#[must_use]
+pub(crate) fn rung_bytes(shape: &ModelShape) -> usize {
+    beta_ladder_bytes(shape).saturating_add(accept_rungs(shape).unwrap_or(0))
+}
+
 /// Carry-over buffers of one model on CSR storage (`csr`) or the dense
 /// tier. They hold the spin state of every node, so they already cover the
 /// nodes past the threadgroup cap.

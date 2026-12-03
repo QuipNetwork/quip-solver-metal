@@ -528,21 +528,8 @@ fn mean_degree(graph: &IsingGraph) -> f64 {
 /// `QUIP_METAL_GIBBS_SEQUENTIAL` operator override selects.
 fn one_sweep_ms(shape: &SweepShape) -> f64 {
     let n = shape.nodes as f64;
-    let table: &[(f64, f64)] = match (shape.kernel, shape.storage) {
-        (kernel, Storage::Dense) => {
-            let rate = match kernel {
-                Kernel::Sa => SA_MATRIX_COLUMNS_PER_SEC,
-                Kernel::Gibbs => GIBBS_MATRIX_COLUMNS_PER_SEC,
-                Kernel::Msa => MSA_MATRIX_COLUMNS_PER_SEC,
-            };
-            return n * n / rate * 1000.0;
-        }
-        (Kernel::Sa, Storage::Threadgroup) => &SA_LOCAL_SWEEP_NS,
-        (Kernel::Sa, Storage::Spill) => &SA_GLOBAL_SWEEP_NS,
-        (Kernel::Gibbs, Storage::Threadgroup) => &GIBBS_SHARED_SWEEP_NS,
-        (Kernel::Gibbs, Storage::Spill) => &GIBBS_SPILL_SWEEP_NS,
-        (Kernel::Msa, Storage::Threadgroup) => &MSA_SHARED_SWEEP_NS,
-        (Kernel::Msa, Storage::Spill) => &MSA_SPILL_SWEEP_NS,
+    let Some(table) = sparse_sweep_ns(shape.kernel, shape.storage) else {
+        return n * n / matrix_columns_per_sec(shape.kernel) * 1000.0;
     };
     let unit_ms = MAX_READS as f64 * n * piecewise_linear(table, shape.degree) / 1e6;
     let parallel = parallel_reads_per_core(shape.kernel) * shape.cores.max(1) as f64;
@@ -554,6 +541,147 @@ fn one_sweep_ms(shape: &SweepShape) -> f64 {
         1.0
     };
     unit_ms * units * crowd * SPARSE_SWEEP_MARGIN
+}
+
+/// The dense-matrix column rate [`one_sweep_ms`] plans `kernel` with.
+const fn matrix_columns_per_sec(kernel: Kernel) -> f64 {
+    match kernel {
+        Kernel::Sa => SA_MATRIX_COLUMNS_PER_SEC,
+        Kernel::Gibbs => GIBBS_MATRIX_COLUMNS_PER_SEC,
+        Kernel::Msa => MSA_MATRIX_COLUMNS_PER_SEC,
+    }
+}
+
+/// The nanoseconds per spin update table of the CSR build of `kernel` on
+/// `storage`, or `None` on dense-matrix storage.
+const fn sparse_sweep_ns(kernel: Kernel, storage: Storage) -> Option<&'static [(f64, f64)]> {
+    Some(match (kernel, storage) {
+        (_, Storage::Dense) => return None,
+        (Kernel::Sa, Storage::Threadgroup) => &SA_LOCAL_SWEEP_NS,
+        (Kernel::Sa, Storage::Spill) => &SA_GLOBAL_SWEEP_NS,
+        (Kernel::Gibbs, Storage::Threadgroup) => &GIBBS_SHARED_SWEEP_NS,
+        (Kernel::Gibbs, Storage::Spill) => &GIBBS_SPILL_SWEEP_NS,
+        (Kernel::Msa, Storage::Threadgroup) => &MSA_SHARED_SWEEP_NS,
+        (Kernel::Msa, Storage::Spill) => &MSA_SPILL_SWEEP_NS,
+    })
+}
+
+/// The planned nanoseconds of one spin update of one read at mean degree
+/// `degree` on `storage`: the cost [`one_sweep_ms`] plans one problem of
+/// [`MAX_READS`] reads with. A CSR update costs its build's table value
+/// times [`SPARSE_SWEEP_MARGIN`]. A dense-matrix update walks a row of
+/// `degree + 1` columns, the row of a complete model, and the
+/// [`MAX_READS`] reads of the problem share that walk.
+pub(crate) fn update_ns(kernel: Kernel, storage: Storage, degree: f64) -> f64 {
+    match sparse_sweep_ns(kernel, storage) {
+        Some(table) => piecewise_linear(table, degree) * SPARSE_SWEEP_MARGIN,
+        None => (degree + 1.0) / matrix_columns_per_sec(kernel) * 1e9 / MAX_READS as f64,
+    }
+}
+
+/// One timed sweep of [`time_one_sweep`]: the measured GPU time beside the
+/// time [`one_sweep_ms`] plans.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SweepTiming {
+    /// Nodes of the synthetic model.
+    pub(crate) nodes: usize,
+    /// The tier the batch ran on.
+    pub(crate) storage: Storage,
+    /// The compute pipeline the batch ran.
+    pub(crate) pipeline: &'static str,
+    /// Mean GPU time of one sweep, in milliseconds.
+    pub(crate) measured_ms: f64,
+    /// [`one_sweep_ms`] of the same batch, in milliseconds.
+    pub(crate) modelled_ms: f64,
+}
+
+/// Sweeps [`time_one_sweep`] runs, each in its own chunk or parts.
+const TIMED_SWEEPS: usize = 4;
+
+/// A circulant model of `nodes` nodes and degree `degree`: node `i` links to
+/// the next `degree / 2` nodes, with unit couplings of hashed sign.
+fn circulant(nodes: usize, degree: usize) -> IsingGraph {
+    let edges: Vec<(usize, usize)> = (0..nodes)
+        .flat_map(|u| (1..=degree / 2).map(move |k| (u, (u + k) % nodes)))
+        .collect();
+    let j = (0..edges.len() as u64)
+        .map(|e| {
+            if (e + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 63 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        })
+        .collect();
+    IsingGraph::new(vec![0.0; nodes], j, edges)
+}
+
+/// Time [`TIMED_SWEEPS`] sweeps of one problem of [`MAX_READS`] reads of a
+/// synthetic degree-`degree` model of `nodes` nodes on `storage`, and plan
+/// the same batch with [`one_sweep_ms`]. CSR tiers follow from `nodes`; a
+/// dense batch is forced onto the matrix.
+///
+/// # Errors
+///
+/// The errors of encoding the batch, and [`SampleError::Driver`] when a
+/// chunk does not complete.
+pub(crate) fn time_one_sweep(
+    device: &crate::metal_device::MetalDevice,
+    kernel: Kernel,
+    storage: Storage,
+    nodes: usize,
+    degree: usize,
+) -> Result<SweepTiming, SampleError> {
+    let graph = circulant(nodes, degree);
+    let params = SampleParams {
+        num_reads: MAX_READS,
+        num_sweeps: TIMED_SWEEPS,
+        sweeps_per_beta: 1,
+        seed: 5,
+        ..Default::default()
+    };
+    let plan: Vec<(i32, i32)> = (0..TIMED_SWEEPS as i32).map(|rung| (rung, 1)).collect();
+    let dense = if storage == Storage::Dense {
+        DenseMode::Forced
+    } else {
+        DenseMode::Off
+    };
+    let mut batch = encode_batch_storage(
+        device,
+        &[(&graph, &params)],
+        kernel,
+        1,
+        Some(&plan),
+        true,
+        Tuning::default(),
+        dense,
+    )?;
+    while batch.commit_next(|| false) {
+        batch.wait_until_completed();
+    }
+    if let Some(status) = batch.failed_status() {
+        return Err(SampleError::Driver(format!(
+            "a timed {} chunk ended {status:?}",
+            batch.pipeline_name
+        )));
+    }
+    let total_us: u64 = batch.chunk_us().iter().sum();
+    Ok(SweepTiming {
+        nodes,
+        storage: batch.storage,
+        pipeline: batch.pipeline_name,
+        measured_ms: total_us as f64 / 1000.0 / TIMED_SWEEPS as f64,
+        modelled_ms: one_sweep_ms(&SweepShape {
+            kernel,
+            storage: batch.storage,
+            nodes,
+            degree: mean_degree(&graph),
+            problems: 1,
+            reads: MAX_READS,
+            in_flight: 1,
+            cores: host_gpu_cores(),
+        }),
+    })
 }
 
 /// Smallest node-block count whose largest block of a `sweep_ms` sweep is

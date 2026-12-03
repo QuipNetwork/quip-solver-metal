@@ -13,8 +13,8 @@
 use clap::Parser;
 use quip_solver_core::{run, CommonArgs, OpenError};
 use quip_solver_metal::cluster::sampler::OtsukaSampler;
-use quip_solver_metal::host_otsuka_identity;
 use quip_solver_metal::streaming::StallPolicy;
+use quip_solver_metal::{host_otsuka_identity, Kernel};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -38,6 +38,20 @@ struct Cli {
     /// past that limit is a configuration error.
     #[arg(long)]
     max_nodes: Option<usize>,
+    /// Print the largest model each connectivity and precision admits on the SA kernel, which
+    /// runs plain jobs, beside the identity `--capabilities` advertises and the planned slowdown
+    /// of each tier, then exit. The grid applies the memory model only; the identity also applies
+    /// the one-sweep limit and the Otsuka degree bound. Opens no device unless `--measure` is
+    /// given.
+    #[arg(long, conflicts_with_all = ["quip_coordinator", "capabilities", "check", "solve"])]
+    probe_capacity: bool,
+    /// Print the probe as JSON. Only with `--probe-capacity`.
+    #[arg(long, requires = "probe_capacity")]
+    json: bool,
+    /// Open the device and time one sweep per tier on a degree-20 model, beside the modelled
+    /// time. Only with `--probe-capacity`.
+    #[arg(long, requires = "probe_capacity")]
+    measure: bool,
 }
 
 fn main() -> ExitCode {
@@ -49,6 +63,14 @@ fn main() -> ExitCode {
         Ok(identity) => identity,
         Err(code) => return code,
     };
+    if cli.probe_capacity {
+        return quip_solver_metal::probe::print_probe(
+            Kernel::Sa,
+            &identity,
+            cli.json,
+            cli.measure.then_some(cli.device),
+        );
+    }
     if cli.common.capabilities {
         return run(identity, &cli.common, || {
             Err::<OtsukaSampler, _>(OpenError("capabilities open no device".into()))
