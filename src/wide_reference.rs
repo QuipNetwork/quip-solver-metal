@@ -20,13 +20,38 @@ use crate::sampler::{build_beta_schedule, sample_ising, Kernel};
 use crate::topology::{fill_h_j_wide, SelfFeedingTopology};
 use crate::wide_tables::{wide_accept_buffer, AcceptRule, NEGLOG_LEN};
 
-fn xorshift32(state: &mut u32) -> u32 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    x
+fn sa_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// The SA kernels' xoshiro128++ stream of one read.
+struct SaRng([u32; 4]);
+
+impl SaRng {
+    /// The stream of read `read` within its problem, keyed as the kernels
+    /// key it: `(base_seed << 32) | read`.
+    fn for_read(base_seed: u32, read: u32) -> Self {
+        let s0 = sa_splitmix64((u64::from(base_seed) << 32) | u64::from(read));
+        let s1 = sa_splitmix64(s0);
+        // Each cast keeps one 32-bit half of the word.
+        Self([s0 as u32, (s0 >> 32) as u32, s1 as u32, (s1 >> 32) as u32])
+    }
+
+    fn next(&mut self) -> u32 {
+        let [a, b, c, d] = &mut self.0;
+        let r = a.wrapping_add(*d).rotate_left(7).wrapping_add(*a);
+        let t = *b << 9;
+        *c ^= *a;
+        *d ^= *b;
+        *b ^= *c;
+        *a ^= *d;
+        *c ^= t;
+        *d = d.rotate_left(11);
+        r
+    }
 }
 
 fn splitmix32(z: &mut u32) -> u32 {
@@ -156,13 +181,10 @@ pub(crate) fn reference_sa(graph: &IsingGraph, params: &SampleParams) -> Vec<Vec
     let (table, rungs) = accept.split_at(NEGLOG_LEN);
     let base = crate::sampler::kernel_seed(params.seed);
     (0..params.num_reads as u32)
-        .map(|thread_id| {
-            let mut rng = (if base == 0 { 1 } else { base }) ^ thread_id.wrapping_mul(12345);
-            if rng == 0 {
-                rng = 1;
-            }
+        .map(|read| {
+            let mut rng = SaRng::for_read(base, read);
             let mut s: Vec<i32> = (0..n)
-                .map(|_| if xorshift32(&mut rng) & 1 == 1 { -1 } else { 1 })
+                .map(|_| if rng.next() & 1 == 1 { -1 } else { 1 })
                 .collect();
             let mut de: Vec<i32> = (0..n).map(|v| -2 * s[v] * field(&c, v, &s)).collect();
             let mut sweeps_left = betas.len() * sweeps_per;
@@ -170,7 +192,7 @@ pub(crate) fn reference_sa(graph: &IsingGraph, params: &SampleParams) -> Vec<Vec
                 for _ in 0..sweeps_per {
                     // One draw per sweep picks the node that sits it out;
                     // the last sweep and a model of one node leave none out.
-                    let draw = xorshift32(&mut rng);
+                    let draw = rng.next();
                     sweeps_left -= 1;
                     let skip = if sweeps_left == 0 || n < 2 {
                         usize::MAX
@@ -186,7 +208,7 @@ pub(crate) fn reference_sa(graph: &IsingGraph, params: &SampleParams) -> Vec<Vec
                         // with r = rng & (NEGLOG_LEN - 1). cut keeps d * beta_fixed inside i64.
                         let flip = d <= 0
                             || (i64::from(d) <= cut && {
-                                let r = (xorshift32(&mut rng) as usize) & (NEGLOG_LEN - 1);
+                                let r = (rng.next() as usize) & (NEGLOG_LEN - 1);
                                 i64::from(d) * beta_fixed < table[r]
                             });
                         if flip {

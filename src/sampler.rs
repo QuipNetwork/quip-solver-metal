@@ -3503,8 +3503,18 @@ fn bind_shared_args(
     enc.set_buffer(15, Some(&inputs.h), 0);
 }
 
+/// `uint` planes of SA buffer 20: the four xoshiro128++ words of each read's
+/// stream, then the node the current sweep leaves out (`kernels/sa.metal`).
+const SA_RNG_PLANES: usize = 5;
+
+/// Bytes of SA buffer 20 for `threads` reads, one `uint` per read in each of
+/// the [`SA_RNG_PLANES`] planes.
+pub(crate) const fn sa_rng_buffer_bytes(threads: usize) -> usize {
+    threads.saturating_mul(SA_RNG_PLANES * 4)
+}
+
 /// SA carry-over buffers (indices 18..21): packed spins, `delta_energy`,
-/// the RNG word, and the running energy of every read, rented from `pool`.
+/// the RNG stream, and the running energy of every read, rented from `pool`.
 ///
 /// The first chunk writes every read's state before any read of it, and
 /// every chunk writes all four at its end, so pooled buffers need no
@@ -3521,10 +3531,10 @@ fn new_sa_persistent(
             device,
             (dims.num_threads * dims.n.max(1) * delta_bytes) as u64,
         )?,
-        // One RNG word, then the sit-out node of the current sweep. The local
-        // kernel reads only the first word. Dense and global SA write the
-        // sit-out node on part 0 and reload it on later parts.
-        pool.take(device, (dims.num_threads * 8) as u64)?,
+        // Four RNG word planes, then the sit-out node of the current sweep.
+        // The local kernel never reads the last plane. Dense and global SA
+        // write the sit-out node on part 0 and reload it on later parts.
+        pool.take(device, sa_rng_buffer_bytes(dims.num_threads) as u64)?,
         pool.take(device, (dims.num_threads * 4) as u64)?, // int energy
     ])
 }
@@ -8503,11 +8513,47 @@ mod tests {
         );
     }
 
+    /// The spins that differ between SA reads 0 and 255 of one run at `seed`,
+    /// node 0 in bit 0. The model has 64 nodes, no field, and no coupling, and
+    /// the run is one sweep at beta 0.3, so every spin flips once and the mask
+    /// is the difference of the two reads' initial spins.
+    fn first_and_last_sa_read_difference(dev: &crate::metal_device::MetalDevice, seed: u64) -> u64 {
+        let graph = IsingGraph::new(vec![0.0; 64], Vec::new(), Vec::new());
+        let params = SampleParams {
+            num_reads: 256,
+            num_sweeps: 1,
+            sweeps_per_beta: 1,
+            beta_range: Some((0.3, 0.3)),
+            seed,
+            ..Default::default()
+        };
+        let reads = sample_ising(dev, &graph, &params, Kernel::Sa).unwrap();
+        assert_eq!(reads.len(), 256);
+        reads[0]
+            .spins
+            .iter()
+            .zip(&reads[255].spins)
+            .enumerate()
+            .fold(0, |mask, (node, (a, b))| mask | (u64::from(a != b) << node))
+    }
+
     #[test]
     fn reads_follow_the_full_seed() {
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
             assert_reads_follow_the_full_seed(kernel);
         }
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        // A generator that is linear in its seed, seeded by XOR, gives every
+        // seed the same difference between two reads.
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let eleven = first_and_last_sa_read_difference(&dev, 11);
+        let twelve = first_and_last_sa_read_difference(&dev, 12);
+        assert_ne!(
+            eleven, twelve,
+            "SA reads 0 and 255 differ by {eleven:#018x} at seeds 11 and 12"
+        );
     }
 
     /// Two problems in one batch with two words each: every (problem, word)

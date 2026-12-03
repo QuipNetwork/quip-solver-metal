@@ -195,16 +195,40 @@ fn the_largest_admitted_dense_sweep_runs() {
 
 /// A complete model one node past the old whole-sweep cap runs on dense
 /// storage. The sweep splits into node blocks. Auto routing and forced
-/// dense both admit it.
+/// dense both admit it, and the reads equal those of whole sweeps.
 #[test]
 fn a_complete_model_past_the_old_sweep_cap_runs_dense() {
     let dev = MetalDevice::open(0).unwrap();
     let (graph, _) = planted_complete(LIMIT_NODES + 1, Precision::Int32);
     let p = params(32, 2, 1, 5);
-    for tuning in [Tuning::default(), dense(Tuning::default())] {
+    // The local CSR build runs each sweep whole. The dense and global builds
+    // resume each later block of a sweep from the carry-over, with the
+    // node the sweep leaves out drawn once on block 0.
+    let sparse = Tuning {
+        force_sparse: true,
+        ..Tuning::default()
+    };
+    let whole = run(&dev, &graph, &p, sparse);
+    assert_eq!(whole.storage, Storage::Threadgroup);
+    assert!(whole.plan.iter().all(|chunk| chunk.part_start == 0));
+    let global = Tuning {
+        sa_global: true,
+        ..sparse
+    };
+    for (tuning, storage) in [
+        (Tuning::default(), Storage::Dense),
+        (dense(Tuning::default()), Storage::Dense),
+        (global, Storage::Spill),
+    ] {
         let out = run(&dev, &graph, &p, tuning);
-        assert_eq!(out.storage, Storage::Dense);
-        assert_eq!(out.reads.len(), 32);
+        assert_eq!(out.storage, storage, "{tuning:?}");
+        assert_eq!(out.reads.len(), 32, "{tuning:?}");
+        assert!(
+            out.plan.iter().any(|chunk| chunk.part_start > 0),
+            "{tuning:?}: {:?}",
+            out.plan
+        );
+        assert_eq!(out.reads, whole.reads, "{tuning:?}");
     }
 }
 

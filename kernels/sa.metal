@@ -6,7 +6,7 @@ using namespace metal;
 // ==============================================================================
 // This kernel mimics D-Wave's cpu_sa.cpp implementation:
 // 1. Delta energy array optimization (pre-compute, update incrementally)
-// 2. xorshift32 RNG
+// 2. xoshiro128++ RNG, one stream per read
 // 3. Sequential variable ordering (spins 0..N-1)
 // 4. Metropolis criterion with threshold optimization (skip if delta_E > 22.18/beta)
 // 5. Efficient neighbor update after each flip
@@ -66,13 +66,78 @@ typedef coef_t stored_t;
 #define SA_STATE thread
 #endif
 
-inline uint xorshift32(thread uint &state) {
-    uint x = state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    state = x;
-    return x;
+// splitmix64 finaliser: seeds each read's stream from the problem seed and
+// the read index within its problem.
+inline ulong sa_splitmix64(ulong x) {
+    x += 0x9E3779B97F4A7C15ul;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ul;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBul;
+    return x ^ (x >> 31);
+}
+
+// The carry-over RNG buffer (buffer 20) holds five planes of `num_threads`
+// words: the four words of each read's stream (`SaRng::load`), then the node
+// the current sweep leaves out.
+#define SA_SIT_OUT_PLANE 4
+
+// Entry of `thread_id` in `plane` of the carry-over RNG buffer, in 64 bits.
+inline ulong sa_plane_index(uint plane, uint num_threads, uint thread_id) {
+    return ulong(plane) * ulong(num_threads) + ulong(thread_id);
+}
+
+// MANDATORY: every read draws from its own stream. Reads that share draws
+// make the same moves once their states match.
+//
+// xoshiro128++ (Blackman and Vigna, 2019): four 32-bit words of state per
+// read, period 2^128 - 1. Same generator as CUDA's sa.cu.
+struct SaRng {
+    uint a, b, c, d;
+
+    // splitmix64 is a bijection that maps zero to a value that is not zero,
+    // so the four words are never all zero.
+    void seed(ulong x) {
+        const ulong s0 = sa_splitmix64(x);
+        const ulong s1 = sa_splitmix64(s0);
+        a = uint(s0);
+        b = uint(s0 >> 32);
+        c = uint(s1);
+        d = uint(s1 >> 32);
+    }
+
+    uint next() {
+        const uint sum = a + d;
+        const uint r = ((sum << 7) | (sum >> 25)) + a;
+        const uint t = b << 9;
+        c ^= a;
+        d ^= b;
+        b ^= c;
+        a ^= d;
+        c ^= t;
+        d = (d << 11) | (d >> 21);
+        return r;
+    }
+
+    void load(device const uint* planes, uint num_threads, uint thread_id) {
+        a = planes[sa_plane_index(0, num_threads, thread_id)];
+        b = planes[sa_plane_index(1, num_threads, thread_id)];
+        c = planes[sa_plane_index(2, num_threads, thread_id)];
+        d = planes[sa_plane_index(3, num_threads, thread_id)];
+    }
+
+    void store(device uint* planes, uint num_threads, uint thread_id) const {
+        planes[sa_plane_index(0, num_threads, thread_id)] = a;
+        planes[sa_plane_index(1, num_threads, thread_id)] = b;
+        planes[sa_plane_index(2, num_threads, thread_id)] = c;
+        planes[sa_plane_index(3, num_threads, thread_id)] = d;
+    }
+};
+
+// One stream per read. `read` is the index within its problem, so the
+// problem's slot in the batch does not change its stream.
+inline SaRng sa_read_rng(uint base_seed, uint read) {
+    SaRng rng;
+    rng.seed((ulong(base_seed) << 32) | ulong(read));
+    return rng;
 }
 
 // Bit-packing helpers for per-read state
@@ -197,7 +262,7 @@ kernel void pure_simulated_annealing(
     device delta_t* persistent_delta_energy [[buffer(19)]], // [num_threads * N] persisted delta_energy
     constant int& sweep_start [[buffer(23)]],              // first sweep of each rung this chunk
     constant int& sweep_count [[buffer(24)]],              // sweeps of each rung this chunk
-    device uint* persistent_rng [[buffer(20)]],            // [2 * num_threads]: rng, then the global sit-out node
+    device uint* persistent_rng [[buffer(20)]],            // [5 * num_threads]: four rng word planes, then the global sit-out node
     device int* persistent_energy [[buffer(21)]],          // [num_threads] persisted current_energy
 
 #ifdef QUIP_WIDE
@@ -259,7 +324,7 @@ kernel void pure_simulated_annealing(
     thread delta_t delta_energy[4593];           // Delta energy
 #endif
 
-    uint rng_state;
+    SaRng rng;
     int current_energy;
 
     // A window [sweep_start, sweep_end) of every rung in this chunk. Only the
@@ -271,27 +336,14 @@ kernel void pure_simulated_annealing(
     if (beta_start == 0 && sweep_start == 0) {
 #endif
         // ── First chunk: random initialization ──────────────
-        // Mix in the read's index within its problem, so the problem's
-        // slot in the batch does not change its stream.
-        uint read = thread_id - problem_id * uint(num_reads);
-        rng_state = (base_seed ? base_seed : 1u) ^ (read * 12345u);
-
-        // A zero xorshift32 state is a fixed point (xorshift(0) == 0), which
-        // freezes this thread's whole RNG stream at a constant. The mixing
-        // above yields 0 whenever base_seed, the host's kernel_seed of the
-        // public seed, equals read * 12345u (e.g. base_seed 12345 at
-        // read 1). Substitute the nonzero state 1; every nonzero mixed
-        // value is preserved unchanged.
-        if (rng_state == 0u) {
-            rng_state = 1u;
-        }
+        rng = sa_read_rng(base_seed, thread_id - problem_id * uint(num_reads));
 
         // Generate random initial state (bit-packed)
         for (int byte_idx = 0; byte_idx < packed_size; byte_idx++) {
             packed_state[uint(byte_idx) * stride] = 0;
         }
         for (int var = 0; var < n; var++) {
-            uint rand_val = xorshift32(rng_state);
+            uint rand_val = rng.next();
             int8_t spin = (rand_val & 1) ? -1 : 1;
             set_spin_packed(var, spin, packed_state, stride);
         }
@@ -333,7 +385,7 @@ kernel void pure_simulated_annealing(
         }
 #endif
 
-        rng_state = persistent_rng[thread_id];
+        rng.load(persistent_rng, uint(num_threads), thread_id);
         current_energy = persistent_energy[thread_id];
     }
 
@@ -362,19 +414,20 @@ kernel void pure_simulated_annealing(
             // later parts, so the stream advances once per sweep.
             uint skip;
 #ifdef QUIP_SA_GLOBAL
+            ulong sit_out_slot = sa_plane_index(SA_SIT_OUT_PLANE, uint(num_threads), thread_id);
             if (part_start == 0) {
-                uint sit_out_draw = xorshift32(rng_state);
+                uint sit_out_draw = rng.next();
                 bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
                 skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
-                persistent_rng[uint(num_threads) + thread_id] = skip;
+                persistent_rng[sit_out_slot] = skip;
             } else {
-                skip = persistent_rng[uint(num_threads) + thread_id];
+                skip = persistent_rng[sit_out_slot];
             }
             int block = (n + num_parts - 1) / num_parts;
             int var_begin = part_start * block;
             int var_end = min((part_start + part_count) * block, n);
 #else
-            uint sit_out_draw = xorshift32(rng_state);
+            uint sit_out_draw = rng.next();
             bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
             skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
             int var_begin = 0;
@@ -394,7 +447,7 @@ kernel void pure_simulated_annealing(
                 // (Metal has no 64-bit multiply overflow trap).
                 bool flip_spin = de <= 0;
                 if (!flip_spin && de <= cut) {
-                    uint rand_val = xorshift32(rng_state);
+                    uint rand_val = rng.next();
                     flip_spin = long(de) * beta_fixed < wide_accept[rand_val & uint(NEGLOG_LEN - 1)];
                 }
 #else
@@ -409,7 +462,7 @@ kernel void pure_simulated_annealing(
                     flip_spin = true;
                 } else {
                     // Get random number
-                    uint rand_val = xorshift32(rng_state);
+                    uint rand_val = rng.next();
 
                     // Accept with probability exp(-delta_energy * beta)
                     float prob = exp(-float(de) * beta);
@@ -478,7 +531,7 @@ kernel void pure_simulated_annealing(
         }
 #endif
 
-        persistent_rng[thread_id] = rng_state;
+        rng.store(persistent_rng, uint(num_threads), thread_id);
         persistent_energy[thread_id] = current_energy;
     }
 

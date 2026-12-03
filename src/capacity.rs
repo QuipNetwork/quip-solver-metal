@@ -32,8 +32,8 @@
 //! correct one without touching the routing.
 
 use crate::sampler::{
-    max_storage_reads, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES, MSA_SPARSE_MAX_DEG,
-    MSA_THREADS, MSA_UNIT_MAX_DEG, SIMD_WIDTH,
+    max_storage_reads, sa_rng_buffer_bytes, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES,
+    MSA_SPARSE_MAX_DEG, MSA_THREADS, MSA_UNIT_MAX_DEG, SIMD_WIDTH,
 };
 use crate::streaming::{batch_size_for_reads, STREAM_IN_FLIGHT};
 use quip_solver_core::IsingGraph;
@@ -772,7 +772,8 @@ fn persistent_buffers(kernel: Kernel, shape: &ModelShape, csr: bool) -> Vec<usiz
 }
 
 /// SA carry-over buffers of one model (`new_sa_persistent`): packed spins,
-/// `delta_energy` per spin, the RNG word, and the running energy, per read.
+/// `delta_energy` per spin, the RNG stream and sit-out node, and the running
+/// energy, per read.
 fn sa_persistent(shape: &ModelShape) -> [usize; 4] {
     let reads = simd_rounded_reads(shape.reads);
     [
@@ -780,7 +781,7 @@ fn sa_persistent(shape: &ModelShape) -> [usize; 4] {
         reads
             .saturating_mul(shape.nodes.max(1))
             .saturating_mul(shape.precision.delta_bytes()),
-        reads.saturating_mul(4),
+        sa_rng_buffer_bytes(reads),
         reads.saturating_mul(4),
     ]
 }
@@ -1839,8 +1840,15 @@ mod tests {
             assert_eq!(fp.storage, Storage::Spill, "{precision:?}");
             assert_eq!(fp.storage.name(Kernel::Sa), "global");
             let reads = simd_rounded_reads(100);
+            assert_eq!(reads, 128);
             let state = reads * 20_000usize.div_ceil(8) + reads * 20_000 * delta_bytes;
             assert!(fp.per_instance_bytes > state, "{precision:?}");
+            // Buffer 20 holds four xoshiro128++ words and the sit-out node of
+            // each padded read, the allocator's size; buffer 21 one energy.
+            let carry = sa_persistent(&shape);
+            assert_eq!(carry[2], 2_560, "{precision:?}");
+            assert_eq!(carry[2], sa_rng_buffer_bytes(reads), "{precision:?}");
+            assert_eq!(carry[3], 512, "{precision:?}");
             let smaller = ModelShape {
                 nodes: SA_MAX_NODES,
                 ..shape

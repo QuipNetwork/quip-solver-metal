@@ -5,10 +5,10 @@
 // DENSE-MATRIX SIMULATED ANNEALING
 // ==============================================================================
 // The host appends this file to kernels/sa.metal, so it reuses that file's
-// typedefs, `xorshift32`, and packed-spin helpers, and it always prepends
-// `#define QUIP_SA_GLOBAL 1`: each read keeps its packed spins and
-// `delta_energy` in the persistent buffers, interleaved by thread. Each
-// update reads one row of an N * N coupling matrix instead of a CSR row, so
+// typedefs, `SaRng` xoshiro128++ stream, and packed-spin helpers, and it
+// always prepends `#define QUIP_SA_GLOBAL 1`: each read keeps its packed
+// spins and `delta_energy` in the persistent buffers, interleaved by thread.
+// Each update reads one row of an N * N coupling matrix instead of a CSR row, so
 // the kernel holds a complete or near-complete model of any degree.
 //
 // Matrix element per build, row-major, one row per node:
@@ -22,7 +22,7 @@
 // a model with a repeated coupler to CSR storage.
 //
 // The reads equal the sparse kernel's for the same seed, bit for bit:
-// - Each thread is one read with the sparse kernel's seed, `xorshift32`
+// - Each thread is one read with the sparse kernel's seed, `SaRng`
 //   stream, sequential spin order, and acceptance rule, and it keeps a
 //   `delta_energy` per spin. A flip updates the delta of every neighbour
 //   of the row, an O(N) walk that adds to each delta exactly the term the
@@ -155,7 +155,7 @@ kernel void sa_matrix_anneal(
     constant int& part_start [[buffer(25)]],               // first node block of this dispatch
     constant int& part_count [[buffer(26)]],               // node blocks in this dispatch
     constant int& num_parts [[buffer(27)]],                // node blocks in one sweep
-    device uint* persistent_rng [[buffer(20)]],            // [2 * num_threads]: rng, then sit-out node
+    device uint* persistent_rng [[buffer(20)]],            // [5 * num_threads]: four rng word planes, then sit-out node
     device int* persistent_energy [[buffer(21)]],          // [num_threads], always 0
 
 #ifdef QUIP_WIDE
@@ -191,22 +191,15 @@ kernel void sa_matrix_anneal(
     device int8_t* packed_state = &persistent_state[thread_id];
     device delta_t* delta_energy = &persistent_delta_energy[thread_id];
 
-    uint rng_state;
+    SaRng rng;
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta_val);
     if (beta_start == 0 && sweep_start == 0 && part_start == 0) {
-        // Mix in the read's index within its problem, so the problem's
-        // slot in the batch does not change its stream.
-        uint read = thread_id - problem_id * uint(num_reads);
-        rng_state = (base_seed ? base_seed : 1u) ^ (read * 12345u);
-        // A zero xorshift32 state is a fixed point; see pure_simulated_annealing.
-        if (rng_state == 0u) {
-            rng_state = 1u;
-        }
+        rng = sa_read_rng(base_seed, thread_id - problem_id * uint(num_reads));
         for (int byte_idx = 0; byte_idx < packed_size; byte_idx++) {
             packed_state[uint(byte_idx) * stride] = 0;
         }
         for (int var = 0; var < n; var++) {
-            uint rand_val = xorshift32(rng_state);
+            uint rand_val = rng.next();
             int8_t spin = (rand_val & 1) ? -1 : 1;
             set_spin_packed(var, spin, packed_state, stride);
         }
@@ -216,7 +209,7 @@ kernel void sa_matrix_anneal(
                 my_matrix + uint(var) * row_elems, my_h_vals);
         }
     } else {
-        rng_state = persistent_rng[thread_id];
+        rng.load(persistent_rng, uint(num_threads), thread_id);
     }
 
     int chunk_end = min(beta_start + beta_count, num_betas);
@@ -238,13 +231,14 @@ kernel void sa_matrix_anneal(
             // and stores it; a later part of the same sweep reloads it, so
             // the stream is not drawn again.
             uint skip;
+            ulong sit_out_slot = sa_plane_index(SA_SIT_OUT_PLANE, uint(num_threads), thread_id);
             if (part_start == 0) {
-                uint sit_out_draw = xorshift32(rng_state);
+                uint sit_out_draw = rng.next();
                 bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
                 skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
-                persistent_rng[uint(num_threads) + thread_id] = skip;
+                persistent_rng[sit_out_slot] = skip;
             } else {
-                skip = persistent_rng[uint(num_threads) + thread_id];
+                skip = persistent_rng[sit_out_slot];
             }
             int block = (n + num_parts - 1) / num_parts;
             int var_begin = part_start * block;
@@ -261,7 +255,7 @@ kernel void sa_matrix_anneal(
                 // (Metal has no 64-bit multiply overflow trap).
                 bool flip_spin = de <= 0;
                 if (!flip_spin && de <= cut) {
-                    uint rand_val = xorshift32(rng_state);
+                    uint rand_val = rng.next();
                     flip_spin = long(de) * beta_fixed < wide_accept[rand_val & uint(NEGLOG_LEN - 1)];
                 }
 #else
@@ -271,7 +265,7 @@ kernel void sa_matrix_anneal(
                 if (de <= 0) {
                     flip_spin = true;
                 } else {
-                    uint rand_val = xorshift32(rng_state);
+                    uint rand_val = rng.next();
                     float prob = exp(-float(de) * beta);
                     float rand_normalized = float(rand_val) / 4294967295.0f;  // 2^32 - 1
                     if (prob > rand_normalized) {
@@ -292,7 +286,7 @@ kernel void sa_matrix_anneal(
         }
     }
 
-    persistent_rng[thread_id] = rng_state;
+    rng.store(persistent_rng, uint(num_threads), thread_id);
     persistent_energy[thread_id] = 0;
 
     bool last = chunk_end >= num_betas && sweep_end >= sweeps_per_beta_val
