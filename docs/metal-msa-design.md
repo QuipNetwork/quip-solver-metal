@@ -80,7 +80,7 @@ budget, and raises `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` at load.
 Apple GPUs allow 32 KB of threadgroup memory per threadgroup with no opt-in.
 Measured on this M4 Max: `maxThreadgroupMemoryLength = 32768`. One `u64` word
 per spin for Advantage2's 4577 spins is 36,616 bytes and does not fit. One
-`uint` word per spin is 18,308 bytes and fits beside the 8 KB threshold row.
+`uint` word per spin is 18,308 bytes and fits.
 
 Consequence: 32 replicas per word, one word per threadgroup. This is the
 single most important divergence from the CUDA kernel.
@@ -112,10 +112,10 @@ splitmix64 seeding with xorshift64 streams. Metal SA uses xorshift32 and
 Metal Gibbs uses xoshiro128** seeded by splitmix32, both persisted per chunk.
 
 Consequence: the Metal multi-spin kernel uses xoshiro128** per thread, four
-`uint` in the layout `persistent_rng` already stores for Gibbs. Only the
-initial words and the threshold rows consume the stream. Sweep offsets are
-a hash of `(seed, problem, word, rung, sweep)`, so resume needs no extra
-state.
+`uint` in the layout `persistent_rng` already stores for Gibbs. The initial
+words and the acceptance planes of each word update come from that stream.
+The node that a sweep leaves out is a hash of the word's seed and the sweep's
+position, so resume needs no extra state.
 
 ### Zero-field models
 
@@ -141,15 +141,16 @@ zero-field Max-Cut lattice through `--solve` on `quip-metal-sa` and
 `quip-metal-msa`. `kernels/msa64.metal` is an experiment that no binary
 loads; it does not have the rule.
 
-### Threshold table
+### Acceptance cutoffs
 
-The CPU and CUDA kernels compare a 64-bit uniform against
-`cut[m] = floor(exp(-2 * beta * m) * 2^64)`. Metal compares a 32-bit uniform
-against `cut[m] = floor(exp(-2 * beta * m) * 2^32)` computed with `float`
-`exp`. Probabilities below `2^-32` round to a cut of 0 and never draw `M >= m`.
-A rung draws 8192 thresholds, so an event with probability under `2^-32` is
-not observable at either width. A `float` mantissa carries 24 bits, adequate for
-a threshold.
+The unit kernels accept a flip of cost `c = 2L - d` with probability
+`exp(-2 * beta * c)`, as a run of Bernoulli successes (`metropolis_lanes`).
+The first step of an odd `d` uses `q1 = exp(-2 * beta)`. The first step of an
+even `d`, and every later step, uses `q2 = exp(-4 * beta)`. Each rung computes
+both with `float` `exp` and stores each as a 32-bit cutoff
+`floor(q * 2^32)`. CUDA uses 64-bit cutoffs. A probability below `2^-32`
+rounds to a cutoff of 0 and never succeeds. A `float` mantissa carries 24 bits,
+adequate for a cutoff.
 
 ### Kernel compilation
 
@@ -183,20 +184,21 @@ and returns each job's credit after its committed chunk finishes.
   `SelfFeedingTopology::colors`, the same buffers Gibbs binds at 16 to 18.
 - **Threadgroup memory.** `state` is `N * 4` bytes of run-time sized memory at
   `[[threadgroup(0)]]`, set per dispatch with
-  `set_threadgroup_memory_length(0, N * 4)`. Static arrays: the 8192-byte
-  threshold row and 64 `uint` cut values. Total at the cap:
-  `6016 * 4 + 8192 + 256 = 32,512 <= 32,768`.
+  `set_threadgroup_memory_length(0, N * 4)`. The static array is the 32
+  lane energy totals. Total at the cap: `6016 * 4 + 128 = 24,192 <= 32,768`.
 - **Update.** For node `i` with own word `b`, neighbour words `s_j`, coupling
   sign `c_j = [J < 0]`: `l_j = c_j ^ b ^ s_j` is set on the replicas where
   bond `j` is satisfied. A field `h != 0` adds `l_h = [h < 0] ^ b`. A Harley
   and Seal carry-save tree counts the 21 inputs into six bit planes. With
-  `d` the bond count including the field and `M` the rung's geometric draw
-  at `row[(i + off) & 8191]`, the flip mask is `L <= (d + M) / 2`, or all ones
-  when `(d + M) / 2 >= d`. `state[i] ^= mask`.
-- **Row.** At every rung, `cut[m] = floor(exp(-2 beta m) * 2^32)` for `m` in
-  `1..=63`, then 8192 draws of `M = max m : u < cut[m]` spread over the
-  threadgroup. Per sweep, `off = splitmix32(seed, problem, word, rung, sweep)
-  & 8191`.
+  `d` the bond count including the field, a lane with `L <= d / 2` flips. A
+  lane of cost `c = 2L - d > 0` flips after its own run of Bernoulli
+  successes (see [Acceptance cutoffs](#acceptance-cutoffs)). `state[i] ^= mask`.
+- **Bernoulli mask.** Each lane compares its own 32-bit uniform with the
+  cutoff, bit by bit from the top. Each bit reads one fresh plane of the
+  thread's xoshiro128** stream, and bit `r` of the plane is lane `r`'s bit.
+  Where the cutoff's bit is 1, lanes with bit 0 succeed. Where that bit is 0,
+  lanes with bit 1 fail. The other lanes stay open. The walk stops when no
+  lane is open or no set bit of the cutoff remains.
 - **Chunking.** `beta_start == 0` seeds the RNG from
   `(base_seed, threadgroup, thread)` and draws random words. Otherwise it
   reloads `persistent_state[threadgroup * N + i]` and
@@ -287,10 +289,13 @@ protocol validates before the sampler. Other inputs still produce valid
 
 ### Diversity
 
-One threshold `M` is shared by the 32 replicas of a word update, as the CPU
-and CUDA kernels share one across 64. Replicas start independent and see
-different `L`, so they separate. The CUDA MR measured a median energy within
-one unit of the CPU solver. This port keeps that coupling.
+Each of the 32 replicas of a word update draws its own acceptance. CUDA made
+the same change in `faa3846e`. The first port shared one threshold `M` across
+the word, and the CPU and CUDA kernels then shared one across 64. Replicas
+that reached one state then made the same moves, and the reads of a job ended
+in one state per word. The fixed-beta tests in `tests/msa_dense.rs` and
+`tests/msa_spill.rs` check each seed against the exact Boltzmann
+distribution. `AGENTS.md` makes these tests mandatory.
 
 ## Deferred at port time, built since
 

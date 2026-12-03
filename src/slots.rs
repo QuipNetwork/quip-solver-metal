@@ -1092,6 +1092,63 @@ pub(crate) fn slot_seed(seed: u64) -> u32 {
     ((seed ^ (seed >> 32)) as u32).max(1)
 }
 
+/// One input of the resident parity checks in the slot and screen tests,
+/// with word 0 of its batch CSR run: the reads that the resident entries
+/// must replay from the same 32-bit word seed.
+#[cfg(test)]
+pub(crate) struct ParityCase {
+    pub(crate) graph: IsingGraph,
+    /// One beta per sweep.
+    pub(crate) schedule: Vec<f32>,
+    pub(crate) word_seed: u32,
+    pub(crate) batch: Vec<SamplerResult>,
+}
+
+/// The resident parity inputs: the two-site fixture (h = [0, 0], J01 = +1,
+/// one sweep at beta 0.35) and a zero-field ±1 circulant of degree 20 on the
+/// most nodes the slots and the screen take (32 sweeps on the default
+/// ladder), each with seed 42 and one sweep per rung.
+#[cfg(test)]
+pub(crate) fn resident_parity_cases(device: &MetalDevice) -> Vec<ParityCase> {
+    let n = sampler::MSA_MAX_NODES;
+    let edges: Vec<(usize, usize)> = (0..n)
+        .flat_map(|i| (1..=10).map(move |d| (i, (i + d) % n)))
+        .collect();
+    let j = (0..edges.len())
+        .map(|e| if e % 3 == 0 { -1.0 } else { 1.0 })
+        .collect();
+    let circulant = IsingGraph::new(vec![0.0; n], j, edges);
+    let two_site = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 1)]);
+    [(two_site, 1, Some((0.35, 0.35))), (circulant, 32, None)]
+        .into_iter()
+        .map(|(graph, sweeps, beta_range)| {
+            let params = SampleParams {
+                num_reads: sampler::MSA_LANES,
+                num_sweeps: sweeps,
+                sweeps_per_beta: 1,
+                beta_range,
+                seed: 42,
+                ..SampleParams::default()
+            };
+            let csr = sampler::Tuning {
+                force_sparse: true,
+                ..sampler::Tuning::default()
+            };
+            let batch = sampler::sample_ising_tuned(device, &graph, &params, Kernel::Msa, csr)
+                .expect("batch CSR reads")
+                .reads;
+            let schedule =
+                sampler::build_beta_schedule(&graph, sweeps, 1, beta_range, params.schedule).0;
+            ParityCase {
+                graph,
+                schedule,
+                word_seed: sampler::kernel_seed(params.seed),
+                batch,
+            }
+        })
+        .collect()
+}
+
 /// The job seed of leg `leg`: the job's own seed for the first leg, and an
 /// independent `SplitMix64` draw for each later one.
 pub(crate) fn leg_seed(seed: u64, leg: usize) -> u64 {
@@ -1889,53 +1946,31 @@ mod tests {
         assert_eq!(alone.1, beside.1[2 * alone.1.len()..]);
 
         // The slot entry draws as the batch CSR entry does: with the same
-        // 32-bit word seed, slot word 0 replays batch word 0 on the two-site
-        // fixture and on a unit model of the most nodes the slots take. The
-        // slot dispatch replays itself, and every energy is the host score.
-        let ring = |n: usize, degree: usize| {
-            let edges: Vec<(usize, usize)> = (0..n)
-                .flat_map(|i| (1..=degree / 2).map(move |d| (i, (i + d) % n)))
-                .collect();
-            let j = (0..edges.len())
-                .map(|e| if e % 3 == 0 { -1.0 } else { 1.0 })
-                .collect();
-            IsingGraph::new(vec![0.0; n], j, edges)
-        };
-        let two_site = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 1)]);
-        for (graph, sweeps, beta_range) in [
-            (two_site, 1, Some((0.35, 0.35))),
-            (ring(sampler::MSA_MAX_NODES, 20), 32, None),
-        ] {
-            let params = SampleParams {
-                num_reads: READS,
-                num_sweeps: sweeps,
-                sweeps_per_beta: 1,
-                beta_range,
-                seed: 42,
-                ..SampleParams::default()
-            };
-            let csr = sampler::Tuning {
-                force_sparse: true,
-                ..sampler::Tuning::default()
-            };
-            let batch =
-                sampler::sample_ising_tuned(&device, &graph, &params, Kernel::Msa, csr).unwrap();
-            let schedule = build_beta_schedule(&graph, sweeps, 1, beta_range, params.schedule).0;
-            let seed = u64::from(sampler::kernel_seed(params.seed));
+        // 32-bit word seed, slot word 0 replays batch word 0 on each resident
+        // parity case. The slot dispatch replays itself, and every energy is
+        // the host score.
+        for case in resident_parity_cases(&device) {
+            let ParityCase {
+                graph,
+                schedule,
+                word_seed,
+                batch,
+            } = case;
+            let sweeps = schedule.len() as i32;
             let n = graph.num_nodes();
             let slot = || {
                 dispatch_slots(
                     &device,
                     std::slice::from_ref(&graph),
                     std::slice::from_ref(&schedule),
-                    &[vec![step(0, seed, 0, sweeps as i32, sweeps as i32)]],
+                    &[vec![step(0, u64::from(word_seed), 0, sweeps, sweeps)]],
                 )
             };
             let (energies, samples) = slot();
             assert_eq!((energies.clone(), samples.clone()), slot(), "{n} nodes");
             let packed = n.div_ceil(8);
             let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-            for (read, batch_read) in batch.reads.iter().enumerate().take(32) {
+            for (read, batch_read) in batch.iter().enumerate() {
                 let spins = unpack_spins(&samples[read * packed..(read + 1) * packed], n);
                 assert_eq!(spins, batch_read.spins, "{n} nodes, read {read}");
                 assert_eq!(
