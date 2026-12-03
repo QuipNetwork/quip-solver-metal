@@ -9,7 +9,7 @@
 //! cargo test --release --test capacity_bench the_harness_writes_one_json_record
 //! QUIP_BENCH_KERNEL=sa QUIP_BENCH_NODES=2000 QUIP_BENCH_DEGREE=20 \
 //!   QUIP_BENCH_PRECISION=int8 QUIP_BENCH_OUT=run.jsonl \
-//!   cargo test --release --test capacity_bench capacity_run -- --ignored --nocapture
+//!   cargo test --release --features measurements --test capacity_bench capacity_run -- --ignored --nocapture
 //! ```
 //!
 //! # Variables
@@ -86,6 +86,13 @@ const MAX_READS: usize = 256;
 const SIMD_WIDTH: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "measurements"),
+    expect(
+        dead_code,
+        reason = "only the capacity_run driver selects the other precisions"
+    )
+)]
 enum Precision {
     Binary,
     Int8,
@@ -93,6 +100,7 @@ enum Precision {
     Float,
 }
 
+#[cfg(feature = "measurements")]
 impl Precision {
     fn parse(text: &str) -> Self {
         match text {
@@ -122,6 +130,7 @@ struct Config {
     sweeps: usize,
 }
 
+#[cfg(feature = "measurements")]
 impl Config {
     fn from_env() -> Self {
         let get = |name: &str| env::var(name).ok();
@@ -507,6 +516,7 @@ fn the_harness_rounds_reads_to_a_simd_group() {
 }
 
 /// One run, configured by the `QUIP_BENCH_*` variables.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "driven by QUIP_BENCH_* variables: see the module documentation"]
 fn capacity_run() {

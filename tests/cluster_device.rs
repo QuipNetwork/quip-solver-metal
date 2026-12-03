@@ -569,6 +569,7 @@ fn cluster_chunks_on_other_schedules() {
 /// Wall time of one production family job: 256 reads at 2,048 sweeps, one
 /// sweep per beta (the session default), on the Advantage2 instance with
 /// full weights, as `quip-metal-otsuka` runs it.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: several seconds of GPU time"]
 #[expect(clippy::print_stderr, reason = "report the measured job time")]

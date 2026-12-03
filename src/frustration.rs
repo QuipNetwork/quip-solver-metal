@@ -607,8 +607,9 @@ mod tests {
     ///
     /// ```text
     /// QUIP_PREFILTER_SALTS=2000000 \
-    ///   cargo test --release --lib prefilter_rate -- --ignored --nocapture
+    ///   cargo test --release --features measurements --lib prefilter_rate -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]
@@ -646,8 +647,9 @@ mod tests {
     /// `QUIP_FRUSTRATION_TRI_ONLY` counts triangles only.
     ///
     /// ```text
-    /// cargo test --release --lib frustration_rate -- --ignored --nocapture
+    /// cargo test --release --features measurements --lib frustration_rate -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]
@@ -689,8 +691,9 @@ mod tests {
     ///
     /// ```text
     /// QUIP_FRUSTRATION_NONCES=100000 QUIP_FRUSTRATION_OUT=counts.csv \
-    ///   cargo test --release --lib frustration_sample -- --ignored --nocapture
+    ///   cargo test --release --features measurements --lib frustration_sample -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "a calibration sample"]
     fn frustration_sample() {

@@ -72,6 +72,11 @@ objc = "0.2"
 # `cargo test` marks these tests `#[ignore]`; `--features long-tests` runs them.
 [features]
 long-tests = []
+# Compiles the measurement, calibration, and profiling drivers. Each one stays
+# `#[ignore]`: select it by name and pass `--ignored`, for example
+# `cargo test --release --features measurements --test pm1_rates --
+# --ignored --nocapture`. A plain `cargo test` does not register them.
+measurements = []
 
 [dev-dependencies]
 quip-solver-conformance = "0.0.18-rc2"

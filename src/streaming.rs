@@ -2137,24 +2137,6 @@ mod tests {
     }
 
     #[test]
-    fn reads_round_up_to_a_full_simdgroup() {
-        // Partial simdgroups leave lanes idle that are issued anyway.
-        assert_eq!(sampler::simd_rounded_reads(1), 32);
-        assert_eq!(sampler::simd_rounded_reads(16), 32);
-        assert_eq!(sampler::simd_rounded_reads(33), 64);
-        // Already aligned counts are untouched, and the cap is never exceeded.
-        assert_eq!(sampler::simd_rounded_reads(64), 64);
-        assert_eq!(
-            sampler::simd_rounded_reads(sampler::MAX_READS),
-            sampler::MAX_READS
-        );
-        assert_eq!(
-            sampler::simd_rounded_reads(usize::MAX),
-            sampler::MSA_JOB_MAX_READS
-        );
-    }
-
-    #[test]
     fn next_seed_answers_empty_graph() {
         let (job_tx, mut job_rx) = tokio::sync::mpsc::channel(4);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(4);

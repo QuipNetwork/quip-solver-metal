@@ -2,8 +2,9 @@
 // Copyright (C) 2025 QUIP Protocol Contributors
 
 //! Real-valued models on the Float32 kernels. Each case is a helper that takes
-//! the kernel, and each kernel module calls the helpers under the case names.
-//! Every read count is a multiple of 32, a whole number of multi-spin words.
+//! the kernel. One test runs a case on every kernel, except the portfolio
+//! case, whose fixture count differs by kernel. Every read count is a
+//! multiple of 32, a whole number of multi-spin words.
 //!
 //! Metal GPU tests: each case returns early when the host has no Metal device.
 
@@ -53,7 +54,7 @@ fn twelve_node_model() -> IsingGraph {
     IsingGraph::new(h, j, edges)
 }
 
-fn a_real_model_returns_exact_energies(kernel: Kernel) {
+fn a_real_model_returns_exact_energies_on(kernel: Kernel) {
     let Some(dev) = device() else {
         return;
     };
@@ -65,15 +66,16 @@ fn a_real_model_returns_exact_energies(kernel: Kernel) {
         ..Default::default()
     };
     let reads = sample_ising(&dev, &graph, &params, kernel).unwrap();
-    assert_eq!(reads.len(), 64);
+    assert_eq!(reads.len(), 64, "{kernel:?}");
     for read in &reads {
-        assert_eq!(read.spins.len(), 12);
-        assert!(read.spins.iter().all(|&s| s == 1 || s == -1));
+        assert_eq!(read.spins.len(), 12, "{kernel:?}");
+        assert!(read.spins.iter().all(|&s| s == 1 || s == -1), "{kernel:?}");
         assert_eq!(
             read.energy_milli,
-            energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
+            energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+            "{kernel:?}"
         );
-        assert!(real_energy(&read.spins, &graph).is_finite());
+        assert!(real_energy(&read.spins, &graph).is_finite(), "{kernel:?}");
     }
 }
 
@@ -134,7 +136,7 @@ fn portfolio_models_reach_their_ground_states(kernel: Kernel, count: usize) {
 /// 64 fields of 1.2e-38: the default schedule's cold beta, about 3.6e38, is
 /// past `f32::MAX` (CUDA commit `7d97e41`). A large coupling alone is
 /// admitted, as in CUDA.
-fn a_model_whose_schedule_overflows_f32_is_refused(kernel: Kernel) {
+fn a_model_whose_schedule_overflows_f32_is_refused_on(kernel: Kernel) {
     let Some(dev) = device() else {
         return;
     };
@@ -147,17 +149,18 @@ fn a_model_whose_schedule_overflows_f32_is_refused(kernel: Kernel) {
     let err = sample_ising(&dev, &graph, &params, kernel).unwrap_err();
     assert!(
         matches!(&err, SampleError::TooLarge(m) if m.contains("beta") && m.contains("f32")),
-        "{err:?}"
+        "{kernel:?}: {err:?}"
     );
     assert_eq!(
         err.to_sample_error(),
-        quip_solver_core::SampleError::Capacity
+        quip_solver_core::SampleError::Capacity,
+        "{kernel:?}"
     );
 }
 
 /// Zero fields with a beta past half of `f32::MAX`: fast math can double beta
 /// first, and `inf * 0` would turn every heat-bath probability into NaN.
-fn a_schedule_past_half_f32_max_is_refused(kernel: Kernel) {
+fn a_schedule_past_half_f32_max_is_refused_on(kernel: Kernel) {
     let Some(dev) = device() else {
         return;
     };
@@ -174,31 +177,39 @@ fn a_schedule_past_half_f32_max_is_refused(kernel: Kernel) {
     let err = sample_ising(&dev, &graph, &params, kernel).unwrap_err();
     assert!(
         matches!(&err, SampleError::TooLarge(m) if m.contains("half of f32::MAX")),
-        "{err:?}"
+        "{kernel:?}: {err:?}"
     );
+}
+
+const KERNELS: [Kernel; 3] = [Kernel::Sa, Kernel::Gibbs, Kernel::Msa];
+
+#[test]
+fn a_real_model_returns_exact_energies() {
+    for kernel in KERNELS {
+        a_real_model_returns_exact_energies_on(kernel);
+    }
+}
+
+#[test]
+fn a_model_whose_schedule_overflows_f32_is_refused() {
+    for kernel in KERNELS {
+        a_model_whose_schedule_overflows_f32_is_refused_on(kernel);
+    }
+}
+
+#[test]
+fn a_schedule_past_half_f32_max_is_refused() {
+    for kernel in KERNELS {
+        a_schedule_past_half_f32_max_is_refused_on(kernel);
+    }
 }
 
 mod sa {
     use super::Kernel;
 
     #[test]
-    fn a_real_model_returns_exact_energies() {
-        super::a_real_model_returns_exact_energies(Kernel::Sa);
-    }
-
-    #[test]
     fn portfolio_models_reach_their_ground_states() {
         super::portfolio_models_reach_their_ground_states(Kernel::Sa, 6);
-    }
-
-    #[test]
-    fn a_model_whose_schedule_overflows_f32_is_refused() {
-        super::a_model_whose_schedule_overflows_f32_is_refused(Kernel::Sa);
-    }
-
-    #[test]
-    fn a_schedule_past_half_f32_max_is_refused() {
-        super::a_schedule_past_half_f32_max_is_refused(Kernel::Sa);
     }
 }
 
@@ -206,57 +217,20 @@ mod gibbs {
     use super::Kernel;
 
     #[test]
-    fn a_real_model_returns_exact_energies() {
-        super::a_real_model_returns_exact_energies(Kernel::Gibbs);
-    }
-
-    #[test]
     fn portfolio_models_reach_their_ground_states() {
         super::portfolio_models_reach_their_ground_states(Kernel::Gibbs, 6);
-    }
-
-    #[test]
-    fn a_model_whose_schedule_overflows_f32_is_refused() {
-        super::a_model_whose_schedule_overflows_f32_is_refused(Kernel::Gibbs);
-    }
-
-    #[test]
-    fn a_schedule_past_half_f32_max_is_refused() {
-        super::a_schedule_past_half_f32_max_is_refused(Kernel::Gibbs);
     }
 }
 
 mod msa {
     use super::Kernel;
 
-    #[test]
-    fn a_real_model_returns_exact_energies() {
-        super::a_real_model_returns_exact_energies(Kernel::Msa);
-    }
-
+    /// Two fixtures keep the slower float lane inside the test budget;
+    /// `long-tests` adds the third. Reads and sweeps stay at the README
+    /// values.
     #[test]
     fn portfolio_models_reach_their_ground_states() {
-        // Two fixtures keep the slower float lane inside the test budget;
-        // reads and sweeps stay at the README values.
-        super::portfolio_models_reach_their_ground_states(Kernel::Msa, 2);
-    }
-
-    #[test]
-    #[cfg_attr(
-        not(feature = "long-tests"),
-        ignore = "adds the third fixture to the two of the default run: run with --features long-tests"
-    )]
-    fn three_portfolio_models_reach_their_ground_states() {
-        super::portfolio_models_reach_their_ground_states(Kernel::Msa, 3);
-    }
-
-    #[test]
-    fn a_model_whose_schedule_overflows_f32_is_refused() {
-        super::a_model_whose_schedule_overflows_f32_is_refused(Kernel::Msa);
-    }
-
-    #[test]
-    fn a_schedule_past_half_f32_max_is_refused() {
-        super::a_schedule_past_half_f32_max_is_refused(Kernel::Msa);
+        let fixtures = if cfg!(feature = "long-tests") { 3 } else { 2 };
+        super::portfolio_models_reach_their_ground_states(Kernel::Msa, fixtures);
     }
 }

@@ -3610,6 +3610,7 @@ mod tests {
         assert_eq!(other.params.num_sweeps, 14_336);
     }
 
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "a benchmark that prints preparation times and asserts none: run with --release --ignored --nocapture"]
     #[expect(
@@ -3927,8 +3928,9 @@ mod tests {
     /// deep survivors drop.
     ///
     /// ```text
-    /// cargo test --release --lib screen_runner_rate -- --ignored --nocapture
+    /// cargo test --release --features measurements --lib screen_runner_rate -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]
@@ -3979,8 +3981,9 @@ mod tests {
     ///
     /// ```text
     /// QUIP_REPLAY=qblocks.json QUIP_REPLAY_PROBLEMS=problems QUIP_REPLAY_OUT=replay.csv \
-    ///   cargo test --release --lib won_qblocks_replay -- --ignored --nocapture
+    ///   cargo test --release --features measurements --lib won_qblocks_replay -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device and fetched qblocks"]
     #[expect(clippy::print_stderr, reason = "the replay reports on stderr")]
@@ -4207,6 +4210,7 @@ mod tests {
 
     /// Per-salt host cost of each preparation step on the Aglais lease
     /// topology, one thread, warm caches, then the eight-worker stage rate.
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "measurement; run with --release --ignored --nocapture"]
     #[expect(clippy::print_stderr, reason = "the measurement is the output")]

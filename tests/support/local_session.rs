@@ -8,7 +8,8 @@
 //! neither reads nor changes a developer's token, each test that runs a
 //! session runs in a child copy of its test binary whose environment holds
 //! only the local test token ([`in_child`]). The socket lives under
-//! `CARGO_TARGET_TMPDIR`.
+//! `CARGO_TARGET_TMPDIR`. [`scratch_socket`] gives a path there to a driver
+//! that binds its own socket. `tests/msa_descent.rs` owns the bind test.
 
 use quip_solver_core::quip_proto::v1::{
     coord_msg, miner_msg,
@@ -17,6 +18,7 @@ use quip_solver_core::quip_proto::v1::{
 };
 use quip_solver_core::{BackendIdentity, CommonArgs, Sampler};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
@@ -124,7 +126,7 @@ impl<T> Drop for AbortOnDrop<T> {
 /// Removes a fallback socket in the scratch root when dropped, on every exit
 /// path. A socket inside the temporary directory goes with the directory.
 #[derive(Debug)]
-struct RemoveOnDrop(Option<PathBuf>);
+pub(super) struct RemoveOnDrop(Option<PathBuf>);
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
@@ -144,7 +146,7 @@ impl Drop for RemoveOnDrop {
 /// Bind a listener at `path`. Only after the bind succeeds does the returned
 /// guard own a fallback socket in `root`, so a failed bind never unlinks a
 /// socket that another listener owns.
-fn bind_socket(
+pub(super) fn bind_socket(
     root: &Path,
     path: &Path,
 ) -> std::io::Result<(std::os::unix::net::UnixListener, RemoveOnDrop)> {
@@ -154,14 +156,30 @@ fn bind_socket(
     Ok((listener, guard))
 }
 
-#[test]
-fn a_failed_bind_keeps_the_other_listeners_socket() {
+/// A coordinator socket address under `CARGO_TARGET_TMPDIR` for a driver
+/// that binds the socket itself. The name holds `name`, the process, and a
+/// call count, so concurrent tests never share a path. A stale file from an
+/// earlier run is removed.
+pub(super) fn scratch_socket(name: &str) -> String {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
     std::fs::create_dir_all(root).unwrap();
-    let path = root.join(format!("taken-{}.sock", std::process::id()));
-    let (_first, _first_guard) = bind_socket(root, &path).unwrap();
-    bind_socket(root, &path).unwrap_err();
-    assert!(path.exists(), "the failed bind removed {}", path.display());
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let path = root.join(format!("{name}-{}-{call}.sock", std::process::id()));
+    assert!(
+        path.as_os_str().len() <= MAX_SOCKET_PATH,
+        "socket path too long: {}",
+        path.display()
+    );
+    if let Err(error) = std::fs::remove_file(&path) {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "{}",
+            path.display()
+        );
+    }
+    format!("unix://{}", path.display())
 }
 
 /// A socket path under `directory`. A path past the `sun_path` limit falls

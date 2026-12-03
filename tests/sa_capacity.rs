@@ -9,7 +9,7 @@
 //!
 //! ```sh
 //! cargo test --test sa_capacity
-//! cargo test --release --test sa_capacity -- --ignored --nocapture
+//! cargo test --release --features measurements --test sa_capacity -- --ignored --nocapture
 //! ```
 
 use std::io::{self, Write};
@@ -202,6 +202,7 @@ fn an_explicit_cap_below_the_local_frame_is_honored() {
 /// Spin-update rates of the local and global builds, and the largest chunk
 /// of the global build at its planned size. For
 /// `docs/perf/2026-11-12-sa-global.md`.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "minutes of device time: run with --release --ignored --nocapture"]
 fn global_state_rates() {

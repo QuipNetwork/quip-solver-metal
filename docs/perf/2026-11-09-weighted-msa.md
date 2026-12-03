@@ -13,8 +13,8 @@ The baseline is a `git archive` export of `8034ac0`, the branch head before this
 ```sh
 git archive 8034ac0 | tar -x -C base && cp tests/pm1_rates.rs base/tests/
 (cd base && cargo test --release --test pm1_rates -- --ignored --nocapture)
-cargo test --release --test pm1_rates -- --ignored --nocapture
-QUIP_PM1_SCALE=wide cargo test --release --test pm1_rates -- --ignored --nocapture
+cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
+QUIP_PM1_SCALE=wide cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
 (cd base && cargo test --release --test pm1_rates -- --ignored --nocapture)
 ```
 

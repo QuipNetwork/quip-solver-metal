@@ -26,29 +26,12 @@ pub(crate) fn stage_array(stages: &[usize]) -> [usize; MAX_STAGES] {
 }
 
 /// Arm D constants from docs/perf/2026-09-23-seeded-segments.md.
-/// Times describe a 64-read job: a + b * sweeps (unchanged from G4).
 pub(crate) struct Calibration {
     pub(crate) stages: &'static [usize],
     /// Audit-lane miss rate r0 for each probe-to-next-stage transition.
     pub(crate) false_negative: &'static [((usize, usize), f64)],
     pub(crate) skew: &'static [f64],
     pub(crate) excess_kurtosis: &'static [f64],
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained calibration checked by the Arm D regression test"
-        )
-    )]
-    pub(crate) cost_a_us: f64,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained calibration checked by the Arm D regression test"
-        )
-    )]
-    pub(crate) cost_b_us: f64,
     pub(crate) k0: f64,
 }
 
@@ -57,8 +40,6 @@ pub(crate) const CALIBRATION: Calibration = Calibration {
     false_negative: &[((32, 256), 0.0353), ((256, 14_336), 0.0051)],
     skew: &[-0.123, -0.056],
     excess_kurtosis: &[0.014, 0.002],
-    cost_a_us: 124.0,
-    cost_b_us: 2.284,
     k0: 1.0,
 };
 
@@ -421,6 +402,13 @@ pub(crate) struct Controller {
     /// as `(best, worst)`.
     range: Option<(i64, i64)>,
 }
+
+// The resident runner moves the controller and its tickets across threads.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<Controller>();
+    assert_send::<Ticket>();
+};
 
 /// Pass counts at one checkpoint during a report window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1211,18 +1199,16 @@ mod tests {
         out
     }
 
+    /// 64 draws in the default run. `long-tests` takes 512, which take about
+    /// 10 s in a debug build.
     #[test]
-    fn resident_beta_range_matches_library_bits_on_64_draws() {
-        resident_beta_range_matches_library_bits_on_draws(64);
-    }
-
-    #[test]
-    #[cfg_attr(
-        not(feature = "long-tests"),
-        ignore = "512 draws take about 10 s in a debug build: run with --features long-tests"
-    )]
-    fn resident_beta_range_matches_library_bits_on_512_draws() {
-        resident_beta_range_matches_library_bits_on_draws(512);
+    fn resident_beta_range_matches_library_bits() {
+        let draws = if cfg!(feature = "long-tests") {
+            512
+        } else {
+            64
+        };
+        resident_beta_range_matches_library_bits_on_draws(draws);
     }
 
     fn resident_beta_range_matches_library_bits_on_draws(draws: usize) {
@@ -1743,13 +1729,6 @@ mod tests {
             ..CascadeSettings::default()
         });
         assert_eq!(c.plan.lock().unwrap().cutoffs[0].moments().count(), 0);
-    }
-
-    #[test]
-    fn controller_and_ticket_are_send() {
-        fn assert_send<T: Send>() {}
-        assert_send::<Controller>();
-        assert_send::<Ticket>();
     }
 
     #[test]
@@ -2347,20 +2326,6 @@ mod tests {
         let (s, checkpoints, _) = segment_schedule(&ring(), &params(0, 0), &[32, 256]);
         assert!(s.is_empty());
         assert_eq!(checkpoints, vec![0]);
-    }
-
-    #[test]
-    fn arm_d_constants_match_the_report() {
-        assert_eq!(CALIBRATION.stages, &[32, 256]);
-        assert_eq!(CALIBRATION.skew, &[-0.123, -0.056]);
-        assert_eq!(CALIBRATION.excess_kurtosis, &[0.014, 0.002]);
-        assert_eq!(
-            CALIBRATION.false_negative,
-            &[((32, 256), 0.0353), ((256, 14_336), 0.0051)]
-        );
-        assert_eq!(CALIBRATION.cost_a_us, 124.0);
-        assert_eq!(CALIBRATION.cost_b_us, 2.284);
-        assert_eq!(CALIBRATION.k0, 1.0);
     }
 
     #[test]

@@ -345,12 +345,9 @@ cargo test -- --test-threads=1                       # the default run, as CI ru
 cargo test --features long-tests -- --test-threads=1 # adds the tests that take more than ten seconds
 ```
 
-To run the CI deadline check, build both binary profiles, then run the tests
-with the deadline variables:
+To run the CI deadline check, run the tests with the deadline variables:
 
 ```sh
-cargo build --bins
-cargo build --release --bins
 RUSTC_BOOTSTRAP=1 \
 RUST_TEST_TIME_UNIT=10000,30000 \
 RUST_TEST_TIME_INTEGRATION=10000,30000 \
@@ -365,14 +362,20 @@ CI uses a macOS runner and fails any test that takes more than 30 seconds.
 The default run skips tests that take more than ten seconds in a dev build.
 Run those tests with `--features long-tests` before a release.
 
-The measurement tests carry a plain `#[ignore]`, and `long-tests` does not
-run them. Each one takes minutes to hours of device time, or reports a timing
-instead of checking a property. Two examples follow. `tests/msa_bench.rs` times one problem through both kernels at a job
-shape the environment sets. `tests/probe_screen.rs` draws fresh nonces on the
-testnet's own instance distribution and runs each nonce through a list of
-read and sweep shapes. That measures what a short probe says about the full
-job. Each file's module comment carries its commands and its environment
-knobs.
+The hardware tests that need minutes of device time, a quiet GPU, or input
+files carry a plain `#[ignore]`, and `long-tests` does not run them.
+
+The measurement, calibration, and profiling drivers report a rate, a digest,
+or a trace instead of checking a property. A plain `cargo test` does not
+compile them. The `measurements` feature compiles them, and each one stays
+ignored, so select it by name:
+
+```sh
+cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
+```
+
+Each driver's comment carries its command and its environment variables.
+`tests/capacity_bench_grid.sh` builds `capacity_run` with the feature.
 
 ## License
 

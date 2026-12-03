@@ -19,6 +19,10 @@ mod charged_ice;
 #[path = "support/descent_session.rs"]
 mod descent_session;
 #[path = "support/local_session.rs"]
+#[expect(
+    dead_code,
+    reason = "the scratch socket serves drivers that bind their own socket"
+)]
 mod local_session;
 
 use std::sync::Mutex;
@@ -47,9 +51,23 @@ use quip_solver_metal::sampler::{sample_ising, Kernel};
 use quip_solver_metal::streaming::StallPolicy;
 use quip_solver_metal::{MsaTag, TaggedSampler};
 
+/// The parity fixture. It must hold the two nonces of 64 reads that the
+/// support module names, so a truncated or empty fixture fails every golden
+/// test instead of passing it with nothing to compare.
 fn fixture() -> Fixture {
     let text = std::fs::read_to_string(charged_ice::FIXTURE).expect("the parity fixture");
-    serde_json::from_str(&text).expect("fixture JSON")
+    let fixture: Fixture = serde_json::from_str(&text).expect("fixture JSON");
+    let nonces: Vec<&str> = fixture.records.iter().map(|r| r.nonce.as_str()).collect();
+    assert_eq!(nonces, charged_ice::NONCES, "fixture nonces");
+    assert!(
+        fixture
+            .records
+            .iter()
+            .all(|r| r.reads == charged_ice::READS),
+        "every fixture record holds {} reads",
+        charged_ice::READS
+    );
+    fixture
 }
 
 /// Regenerate the instance of a record and check both digests first.
@@ -74,15 +92,16 @@ fn start_reads(record: &Record, instance: &Instance) -> Vec<Vec<i8>> {
     charged_ice::reads(instance.h().len(), record.read_seed, record.reads)
 }
 
+/// A failed bind leaves the socket of the listener that holds the path. This
+/// target owns the test of the shared session module.
 #[test]
-fn the_fixture_covers_two_nonces_of_64_reads() {
-    let fixture = fixture();
-    let nonces: Vec<&str> = fixture.records.iter().map(|r| r.nonce.as_str()).collect();
-    assert_eq!(nonces, charged_ice::NONCES);
-    assert!(fixture
-        .records
-        .iter()
-        .all(|r| r.reads == charged_ice::READS));
+fn a_failed_bind_keeps_the_other_listeners_socket() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(root).unwrap();
+    let path = root.join(format!("taken-{}.sock", std::process::id()));
+    let (_first, _first_guard) = local_session::bind_socket(root, &path).unwrap();
+    local_session::bind_socket(root, &path).unwrap_err();
+    assert!(path.exists(), "the failed bind removed {}", path.display());
 }
 
 #[test]

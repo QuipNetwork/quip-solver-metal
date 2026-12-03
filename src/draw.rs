@@ -363,6 +363,7 @@ mod tests {
 
     /// Aglais-sized draws: fields from {0}, couplings from {-1, 1}, and the
     /// same with two-value fields, against the reference draw.
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "measurement; run with --release --ignored --nocapture"]
     #[expect(clippy::print_stderr, reason = "the measurement is the output")]

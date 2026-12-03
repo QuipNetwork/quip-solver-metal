@@ -385,25 +385,3 @@ pub(crate) fn permissive_target() -> Target {
         max_proof_solutions: u32::MAX,
     }
 }
-
-/// Path of a binary in this crate's target profile, built if needed.
-pub(crate) fn miner_binary(name: &str) -> String {
-    let status = std::process::Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--release",
-            "-p",
-            "quip-solver-metal",
-            "--bin",
-            name,
-        ])
-        .status()
-        .expect("cargo build");
-    assert!(status.success(), "failed to build {name}");
-    let mut path = std::env::current_exe().expect("test exe path");
-    path.pop();
-    path.pop();
-    path.push(name);
-    assert!(path.exists(), "missing binary {}", path.display());
-    path.to_string_lossy().into_owned()
-}

@@ -9,7 +9,7 @@ The host was an Apple M4 Max. Other agents used the host during the runs. The on
 ## Commands and method
 
 ```sh
-cargo test --release --test gibbs_capacity -- --ignored --nocapture --test-threads=1 spill_rates
+cargo test --release --features measurements --test gibbs_capacity -- --ignored --nocapture --test-threads=1 spill_rates
 ```
 
 `spill_rates` in `tests/gibbs_capacity.rs` runs circulant models with 64 sweeps at 4 sweeps per rung, on four coefficient paths. The unit path runs the int8 build. Two milli paths run on `int` and `int8_t` storage. The last path is Float32. For each model it records the median GPU time of three runs in one command buffer, and the spin updates per second, where one update advances one read by one spin. It then runs the model with the production chunk plan and records the chunk count and the largest chunk's GPU time. A model of 4,000 nodes runs on both builds. For the spill build on this model, the test caps the threadgroup prefix at 1,000 spins, so 3,000 spins live in device memory. A larger model runs only on the spill build, with the full prefix of 4,800 spins.
@@ -67,7 +67,7 @@ The spill build skips the device energy, which the host never reads because it r
 
 ## Digests
 
-The pm1 digests in the table below come from `cargo test --release --test pm1_rates -- --ignored --nocapture`, with `QUIP_PM1_SCALE=wide` and `QUIP_PM1_SCALE=float` for the weighted and Float32 multi-spin annealing jobs. Every digest equals its value before this change.
+The pm1 digests in the table below come from `cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture`, with `QUIP_PM1_SCALE=wide` and `QUIP_PM1_SCALE=float` for the weighted and Float32 multi-spin annealing jobs. Every digest equals its value before this change.
 
 | Job set | Digest |
 | --- | --- |

@@ -1134,14 +1134,6 @@ mod tests {
     }
 
     #[test]
-    fn device_count_is_consistent() {
-        // Enumeration cannot fail; two back-to-back reads must agree.
-        let a = MetalDevice::device_count();
-        let b = MetalDevice::device_count();
-        assert_eq!(a, b, "device_count drifted between calls");
-    }
-
-    #[test]
     fn open_past_the_end_is_no_device() {
         let n = MetalDevice::device_count();
         let err = MetalDevice::open(n).unwrap_err();

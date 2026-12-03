@@ -9,7 +9,7 @@
 //!
 //! ```sh
 //! cargo test --test gibbs_capacity
-//! cargo test --release --test gibbs_capacity -- --ignored --nocapture
+//! cargo test --release --features measurements --test gibbs_capacity -- --ignored --nocapture
 //! ```
 
 use std::io::{self, Write};
@@ -22,6 +22,7 @@ use quip_solver_metal::IsingGraph;
 
 /// The threadgroup array of the local build: `shared_state[4800]` in
 /// `kernels/gibbs.metal`.
+#[cfg(feature = "measurements")]
 const LOCAL_FRAME: usize = 4_800;
 
 /// Coefficient paths of the Gibbs kernel.
@@ -202,6 +203,7 @@ fn an_explicit_cap_is_honored_and_keeps_the_threadgroup_build() {
 /// Spin-update rates of the threadgroup and spill builds, and the largest
 /// chunk of the spill build at its planned size. For
 /// `docs/perf/2026-11-12-gibbs-spill.md`.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "minutes of device time: run with --release --ignored --nocapture"]
 fn spill_rates() {

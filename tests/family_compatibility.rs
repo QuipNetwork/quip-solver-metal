@@ -15,6 +15,12 @@
 //! Metal GPU tests: need a real device (Apple Silicon). Run with
 //! `--test-threads=1`.
 
+#[path = "support/local_session.rs"]
+#[expect(
+    dead_code,
+    reason = "this file uses only the scratch socket of the local session module"
+)]
+mod local_session;
 #[expect(
     dead_code,
     reason = "the shared lease coordinator has helpers this file does not call"
@@ -172,15 +178,11 @@ fn otsuka() -> Bin {
     }
 }
 
+/// A coordinator socket under `CARGO_TARGET_TMPDIR`. The name drops the
+/// `quip-metal-` prefix to stay under the `sun_path` limit.
 fn socket(name: &str) -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!(
-        "unix:///tmp/{name}-family-{}-{nanos}.sock",
-        std::process::id()
-    )
+    let short = name.strip_prefix("quip-metal-").unwrap_or(name);
+    local_session::scratch_socket(&format!("{short}-family"))
 }
 
 /// The `generatedFamilies` JSON of the solver-core default session path:

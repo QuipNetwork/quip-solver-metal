@@ -23,6 +23,10 @@ use std::fmt::Write;
 #[path = "support/flow_session.rs"]
 mod flow_session;
 #[path = "support/local_session.rs"]
+#[expect(
+    dead_code,
+    reason = "the scratch socket serves drivers that bind their own socket"
+)]
 mod local_session;
 
 fn topology(name: &str) -> BaseTopology {
@@ -541,6 +545,7 @@ fn metal_flow_loops_matches_host_score() {
 }
 
 /// Seeded xorshift starts, one per replica.
+#[cfg(feature = "measurements")]
 fn random_starts(replicas: u64, n: usize) -> Vec<Vec<i8>> {
     (0..replicas)
         .map(|k| {
@@ -581,6 +586,7 @@ fn zephyr_instance(contract: &Contract, m: u16, side: u16) -> (Vec<u8>, Instance
     (params, i)
 }
 
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measures device time at the largest sizes: run with --release --ignored --nocapture"]
 #[expect(clippy::print_stderr, reason = "report measured pass times")]

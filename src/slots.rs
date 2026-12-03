@@ -207,6 +207,10 @@ pub(crate) struct Checkpoint {
     pub(crate) position: usize,
     /// Every read's energy at this readback, for the trace tools.
     #[cfg(test)]
+    #[cfg_attr(
+        not(feature = "measurements"),
+        expect(dead_code, reason = "only the checkpoint_trace driver reads it")
+    )]
     pub(crate) energies: Vec<i32>,
 }
 
@@ -2378,8 +2382,9 @@ mod tests {
     /// ```text
     /// QUIP_TRACE_PROBLEMS=dir QUIP_TRACE_OUT=trace.csv QUIP_TRACE_STAGES=8,16,64 \
     ///   QUIP_TRACE_SWEEPS=256 QUIP_TRACE_SEEDS=30 \
-    ///   cargo test --release --lib checkpoint_trace -- --ignored --nocapture
+    ///   cargo test --release --features measurements --lib checkpoint_trace -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device and QUIP_TRACE_PROBLEMS"]
     #[expect(clippy::print_stderr, reason = "the trace reports progress on stderr")]
@@ -2519,8 +2524,9 @@ mod tests {
     /// overlap on the GPU: times each alone and both together.
     ///
     /// ```text
-    /// cargo test --release --lib concurrent_dispatch_overlap -- --ignored --nocapture
+    /// cargo test --release --features measurements --lib concurrent_dispatch_overlap -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a quiet Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]
@@ -2618,8 +2624,9 @@ mod tests {
     /// second over `QUIP_BENCH_SECS` seconds.
     ///
     /// ```text
-    /// cargo test --release --lib deep_slice_bench -- --ignored --nocapture
+    /// cargo test --release --features measurements --lib deep_slice_bench -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]

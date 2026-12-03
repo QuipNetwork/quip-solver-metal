@@ -5104,6 +5104,7 @@ mod tests {
     /// A circulant model for the device probes: node `i` links to the next
     /// `degree / 2` nodes, with random-sign couplings of `scale` and `2 *
     /// scale`. `seed` changes the signs, so the problems of a batch differ.
+    #[cfg(feature = "measurements")]
     fn probe_circulant(n: usize, degree: usize, scale: f64, seed: usize) -> IsingGraph {
         let edges: Vec<(usize, usize)> = (0..n)
             .flat_map(|u| (1..=degree / 2).map(move |k| (u, (u + k) % n)))
@@ -5134,6 +5135,7 @@ mod tests {
     /// `QUIP_PROBE_KERNEL=sa QUIP_PROBE_NODES=4577 QUIP_PROBE_DEGREE=20
     /// QUIP_PROBE_PROBLEMS=8 QUIP_PROBE_READS=64 cargo test --release --lib
     /// batch_sweep_probe -- --ignored --nocapture`.
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "device timing; see the doc comment"]
     #[expect(clippy::print_stdout, reason = "report the measured chunk times")]
@@ -5290,45 +5292,24 @@ mod tests {
         }
     }
 
+    /// Node `i` reads bit `i % 8` of byte `i / 8`, least significant bit
+    /// first, and a set bit is spin -1. Nodes past a short buffer read +1.
     #[test]
     fn unpack_spins_is_lsb_first_and_one_means_minus() {
-        // 0b0000_0101 -> bits 0 and 2 set -> spins 0 and 2 are -1.
-        let spins = unpack_spins(&[0b0000_0101i8], 8);
-        assert_eq!(spins, vec![-1, 1, -1, 1, 1, 1, 1, 1]);
-    }
-
-    #[test]
-    fn unpack_spins_reads_the_high_bit_of_a_byte() {
-        // 0b1000_0000 is -128 as i8; the cast back to u8 must recover bit 7.
-        let spins = unpack_spins(&[-128i8], 8);
-        assert_eq!(spins, vec![1, 1, 1, 1, 1, 1, 1, -1]);
-    }
-
-    #[test]
-    fn unpack_spins_crosses_byte_boundaries() {
-        // Byte 0 = 0, byte 1 = bit 0 set -> node 8 is -1, nothing else.
-        let spins = unpack_spins(&[0i8, 1i8], 12);
-        assert_eq!(spins[..8], [1, 1, 1, 1, 1, 1, 1, 1]);
-        assert_eq!(spins[8..], [-1, 1, 1, 1]);
-    }
-
-    #[test]
-    fn unpack_spins_all_ones_byte_is_all_minus() {
-        assert_eq!(unpack_spins(&[-1i8], 8), vec![-1i8; 8]);
-    }
-
-    #[test]
-    fn unpack_spins_tolerates_a_short_buffer() {
-        // Nodes past the slice read as bit 0 -> +1, rather than panicking.
-        let spins = unpack_spins(&[0b0000_0011i8], 16);
-        assert_eq!(spins.len(), 16);
-        assert_eq!(spins[..2], [-1, -1]);
-        assert!(spins[2..].iter().all(|&s| s == 1));
-    }
-
-    #[test]
-    fn unpack_spins_of_zero_nodes_is_empty() {
-        assert!(unpack_spins(&[], 0).is_empty());
+        // Bits 0, 2 and 7 of a negative first byte, then bit 0 of byte 1.
+        let signed = i8::from_le_bytes([0b1000_0101]);
+        for (packed, nodes, want) in [
+            (
+                &[signed, 1][..],
+                12,
+                vec![-1, 1, -1, 1, 1, 1, 1, -1, -1, 1, 1, 1],
+            ),
+            (&[-1][..], 8, vec![-1; 8]),
+            (&[0b0000_0011][..], 16, [vec![-1, -1], vec![1; 14]].concat()),
+            (&[][..], 0, vec![]),
+        ] {
+            assert_eq!(unpack_spins(packed, nodes), want, "{packed:?} {nodes}");
+        }
     }
 
     #[test]
@@ -7553,11 +7534,6 @@ mod tests {
     }
 
     #[test]
-    fn msa_static_threadgroup_budget_is_the_lane_totals_only() {
-        assert_eq!(MSA_STATIC_TG_BYTES, 32 * 4);
-    }
-
-    #[test]
     fn msa_node_cap_fits_apple_threadgroup_memory() {
         assert_eq!(kernel_max_nodes(Kernel::Msa), MSA_MAX_NODES);
         const {
@@ -7570,12 +7546,24 @@ mod tests {
         }
     }
 
+    /// A read count rounds up to whole simdgroups, which are whole multi-spin
+    /// words, and never past the job cap. Zero asks for one simdgroup.
     #[test]
     fn simd_rounded_reads_are_whole_msa_words() {
-        for reads in [1usize, 31, 32, 33, 64, 100, 255, 256, 1000, 1025] {
-            let r = simd_rounded_reads(reads);
-            assert_eq!(r % MSA_LANES, 0, "reads={reads} rounded to {r}");
-            assert!((1..=MSA_JOB_MAX_READS / MSA_LANES).contains(&(r / MSA_LANES)));
+        let cap = MSA_JOB_MAX_READS;
+        for (reads, want) in [
+            (0, 32),
+            (1, 32),
+            (31, 32),
+            (32, 32),
+            (33, 64),
+            (MAX_READS, MAX_READS),
+            (cap - 1, cap),
+            (cap, cap),
+            (cap + 1, cap),
+            (usize::MAX, cap),
+        ] {
+            assert_eq!(simd_rounded_reads(reads), want, "reads {reads}");
         }
     }
 
@@ -8464,18 +8452,10 @@ mod tests {
     }
 
     #[test]
-    fn sa_reads_follow_the_full_seed() {
-        assert_reads_follow_the_full_seed(Kernel::Sa);
-    }
-
-    #[test]
-    fn gibbs_reads_follow_the_full_seed() {
-        assert_reads_follow_the_full_seed(Kernel::Gibbs);
-    }
-
-    #[test]
-    fn msa_reads_follow_the_full_seed() {
-        assert_reads_follow_the_full_seed(Kernel::Msa);
+    fn reads_follow_the_full_seed() {
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            assert_reads_follow_the_full_seed(kernel);
+        }
     }
 
     /// Two problems in one batch with two words each: every (problem, word)

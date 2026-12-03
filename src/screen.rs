@@ -921,8 +921,9 @@ mod tests {
     ///
     /// ```text
     /// QUIP_TRACE_PROBLEMS=dir QUIP_TRACE_OUT=screen.csv QUIP_TRACE_SWEEPS=16 \
-    ///   QUIP_TRACE_SEEDS=2 cargo test --release --lib screen_trace -- --ignored --nocapture
+    ///   QUIP_TRACE_SEEDS=2 cargo test --release --features measurements --lib screen_trace -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device and QUIP_TRACE_PROBLEMS"]
     #[expect(clippy::print_stderr, reason = "the trace reports progress on stderr")]
@@ -1013,8 +1014,9 @@ mod tests {
     /// sweep count in `QUIP_BENCH_SWEEPS`.
     ///
     /// ```text
-    /// cargo test --release --lib screen_bench -- --ignored --nocapture
+    /// cargo test --release --features measurements --lib screen_bench -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]

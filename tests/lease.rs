@@ -16,10 +16,9 @@ use quip_solver_core::quip_protocol::lease::verify_lease_result;
 use quip_solver_core::quip_protocol::wire::encode_i32_le;
 use std::collections::HashSet;
 use std::time::Duration;
-use support::{
-    aglais, lease, miner_binary, permissive_target, ring, target, Session, AGLAIS_HASH,
-    AGLAIS_TARGET_MILLI,
-};
+use support::{aglais, lease, permissive_target, ring, target, Session};
+#[cfg(feature = "measurements")]
+use support::{AGLAIS_HASH, AGLAIS_TARGET_MILLI};
 
 /// How many of a lease's best-finishing screens the miner streams back with
 /// reads instead of merely screening. Mirrors `resident::LEASE_TOP_N`
@@ -30,8 +29,8 @@ const RING_A: [u8; 32] = [0x51; 32];
 const RING_B: [u8; 32] = [0x52; 32];
 const LONG: Duration = Duration::from_secs(120);
 
-fn msa() -> String {
-    miner_binary("quip-metal-msa")
+fn msa() -> &'static str {
+    env!("CARGO_BIN_EXE_quip-metal-msa")
 }
 
 fn generator(job: &Job) -> IsingProblemGenerator {
@@ -40,7 +39,7 @@ fn generator(job: &Job) -> IsingProblemGenerator {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_salt_is_counted_once() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (topology, view) = ring(64, RING_A);
     s.send(coord_msg::Msg::Topology(topology)).await;
     s.send(coord_msg::Msg::SetTarget(target(i64::MAX, 64)))
@@ -105,7 +104,7 @@ async fn every_salt_is_counted_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_i64_max_target_reports_every_salt_as_a_winner() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (topology, view) = ring(64, RING_A);
     s.send(coord_msg::Msg::Topology(topology)).await;
     let t = target(i64::MAX, 32);
@@ -134,7 +133,7 @@ async fn an_i64_max_target_reports_every_salt_as_a_winner() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn screened_salts_never_send_one_result_per_salt() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (topology, view) = ring(64, RING_A);
     s.send(coord_msg::Msg::Topology(topology)).await;
     // 64 nodes and 64 edges: no spin assignment on unit couplings can go
@@ -197,7 +196,7 @@ async fn screened_salts_never_send_one_result_per_salt() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lease_without_plain_jobs_starts_the_device() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (topology, _) = ring(64, RING_A);
     s.send(coord_msg::Msg::Topology(topology)).await;
     s.send(coord_msg::Msg::SetTarget(target(i64::MAX, 32)))
@@ -213,7 +212,7 @@ async fn a_lease_without_plain_jobs_starts_the_device() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_ends_a_live_lease_with_one_summary() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (topology, _) = aglais();
     s.send(coord_msg::Msg::Topology(topology)).await;
     s.send(coord_msg::Msg::SetTarget(target(
@@ -249,7 +248,7 @@ async fn cancel_ends_a_live_lease_with_one_summary() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_during_a_lease_sends_its_summary_and_exits_cleanly() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (topology, _) = aglais();
     s.send(coord_msg::Msg::Topology(topology)).await;
     s.send(coord_msg::Msg::SetTarget(target(
@@ -291,7 +290,7 @@ async fn shutdown_during_a_lease_sends_its_summary_and_exits_cleanly() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_job_during_a_lease_returns_all_its_reads() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (topology, _) = aglais();
     s.send(coord_msg::Msg::Topology(topology)).await;
     s.send(coord_msg::Msg::SetTarget(target(
@@ -348,7 +347,7 @@ async fn a_plain_job_during_a_lease_returns_all_its_reads() {
 /// lane's 62, so every salt runs on the batch path and the lease completes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_degree_21_lease_runs() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (mut topology, _) = ring(22, RING_A);
     topology.edges = Some(EdgeList {
         u: vec![0; 21],
@@ -412,7 +411,7 @@ async fn refused_lease_then_ring_lease(s: &mut Session, refused: &[u8]) {
 /// closes with a refund and the session serves the next lease.
 #[tokio::test(flavor = "multi_thread")]
 async fn degree_sixty_three_lease_returns_capacity_without_faulting() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (mut topology, _) = ring(64, RING_A);
     let mut v: Vec<u32> = (1..63).collect();
     v.push(1);
@@ -429,7 +428,7 @@ async fn degree_sixty_three_lease_returns_capacity_without_faulting() {
 /// storage, so every salt of the lease runs and wins an i64::MAX target.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_degree_sixty_three_lease_runs_dense() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (mut topology, _) = ring(64, RING_A);
     topology.edges = Some(EdgeList {
         u: vec![0; 63],
@@ -457,7 +456,7 @@ async fn a_degree_sixty_three_lease_runs_dense() {
 /// the session serves the next lease.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lease_past_the_one_sweep_limit_returns_capacity_without_faulting() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (mut topology, _) = ring(5_000, RING_A);
     topology.edges = Some(EdgeList {
         u: vec![0; 63],
@@ -473,7 +472,7 @@ async fn a_lease_past_the_one_sweep_limit_returns_capacity_without_faulting() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_leases_are_rejected_with_refunds() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let (topology, _) = ring(64, RING_A);
     s.send(coord_msg::Msg::Topology(topology)).await;
     s.send(coord_msg::Msg::Job(lease(b"no-target", 3, RING_A, 0, 10)))
@@ -517,7 +516,7 @@ async fn invalid_leases_are_rejected_with_refunds() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_topology_change_between_leases_uses_the_new_graph() {
-    let mut s = Session::start(&msa(), 4, "").await;
+    let mut s = Session::start(msa(), 4, "").await;
     let t = target(i64::MAX, 32);
     s.send(coord_msg::Msg::SetTarget(t)).await;
     let (first, _) = ring(64, RING_A);
@@ -549,6 +548,7 @@ async fn a_topology_change_between_leases_uses_the_new_graph() {
 }
 
 /// Salts per second over `measure` salts, after `warmup` salts have finished.
+#[cfg(feature = "measurements")]
 async fn steady_rate(s: &mut Session, warmup: u64, measure: u64) -> f64 {
     s.wait_for_salts(warmup, LONG).await;
     let start = s.jobs_done().await;
@@ -563,7 +563,9 @@ async fn steady_rate(s: &mut Session, warmup: u64, measure: u64) -> f64 {
 /// Prints the steady rate of one lease, of four leases sent together, and the
 /// rate across five back-to-back leases (first salt to last salt finished,
 /// so a deep survivor's tail does not count) against the one-lease rate. Needs a
-/// quiet GPU: run alone, `--release --ignored --nocapture --test-threads=1`.
+/// quiet GPU: run alone, `--release --features measurements --ignored --nocapture
+/// --test-threads=1`.
+#[cfg(feature = "measurements")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "GPU throughput measurement; needs a quiet machine"]
 #[expect(clippy::print_stderr, reason = "the measurement is the output")]
@@ -575,7 +577,7 @@ async fn lease_throughput() {
     let only_one = std::env::var("QUIP_LEASE_ONE").is_ok();
     let measure: u64 = std::env::var("QUIP_LEASE_MEASURE").map_or(200_000, |v| v.parse().unwrap());
 
-    let mut s = Session::start(&msa(), 8, &backend).await;
+    let mut s = Session::start(msa(), 8, &backend).await;
     s.send(coord_msg::Msg::Topology(topology.clone())).await;
     s.send(coord_msg::Msg::SetTarget(chain())).await;
     // Room for the warmup, the salts already done when the measurement starts,
@@ -596,7 +598,7 @@ async fn lease_throughput() {
         return;
     }
 
-    let mut s = Session::start(&msa(), 8, &backend).await;
+    let mut s = Session::start(msa(), 8, &backend).await;
     s.send(coord_msg::Msg::Topology(topology.clone())).await;
     s.send(coord_msg::Msg::SetTarget(chain())).await;
     for (i, id) in [b"four-0", b"four-1", b"four-2", b"four-3"]
@@ -622,7 +624,7 @@ async fn lease_throughput() {
     // Distinct sizes tell the leases apart in the miner's debug log.
     let sizes: Vec<u64> = (0..5).map(|i| PER + i).collect();
     let ids: Vec<Vec<u8>> = (0..5).map(|i| format!("seq-{i}").into_bytes()).collect();
-    let mut s = Session::start(&msa(), 8, &backend).await;
+    let mut s = Session::start(msa(), 8, &backend).await;
     s.send(coord_msg::Msg::Topology(topology)).await;
     s.send(coord_msg::Msg::SetTarget(chain())).await;
     s.send(coord_msg::Msg::Job(lease(
