@@ -103,7 +103,7 @@ kernel void msa_matrix_anneal(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                 // [num_problems] RNG seed of each problem
 
     device const float* beta_schedule [[buffer(9)]],
 
@@ -149,6 +149,8 @@ kernel void msa_matrix_anneal(
     }
     int n = N;
     uint problem_id = tg / uint(words);
+    // This problem's own seed: a job's reads do not depend on its neighbours.
+    uint base_seed = seeds[problem_id];
     // This problem's ladder: its rung r is entry problem_id * num_betas + r
     // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
     ulong ladder = ulong(problem_id) * ulong(num_betas);
@@ -165,8 +167,9 @@ kernel void msa_matrix_anneal(
     device uint* my_state = &persistent_state[tg * uint(n)];
     device uint* my_rng = &persistent_rng[tg * uint(vthreads) * 4u];
     SplitSpins spins{state, my_state, shared_spins};
-    // The sparse kernel's seed of this word, shared by its V streams.
-    uint word_seed = (base_seed ? base_seed : 1u) ^ (tg * 2654435761u);
+    // The sparse kernel's seed of this word, shared by its V streams. It mixes
+    // in the word's index within its problem, as the sparse kernel does.
+    uint word_seed = (base_seed ? base_seed : 1u) ^ (w * 2654435761u);
 
     // The matrix of one problem can pass 2^32 elements across a batch, so
     // its base is computed once in 64 bits; rows inside it index in 32.

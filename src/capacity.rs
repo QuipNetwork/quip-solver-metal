@@ -471,6 +471,26 @@ struct Sizes {
     per_instance: Vec<usize>,
     /// Each buffer shared by all models, in bytes.
     shared: Vec<usize>,
+    /// On the wide tier, one model's rung pairs in the acceptance buffer,
+    /// which also holds the batch's one table: a buffer of
+    /// `WIDE_TABLE_BYTES + accept_rungs * models`.
+    accept_rungs: Option<usize>,
+}
+
+impl Sizes {
+    /// Bytes that exist once per model.
+    fn per_instance_total(&self) -> usize {
+        sum(&self.per_instance).saturating_add(self.accept_rungs.unwrap_or(0))
+    }
+
+    /// Bytes that exist once per batch.
+    fn shared_total(&self) -> usize {
+        sum(&self.shared).saturating_add(if self.accept_rungs.is_some() {
+            WIDE_TABLE_BYTES
+        } else {
+            0
+        })
+    }
 }
 
 /// Whether `storage` admits `shape` on `kernel`.
@@ -604,27 +624,39 @@ fn csr_buffers(shape: &ModelShape) -> [usize; 4] {
     ]
 }
 
-/// Bytes of one rung of a problem's ladder: its `f32` beta, and on the wide
-/// tier its `(beta_fixed, cut)` pair of `i64` (`wide_tables::wide_accept_buffer`).
-const fn rung_bytes(wide: bool) -> usize {
-    if wide {
-        4 + 16
-    } else {
-        4
-    }
-}
+/// Bytes of one rung's `f32` beta.
+const BETA_BYTES: usize = 4;
+
+/// Bytes of one rung's `(beta_fixed, cut)` pair of `i64` on the wide tier
+/// (`wide_tables::wide_accept_buffer`).
+const RUNG_PAIR_BYTES: usize = 16;
 
 /// Bytes of the fixed-point acceptance table one wide batch binds once.
 const WIDE_TABLE_BYTES: usize = crate::wide_tables::NEGLOG_LEN * 8;
 
-/// Device bytes of `slots` ladders of `rungs` rungs each, with the one
-/// acceptance table of a wide batch. `None` when the count overflows.
+/// Bytes of the one wide acceptance buffer of `slots` ladders of `rungs`
+/// rungs: the table followed by every rung's pair. `None` on overflow.
+pub(crate) fn wide_accept_bytes(slots: usize, rungs: usize) -> Option<usize> {
+    slots
+        .checked_mul(rungs)?
+        .checked_mul(RUNG_PAIR_BYTES)?
+        .checked_add(WIDE_TABLE_BYTES)
+}
+
+/// Bytes of the beta buffer of `slots` ladders of `rungs` rungs. `None` on
+/// overflow.
+fn beta_buffer_bytes(slots: usize, rungs: usize) -> Option<usize> {
+    slots.checked_mul(rungs)?.checked_mul(BETA_BYTES)
+}
+
+/// Device bytes of `slots` ladders of `rungs` rungs each: the beta buffer,
+/// and on the wide tier the acceptance buffer. `None` on overflow.
 pub(crate) fn ladder_bytes(slots: usize, rungs: usize, wide: bool) -> Option<usize> {
-    let rung_total = slots.checked_mul(rungs)?.checked_mul(rung_bytes(wide))?;
+    let beta = beta_buffer_bytes(slots, rungs)?;
     if wide {
-        rung_total.checked_add(WIDE_TABLE_BYTES)
+        beta.checked_add(wide_accept_bytes(slots, rungs)?)
     } else {
-        Some(rung_total)
+        Some(beta)
     }
 }
 
@@ -635,51 +667,69 @@ pub(crate) fn ladder_staging_bytes(slots: usize, rungs: usize, wide: bool) -> Op
     ladder_bytes(slots, rungs, wide)?.checked_add(rungs.checked_mul(8 + 4)?)
 }
 
-/// Refuse `slots` ladders of `rungs` rungs whose host staging passes
-/// `budget_bytes`, before any ladder is built.
+/// Refuse `slots` ladders of `rungs` rungs, before any ladder is built,
+/// when their host staging passes `budget_bytes` or one of their two device
+/// buffers passes `max_buffer_bytes`.
 ///
 /// # Errors
 ///
-/// [`CapacityError::Memory`] with the staging bytes, saturated on overflow.
+/// - [`CapacityError::Memory`] with the staging bytes, saturated on
+///   overflow.
+/// - [`CapacityError::Buffer`] with the larger buffer: the beta buffer, or
+///   on the wide tier the table and every rung pair in one buffer.
 pub(crate) fn check_ladders(
     slots: usize,
     rungs: usize,
     wide: bool,
     budget_bytes: usize,
+    max_buffer_bytes: usize,
 ) -> Result<(), CapacityError> {
+    // An overflowing count passes every budget.
     match ladder_staging_bytes(slots, rungs, wide) {
-        Some(needed) if needed <= budget_bytes => Ok(()),
-        needed => Err(CapacityError::Memory {
-            needed: needed.unwrap_or(usize::MAX),
-            usable: budget_bytes,
-        }),
+        Some(needed) if needed <= budget_bytes => {}
+        needed => {
+            return Err(CapacityError::Memory {
+                needed: needed.unwrap_or(usize::MAX),
+                usable: budget_bytes,
+            })
+        }
     }
+    // Staging covers both buffers, so neither overflows here.
+    let beta = beta_buffer_bytes(slots, rungs).unwrap_or(usize::MAX);
+    let accept = if wide {
+        wide_accept_bytes(slots, rungs).unwrap_or(usize::MAX)
+    } else {
+        0
+    };
+    let largest = beta.max(accept);
+    if largest > max_buffer_bytes {
+        return Err(CapacityError::Buffer {
+            needed: largest,
+            max: max_buffer_bytes,
+        });
+    }
+    Ok(())
 }
 
 /// Buffers every kernel shares: the colour-class node list
-/// (`build_cached_topology`), and the acceptance table of a wide batch
-/// (`encode_batch`). Each problem's ladder is a per-model buffer
-/// ([`ladder_buffers`]).
+/// (`build_cached_topology`). A wide batch's acceptance table shares one
+/// buffer with every model's rung pairs ([`Sizes::accept_rungs`]).
 fn common_shared(shape: &ModelShape) -> Vec<usize> {
-    let mut shared = vec![shape.nodes.saturating_mul(4)];
-    if shape.precision.wide() {
-        shared.push(WIDE_TABLE_BYTES);
-    }
-    shared
+    vec![shape.nodes.saturating_mul(4)]
 }
 
-/// The ladder of one model (`encode_batch`): an `f32` beta per rung, and on
-/// the wide tier a `(beta_fixed, cut)` pair per rung in the table's buffer.
-fn ladder_buffers(shape: &ModelShape) -> Vec<usize> {
-    let mut ladder = vec![shape.betas.saturating_mul(rung_bytes(false))];
-    if shape.precision.wide() {
-        ladder.push(
-            shape
-                .betas
-                .saturating_mul(rung_bytes(true) - rung_bytes(false)),
-        );
-    }
-    ladder
+/// The `f32` beta ladder of one model (`encode_batch`).
+fn beta_ladder_bytes(shape: &ModelShape) -> usize {
+    shape.betas.saturating_mul(BETA_BYTES)
+}
+
+/// One model's `(beta_fixed, cut)` pairs on the wide tier, which follow the
+/// acceptance table in its buffer. `None` off the wide tier.
+fn accept_rungs(shape: &ModelShape) -> Option<usize> {
+    shape
+        .precision
+        .wide()
+        .then(|| shape.betas.saturating_mul(RUNG_PAIR_BYTES))
 }
 
 /// Carry-over buffers of one model, whatever the tier. They hold the spin
@@ -738,7 +788,7 @@ fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     let csr = csr_buffers(shape);
     let mut per_instance = Vec::new();
     per_instance.extend(output_buffers(shape));
-    per_instance.extend(ladder_buffers(shape));
+    per_instance.push(beta_ladder_bytes(shape));
     let mut shared = common_shared(shape);
     if kernel == Kernel::Msa {
         // Charge the full sparse coupling bytes even if the pool reuses a
@@ -752,6 +802,7 @@ fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     Sizes {
         per_instance,
         shared,
+        accept_rungs: accept_rungs(shape),
     }
 }
 
@@ -784,7 +835,7 @@ fn dense_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
         dense.nodes.saturating_mul(dense.precision.coef_bytes()),
     ];
     per_instance.extend(output_buffers(&dense));
-    per_instance.extend(ladder_buffers(&dense));
+    per_instance.push(beta_ladder_bytes(&dense));
     per_instance.extend(persistent_buffers(kernel, &dense));
     let mut shared = common_shared(&dense);
     if kernel != Kernel::Sa {
@@ -795,15 +846,22 @@ fn dense_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     Sizes {
         per_instance,
         shared,
+        accept_rungs: accept_rungs(&dense),
     }
 }
 
 /// Largest single buffer: each per-model buffer counted for the `tiling`
-/// models one batch buffer holds, and each shared buffer on its own.
+/// models one batch buffer holds, each shared buffer on its own, and the
+/// wide acceptance buffer as its table plus the rung pairs of `tiling`
+/// models.
 fn largest_buffer(sizes: &Sizes, tiling: usize) -> usize {
     let per_instance = sizes.per_instance.iter().map(|&b| b.saturating_mul(tiling));
+    let accept = sizes
+        .accept_rungs
+        .map(|rungs| WIDE_TABLE_BYTES.saturating_add(rungs.saturating_mul(tiling)));
     per_instance
         .chain(sizes.shared.iter().copied())
+        .chain(accept)
         .max()
         .unwrap_or(0)
 }
@@ -1025,8 +1083,8 @@ pub(crate) fn footprint_in(
     .map(|(storage, sizes)| {
         let footprint = Footprint {
             storage,
-            per_instance_bytes: sum(&sizes.per_instance),
-            shared_bytes: sum(&sizes.shared),
+            per_instance_bytes: sizes.per_instance_total(),
+            shared_bytes: sizes.shared_total(),
         };
         (footprint, largest_buffer(&sizes, tiling))
     })
@@ -1304,24 +1362,51 @@ mod tests {
 
     /// Each problem holds its own ladder: 4 bytes per rung, or 20 on the
     /// wide tier beside one 65,536-entry table per batch. The host check
-    /// adds the ladder under construction and refuses one byte short.
+    /// adds the ladder under construction and refuses one byte short. The
+    /// wide table and every rung pair are one buffer, which a buffer limit
+    /// one byte short of it refuses.
     #[test]
     fn each_problem_holds_its_own_ladder() {
         assert_eq!(ladder_bytes(2, 64, false), Some(512));
         assert_eq!(ladder_bytes(2, 64, true), Some(526_848));
+        assert_eq!(wide_accept_bytes(2, 64), Some(526_336));
         assert_eq!(ladder_bytes(usize::MAX, 2, false), None);
+        let roomy = usize::MAX;
         for (wide, required) in [(false, 512 + 64 * 12), (true, 526_848 + 64 * 12)] {
             assert_eq!(ladder_staging_bytes(2, 64, wide), Some(required));
             assert_eq!(
-                check_ladders(2, 64, wide, required - 1),
+                check_ladders(2, 64, wide, required - 1, roomy),
                 Err(CapacityError::Memory {
                     needed: required,
                     usable: required - 1
                 })
             );
-            assert_eq!(check_ladders(2, 64, wide, required), Ok(()));
+            assert_eq!(check_ladders(2, 64, wide, required, roomy), Ok(()));
         }
-        assert!(check_ladders(usize::MAX, 2, false, usize::MAX).is_err());
+        assert!(check_ladders(usize::MAX, 2, false, roomy, roomy).is_err());
+        assert_eq!(check_ladders(2, 64, true, roomy, 526_336), Ok(()));
+        assert_eq!(
+            check_ladders(2, 64, true, roomy, 526_335),
+            Err(CapacityError::Buffer {
+                needed: 526_336,
+                max: 526_335
+            })
+        );
+        assert_eq!(check_ladders(2, 64, false, roomy, 512), Ok(()));
+        assert!(check_ladders(2, 64, false, roomy, 511).is_err());
+        // The footprint's largest buffer is that one acceptance buffer for
+        // two models of one node, whose other buffers are smaller.
+        let tiny = ModelShape {
+            reads: 32,
+            ..edgeless(1, Precision::Int32)
+        };
+        for kernel in KERNELS {
+            assert_eq!(
+                largest_buffer(&threadgroup_sizes(kernel, &tiny), 2),
+                526_336,
+                "{kernel:?}"
+            );
+        }
         // The footprint charges each model's rungs, and a wide batch's
         // table once.
         for (precision, per_rung, table) in [
@@ -1981,6 +2066,7 @@ mod tests {
         let sizes = Sizes {
             per_instance: vec![10, 20],
             shared: vec![5, 1_000],
+            accept_rungs: None,
         };
         // Per-model buffers are multiplied by the tiling; shared ones are not.
         assert_eq!(largest_buffer(&sizes, 4), 1_000);

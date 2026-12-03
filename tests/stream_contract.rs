@@ -214,8 +214,14 @@ fn quarter_mixed_ring() -> IsingGraph {
 #[test]
 fn every_read_is_valid_and_scored_exactly() {
     // A batch of one job returns the reads it returned before each problem
-    // had its own ladder: fingerprints of `sample_ising` on the unit and the
-    // wide ring, taken before that change.
+    // had its own ladder and seed: fingerprints of `sample_ising` on the unit
+    // and the wide ring, taken before that change on `PINNED_GPU`. Another
+    // GPU may round the float acceptance tests differently, so it skips only
+    // this comparison.
+    const PINNED_GPU: &str = "Apple M4 Max";
+    let gpu = metal::Device::all()
+        .first()
+        .map(|device| device.name().to_owned());
     let pinned = [
         (
             Kernel::Sa,
@@ -240,11 +246,21 @@ fn every_read_is_valid_and_scored_exactly() {
         let direct = |graph: &IsingGraph| {
             fingerprint(&sample_ising(&dev, graph, &params(8, 64, 3), kernel).unwrap())
         };
-        assert_eq!(
-            (direct(&mixed_ring()), direct(&quarter_mixed_ring())),
-            (unit, wide),
-            "{kernel:?}: a single-job batch changed its reads"
-        );
+        if gpu.as_deref() == Some(PINNED_GPU) {
+            assert_eq!(
+                (direct(&mixed_ring()), direct(&quarter_mixed_ring())),
+                (unit, wide),
+                "{kernel:?}: a single-job batch changed its reads"
+            );
+        } else {
+            #[expect(clippy::print_stderr, reason = "the skip is reported, not silent")]
+            {
+                eprintln!(
+                    "skipping the pinned single-job fingerprints: they were taken on \
+                     {PINNED_GPU}, this device is {gpu:?}"
+                );
+            }
+        }
         let graph = mixed_ring();
         let jobs = vec![job("scored", graph.clone(), params(8, 64, 3), None)];
         let results = stream(&sampler, jobs, &CancelToken::default(), || {});
@@ -538,14 +554,14 @@ impl std::io::Write for LogWriter {
     }
 }
 
-/// Route the DEBUG log of every thread to [`LOG`]. The resident runner logs
+/// Route the INFO log of every thread to [`LOG`]. The resident runner logs
 /// on its preparation workers, so a thread-local subscriber misses it.
 fn capture_log() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
+            .with_max_level(tracing::Level::INFO)
             .with_writer(|| LogWriter)
             .finish();
         tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
@@ -670,14 +686,31 @@ fn ground_milli(graph: &IsingGraph) -> i64 {
 /// The unit ring runs the plain kernels, the quarter ring the wide
 /// Metropolis (SA, MSA) and wide heat-bath (Gibbs) kernels. The ring has 16
 /// spins: SA and Gibbs route a 12-spin ring to dense-matrix storage, which
-/// runs one problem per dispatch.
+/// runs one problem per dispatch. The stream forms its batches on the
+/// calling thread, so a subscriber scoped to that thread and this test
+/// captures each `prepared batch` line, apart from every other test's log.
 #[test]
 fn stream_runs_each_job_on_its_own_ladder() {
     use quip_solver_metal::streaming::{run_stream, StallPolicy};
 
+    /// Appends to one run's own log.
+    #[derive(Clone)]
+    struct ScopedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for ScopedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     const JOBS: usize = 12;
     const SPINS: usize = 16;
-    capture_log();
     let Ok(device) = MetalDevice::open(0) else {
         return;
     };
@@ -694,9 +727,7 @@ fn stream_runs_each_job_on_its_own_ladder() {
         (Kernel::Msa, quarter.clone()),
         (Kernel::Gibbs, quarter),
     ] {
-        LOG.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        let log = ScopedLog(Arc::default());
         let ground = ground_milli(&graph);
         let (job_tx, job_rx) = tokio::sync::mpsc::channel(JOBS);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(JOBS);
@@ -711,15 +742,25 @@ fn stream_runs_each_job_on_its_own_ladder() {
         }
         drop(job_tx);
         let gov = UtilGovernor::start(0, 100, false);
-        run_stream(
-            &device,
-            kernel,
-            job_rx,
-            &out_tx,
-            &gov,
-            &CancelToken::default(),
-            StallPolicy::default(),
-        );
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            run_stream(
+                &device,
+                kernel,
+                job_rx,
+                &out_tx,
+                &gov,
+                &CancelToken::default(),
+                StallPolicy::default(),
+            );
+        });
         drop(out_tx);
         // Energy sum and read count: [derived range, hot range].
         let mut sum = [0_i64; 2];
@@ -747,7 +788,8 @@ fn stream_runs_each_job_on_its_own_ladder() {
             "{kernel:?}: derived-range mean {derived}, hot-range mean {hot}, ground {ground}"
         );
         let log = String::from_utf8_lossy(
-            &LOG.lock()
+            &log.0
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
         .into_owned();

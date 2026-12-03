@@ -1002,7 +1002,7 @@ kernel void msa_anneal(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                // [num_problems] RNG seed of each problem
 
     device const float* beta_schedule [[buffer(9)]],
 
@@ -1051,7 +1051,10 @@ kernel void msa_anneal(
     uint problem_id = tg / uint(words);
     uint w = tg - problem_id * uint(words);
     int beta_end = min(beta_start + beta_count, num_betas);
-    uint word_seed = (base_seed ? base_seed : 1u) ^ (tg * 2654435761u);
+    // This problem's own seed, mixed with the word's index within the
+    // problem: a job's reads do not depend on its neighbours or its slot.
+    uint base_seed = seeds[problem_id];
+    uint word_seed = (base_seed ? base_seed : 1u) ^ (w * 2654435761u);
     uint init_seed = word_seed ^ (tid * 2246822519u);
     ModelCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
                              &csr_h_vals[problem_id * uint(N)]};
@@ -1101,7 +1104,7 @@ kernel void msa_anneal_weighted(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                // [num_problems] RNG seed of each problem
 
     device const float* beta_schedule [[buffer(9)]],
 
@@ -1147,7 +1150,10 @@ kernel void msa_anneal_weighted(
     uint problem_id = tg / uint(words);
     uint w = tg - problem_id * uint(words);
     int beta_end = min(beta_start + beta_count, num_betas);
-    uint word_seed = (base_seed ? base_seed : 1u) ^ (tg * 2654435761u);
+    // This problem's own seed, mixed with the word's index within the
+    // problem: a job's reads do not depend on its neighbours or its slot.
+    uint base_seed = seeds[problem_id];
+    uint word_seed = (base_seed ? base_seed : 1u) ^ (w * 2654435761u);
     uint init_seed = word_seed ^ (tid * 2246822519u);
 #ifdef QUIP_FLOAT
     WeightedCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],

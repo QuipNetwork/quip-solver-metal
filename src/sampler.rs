@@ -1198,7 +1198,6 @@ pub(crate) fn cluster_plan(
         n,
         num_betas: 1,
         sweeps_per: sweeps,
-        base_seed: 0,
         num_threads: anneals,
         num_problems: 1,
         num_reads: anneals,
@@ -1980,14 +1979,6 @@ fn set_bytes_i32s(enc: &metal::ComputeCommandEncoderRef, index: u64, vals: &[i32
     );
 }
 
-fn set_bytes_u32(enc: &metal::ComputeCommandEncoderRef, index: u64, val: u32) {
-    enc.set_bytes(
-        index as metal::NSUInteger,
-        4,
-        &val as *const u32 as *const std::ffi::c_void,
-    );
-}
-
 /// Tile a slice `times` times into one contiguous `Vec`.
 fn tile_i32(src: &[i32], times: usize) -> Vec<i32> {
     let mut out = Vec::with_capacity(src.len() * times);
@@ -2011,7 +2002,6 @@ struct BatchDims {
     n: usize,
     num_betas: i32,
     sweeps_per: usize,
-    base_seed: u32,
     num_threads: usize,
     num_problems: usize,
     num_reads: usize,
@@ -2028,9 +2018,11 @@ struct InputBuffers {
     col_off: metal::Buffer,
 }
 
-/// Beta ladder plus the kernel's two output buffers.
+/// Each problem's beta ladder and seed, plus the kernel's two output buffers.
 struct DispatchBuffers {
     beta: metal::Buffer,
+    /// One kernel seed per problem (`kernel_seed`), in problem order.
+    seeds: metal::Buffer,
     samples: metal::Buffer,
     energies: metal::Buffer,
 }
@@ -2987,7 +2979,7 @@ fn bind_shared_args(
     set_bytes_i32(enc, 5, dims.n as i32);
     set_bytes_i32(enc, 6, dims.num_betas);
     set_bytes_i32(enc, 7, dims.sweeps_per as i32);
-    set_bytes_u32(enc, 8, dims.base_seed);
+    enc.set_buffer(8, Some(&out.seeds), 0);
     enc.set_buffer(9, Some(&out.beta), 0);
     enc.set_buffer(10, Some(&out.samples), 0);
     enc.set_buffer(11, Some(&out.energies), 0);
@@ -3162,8 +3154,10 @@ fn bind_sa_chunk(
 /// and its graphs must share a topology (same `N` and `edges`) and its
 /// params the reads and sweeps — the caller ([`crate::streaming`])
 /// guarantees this by batch key; the topology is built from the first graph.
-/// Each problem runs its own beta ladder, built from its graph and params.
-/// The seed of the first problem seeds the batch.
+/// Each problem runs its own beta ladder, built from its graph and params,
+/// and its own seed. The kernels mix only a problem's own read, word, and
+/// thread indices into its seed, so a problem's reads do not depend on its
+/// neighbours or its position in the batch.
 pub(crate) fn encode_batch(
     device: &crate::metal_device::MetalDevice,
     problems: &[(&IsingGraph, &SampleParams)],
@@ -3327,9 +3321,10 @@ fn encode_batch_storage(
     let rungs = (params.num_sweeps / sweeps_per).max(1);
     let staging_budget =
         usize::try_from(device.device.recommended_max_working_set_size()).unwrap_or(usize::MAX);
-    crate::capacity::check_ladders(num_problems, rungs, wide, staging_budget).map_err(|e| {
-        SampleError::TooLarge(format!("{num_problems} ladders of {rungs} rungs: {e}"))
-    })?;
+    let max_buffer = usize::try_from(device.device.max_buffer_length()).unwrap_or(usize::MAX);
+    crate::capacity::check_ladders(num_problems, rungs, wide, staging_budget, max_buffer).map_err(
+        |e| SampleError::TooLarge(format!("{num_problems} ladders of {rungs} rungs: {e}")),
+    )?;
     let mut beta = Vec::with_capacity(num_problems * rungs);
     for (graph, &(_, own)) in graphs.iter().zip(problems) {
         let (ladder, _) = build_beta_schedule(
@@ -3344,6 +3339,8 @@ fn encode_batch_storage(
         }
         beta.extend(ladder);
     }
+    // Every batch kernel maps a zero seed to 1 itself.
+    let seeds: Vec<u32> = problems.iter().map(|(_, p)| kernel_seed(p.seed)).collect();
     let num_betas = i32::try_from(rungs)
         .map_err(|_| SampleError::TooLarge(format!("{rungs} rungs exceed the kernel's index")))?;
     let wide_accept = if wide {
@@ -3518,8 +3515,6 @@ fn encode_batch_storage(
         n,
         num_betas,
         sweeps_per,
-        // Every batch kernel maps a zero seed to 1 itself.
-        base_seed: kernel_seed(params.seed),
         num_threads,
         num_problems,
         num_reads,
@@ -3713,6 +3708,7 @@ fn encode_batch_storage(
         Kernel::Sa => (
             DispatchBuffers {
                 beta: checked_buffer(device.new_buffer_from_slice(&beta))?,
+                seeds: checked_buffer(device.new_buffer_from_slice(&seeds))?,
                 samples: checked_buffer(
                     device.new_zeroed_buffer((num_samples * packed_size) as u64),
                 )?,
@@ -3738,6 +3734,7 @@ fn encode_batch_storage(
         Kernel::Gibbs => (
             DispatchBuffers {
                 beta: checked_buffer(device.new_buffer_from_slice(&beta))?,
+                seeds: checked_buffer(device.new_buffer_from_slice(&seeds))?,
                 samples: checked_buffer(
                     device.new_zeroed_buffer((num_samples * packed_size) as u64),
                 )?,
@@ -3794,6 +3791,7 @@ fn encode_batch_storage(
             (
                 DispatchBuffers {
                     beta: beta_buf,
+                    seeds: checked_buffer(device.new_buffer_from_slice(&seeds))?,
                     samples,
                     energies,
                 },
@@ -7173,7 +7171,6 @@ mod tests {
             n,
             num_betas: 10,
             sweeps_per: 100,
-            base_seed: 1,
             num_threads,
             num_problems: 1,
             num_reads: MAX_READS,
@@ -7308,7 +7305,6 @@ mod tests {
             n,
             num_betas: 2,
             sweeps_per: 2,
-            base_seed: 1,
             num_threads: threads,
             num_problems: 1,
             num_reads: threads,
@@ -7356,7 +7352,6 @@ mod tests {
             n,
             num_betas: 3,
             sweeps_per: 2,
-            base_seed: 1,
             num_threads: threads,
             num_problems: 1,
             num_reads: threads,
@@ -7468,7 +7463,6 @@ mod tests {
                 n: 4577,
                 num_betas: 16384,
                 sweeps_per: 1,
-                base_seed: 1,
                 num_threads: cores * 128,
                 num_problems: cores,
                 num_reads: 128,
@@ -7490,7 +7484,6 @@ mod tests {
                         n,
                         num_betas: slice.min(MAX_SWEEPS) as i32,
                         sweeps_per: 1,
-                        base_seed: 1,
                         num_threads: groups,
                         num_problems: groups,
                         num_reads: MSA_LANES,
@@ -7521,10 +7514,10 @@ mod tests {
     /// graphs never plan more than one chunk on their own.
     ///
     /// Each batch holds two problems on different ladders, and every chunk
-    /// past the first starts at a nonzero rung. The second problem reads its
-    /// own rungs there: it returns the reads it returns beside a problem on
-    /// its own ladder. The quarter chain runs the wide Metropolis (SA, MSA)
-    /// and wide heat-bath (Gibbs) kernels.
+    /// past the first starts at a nonzero rung. A job reads its own rungs and
+    /// its own seed there: it returns the same reads alone, in slot 0, in
+    /// slot 1, and beside a neighbour of another seed. The quarter chain runs
+    /// the wide Metropolis (SA, MSA) and wide heat-bath (Gibbs) kernels.
     #[test]
     fn all_kernels_resume_beyond_the_command_queue_limit_without_changing_samples() {
         let device = crate::metal_device::MetalDevice::open(0).unwrap();
@@ -7545,11 +7538,15 @@ mod tests {
             beta_range: Some((1e-4, 2e-4)),
             ..params.clone()
         };
+        let reseeded = SampleParams {
+            seed: 99,
+            ..hot.clone()
+        };
         let rungs: Vec<_> = (0..128).map(|start| (start, 1)).collect();
         for (graph, wide) in [(&unit, false), (&quarter, true)] {
             for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-                // Both problems' packed samples, the half of one problem, and
-                // the chunks committed.
+                // Every problem's packed samples, the bytes of one problem,
+                // and the chunks committed.
                 let run = |problems: &[(&IsingGraph, &SampleParams)], plan: &[(i32, i32)]| {
                     let mut batch =
                         encode_batch_inner(&device, problems, kernel, 1, Some(plan)).unwrap();
@@ -7559,7 +7556,7 @@ mod tests {
                     assert!(batch.failed_status().is_none(), "{kernel:?}");
                     assert_eq!(batch.wide_accept.is_some(), wide, "{kernel:?}");
                     let half = 64 * batch.packed_size;
-                    let samples = read_i8_buffer(&batch.d_samples, 2 * half).unwrap();
+                    let samples = read_i8_buffer(&batch.d_samples, problems.len() * half).unwrap();
                     (samples, half, batch.cmds.len())
                 };
                 let mixed = [(graph, &params), (graph, &hot)];
@@ -7569,9 +7566,18 @@ mod tests {
                 assert_eq!(chunks, 128);
                 // The anneal did something: not every read is the all-+1 zero state.
                 assert!(whole.iter().any(|&byte| byte != 0));
-                let (both_hot, _, _) = run(&[(graph, &hot), (graph, &hot)], &rungs);
-                assert_eq!(split[half..], both_hot[half..], "{kernel:?} wide={wide}");
-                assert_ne!(split[..half], both_hot[..half], "{kernel:?} wide={wide}");
+                // The hot job in slot 1 of `split`, alone, in slot 0, and
+                // beside a hot neighbour of another seed.
+                let (alone, _, _) = run(&[(graph, &hot)], &rungs);
+                let (first, _, _) = run(&[(graph, &hot), (graph, &params)], &rungs);
+                let (beside, _, _) = run(&[(graph, &reseeded), (graph, &hot)], &rungs);
+                let name = format!("{kernel:?} wide={wide}");
+                assert_eq!(split[half..], alone[..], "{name}: slot 1");
+                assert_eq!(first[..half], alone[..], "{name}: slot 0");
+                assert_eq!(beside[half..], alone[..], "{name}: beside another seed");
+                // The neighbours' own ladder and seed show in their reads.
+                assert_ne!(split[..half], alone[..], "{name}");
+                assert_ne!(beside[..half], alone[..], "{name}");
             }
         }
     }
@@ -7881,7 +7887,6 @@ mod tests {
                 n,
                 num_betas,
                 sweeps_per,
-                base_seed: 0,
                 num_threads,
                 num_problems: 1,
                 num_reads: 1,

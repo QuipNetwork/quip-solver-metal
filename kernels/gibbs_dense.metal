@@ -95,7 +95,7 @@ kernel void block_gibbs_matrix(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                 // [num_problems] RNG seed of each problem
 
     device const float* beta_schedule [[buffer(9)]],
 
@@ -139,6 +139,8 @@ kernel void block_gibbs_matrix(
         return;
     }
     uint problem_id = sample_id / num_reads;
+    // This problem's own seed: a job's reads do not depend on its neighbours.
+    uint base_seed = seeds[problem_id];
     // This problem's ladder: its rung r is entry problem_id * num_betas + r
     // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
     ulong ladder = ulong(problem_id) * ulong(num_betas);
@@ -162,7 +164,8 @@ kernel void block_gibbs_matrix(
     RngState rng_state;
     if (beta_start == 0 && sweep_start == 0 && part_start == 0) {
         rng_state = seed_rng(
-            (base_seed ? base_seed : 1u) ^ (sample_id * 2654435761u) ^ (thread_in_group * 2246822519u)
+            (base_seed ? base_seed : 1u) ^ ((sample_id - problem_id * uint(num_reads)) * 2654435761u)
+            ^ (thread_in_group * 2246822519u)
         );
         for (uint var = thread_in_group; var < n; var += group_size) {
             uint rand_val = xoshiro128starstar(rng_state);

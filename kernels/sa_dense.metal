@@ -134,7 +134,7 @@ kernel void sa_matrix_anneal(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                // [num_problems] RNG seed of each problem
 
     constant int& num_threads [[buffer(12)]],
     constant int& num_problems [[buffer(13)]],
@@ -171,6 +171,8 @@ kernel void sa_matrix_anneal(
         return;
     }
     uint problem_id = thread_id / num_reads;
+    // This problem's own seed: a job's reads do not depend on its neighbours.
+    uint base_seed = seeds[problem_id];
     // This problem's ladder: its rung r is entry problem_id * num_betas + r
     // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
     ulong ladder = ulong(problem_id) * ulong(num_betas);
@@ -192,7 +194,10 @@ kernel void sa_matrix_anneal(
     uint rng_state;
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta_val);
     if (beta_start == 0 && sweep_start == 0 && part_start == 0) {
-        rng_state = (base_seed ? base_seed : 1u) ^ (thread_id * 12345u);
+        // Mix in the read's index within its problem, so the problem's
+        // slot in the batch does not change its stream.
+        uint read = thread_id - problem_id * uint(num_reads);
+        rng_state = (base_seed ? base_seed : 1u) ^ (read * 12345u);
         // A zero xorshift32 state is a fixed point; see pure_simulated_annealing.
         if (rng_state == 0u) {
             rng_state = 1u;
