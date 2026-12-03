@@ -71,6 +71,8 @@ toml = "0.8"
 # command-buffer timestamps (no accessor in metal-rs 0.33).
 rayon = "1.10"
 objc = "0.2"
+# `quip-metal-bench` publishes each cell from its own temporary file.
+tempfile = "3.27.0"
 
 # Opt-in coverage that takes more than ten seconds in a debug build. A plain
 # `cargo test` marks these tests `#[ignore]`; `--features long-tests` runs them.
@@ -88,7 +90,6 @@ quip-solver-conformance = "0.0.18-rc2"
 blake3 = "=1.8.5"
 tonic = "=0.12.3"
 tokio-stream = { version = "=0.1.19", features = ["net"] }
-tempfile = "3.27.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync", "process"] }
 # Property tests in the unit tests of `src/streaming.rs` and `src/sampler.rs`.
 proptest = "1.11"

@@ -18,6 +18,7 @@ use crate::{IsingGraph, SampleParams};
 use clap::{Args, Subcommand, ValueEnum};
 use quip_solver_core::ising_generators::rng::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 use thiserror::Error;
@@ -574,7 +575,16 @@ fn run_cell(
     let path = args
         .out
         .join(format!("{backend}_n{}_s{num_sweeps}.jsonl", cfg.nodes));
-    let mut lines = String::new();
+    // Each writer streams its repeats into its own temporary file beside the
+    // cell and publishes it only once every repeat succeeded, so a failed or
+    // interrupted run leaves an earlier file of the cell intact, and
+    // concurrent runs of one cell never share a file.
+    let io = |e: std::io::Error| BenchError::Io(e.to_string());
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!(".{backend}_n{}_s{num_sweeps}.", cfg.nodes))
+        .suffix(".jsonl.partial")
+        .tempfile_in(&args.out)
+        .map_err(io)?;
     for i in 0..(args.warmup + args.repeats) {
         let start = Instant::now();
         let run = sample_ising_tuned(device, graph, &params, args.kernel.kernel(), tuning)
@@ -621,14 +631,9 @@ fn run_cell(
             ));
         }
         let line = serde_json::to_string(&record).map_err(|e| BenchError::Io(e.to_string()))?;
-        lines.push_str(&line);
-        lines.push('\n');
+        writeln!(file, "{line}").map_err(io)?;
     }
-    // Replace the cell only once every repeat succeeded, so a failed or
-    // interrupted run leaves an earlier file of the same cell intact.
-    let partial = path.with_extension("jsonl.partial");
-    std::fs::write(&partial, lines).map_err(|e| BenchError::Io(e.to_string()))?;
-    std::fs::rename(&partial, &path).map_err(|e| BenchError::Io(e.to_string()))?;
+    file.persist(&path).map_err(|e| io(e.error))?;
     Ok(path)
 }
 

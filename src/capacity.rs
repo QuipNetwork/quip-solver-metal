@@ -1482,7 +1482,15 @@ const MSA_F32_EXACT_STEPS: i64 = 1 << 24;
 /// spx t11 (spill storage)       38,786       64    4096  3042.9   2681.1
 /// spx t11 (spill storage)       38,786      256    1024   763.6    672.8
 /// circulant degree 20, int32   200,000       64     256  1372.9   1020.2
+/// circulant degree 40, int32     4,096       64    1024   785.4    707.6
+/// circulant degree 40, int8      4,096       64    1024   751.5    730.3
+/// circulant degree 62, int32    20,000       64    1024  2144.0   1901.6
 /// ```
+///
+/// The degree-40 rows run the dense-row weighted kernels for degrees 21 to
+/// 62 (`msa_weighted_dense` and `msa_weighted_i8_dense`). The degree-62 row
+/// spills, and the spill kernel `msa_weighted_spill` walks rows of any
+/// degree.
 #[must_use]
 pub fn msa_weighted_lane(field_max: i64) -> MsaLane {
     if field_max.saturating_mul(2) < MSA_F32_EXACT_STEPS {
