@@ -686,9 +686,14 @@ fn ground_milli(graph: &IsingGraph) -> i64 {
 /// The unit ring runs the plain kernels, the quarter ring the wide
 /// Metropolis (SA, MSA) and wide heat-bath (Gibbs) kernels. The ring has 16
 /// spins: SA and Gibbs route a 12-spin ring to dense-matrix storage, which
-/// runs one problem per dispatch. The stream forms its batches on the
-/// calling thread, so a subscriber scoped to that thread and this test
-/// captures each `prepared batch` line, apart from every other test's log.
+/// runs one problem per dispatch. The public multi-spin stream, which has
+/// no neural engine route, repeats the quarter case on a 12-spin ring, which
+/// the multi-spin kernel keeps on sparse rows: its weighted jobs take the
+/// resident runner's fallback, which must put both ladders in one
+/// dispatch. Both streams form their batches on the calling thread, so a
+/// subscriber scoped to that thread and this test captures each `prepared
+/// batch` or `prepared fallback batch` line, apart from every other test's
+/// log.
 #[test]
 fn stream_runs_each_job_on_its_own_ladder() {
     use quip_solver_metal::streaming::{run_stream, StallPolicy};
@@ -714,18 +719,20 @@ fn stream_runs_each_job_on_its_own_ladder() {
     let Ok(device) = MetalDevice::open(0) else {
         return;
     };
-    let quarter = {
-        let mut graph = ring(SPINS);
+    let quarter = |spins| {
+        let mut graph = ring(spins);
         graph.j.iter_mut().for_each(|j| *j = -0.25);
         graph
     };
-    for (kernel, graph) in [
-        (Kernel::Sa, ring(SPINS)),
-        (Kernel::Msa, ring(SPINS)),
-        (Kernel::Gibbs, ring(SPINS)),
-        (Kernel::Sa, quarter.clone()),
-        (Kernel::Msa, quarter.clone()),
-        (Kernel::Gibbs, quarter),
+    // The last case runs through the public multi-spin stream.
+    for (kernel, graph, public) in [
+        (Kernel::Sa, ring(SPINS), false),
+        (Kernel::Msa, ring(SPINS), false),
+        (Kernel::Gibbs, ring(SPINS), false),
+        (Kernel::Sa, quarter(SPINS), false),
+        (Kernel::Msa, quarter(SPINS), false),
+        (Kernel::Gibbs, quarter(SPINS), false),
+        (Kernel::Msa, quarter(12), true),
     ] {
         let log = ScopedLog(Arc::default());
         let ground = ground_milli(&graph);
@@ -751,22 +758,32 @@ fn stream_runs_each_job_on_its_own_ladder() {
             })
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            run_stream(
-                &device,
-                kernel,
-                job_rx,
-                &out_tx,
-                &gov,
-                &CancelToken::default(),
-                StallPolicy::default(),
-            );
+            if public {
+                let device = MetalDevice::open(0).expect("device 0 opened above");
+                MetalSampler::new(device, gov, kernel).sample_stream(
+                    job_rx,
+                    out_tx,
+                    CancelToken::default(),
+                );
+            } else {
+                run_stream(
+                    &device,
+                    kernel,
+                    job_rx,
+                    &out_tx,
+                    &gov,
+                    &CancelToken::default(),
+                    StallPolicy::default(),
+                );
+            }
         });
-        drop(out_tx);
         // Energy sum and read count: [derived range, hot range].
         let mut sum = [0_i64; 2];
         let mut count = [0_i64; 2];
+        let mut outcomes = [0_usize; JOBS];
         while let Some(result) = out_rx.blocking_recv() {
             let id: usize = id_of(&result).parse().unwrap();
+            outcomes[id] += 1;
             let StreamOutcome::Completed(Ok(reads)) = result.outcome else {
                 panic!("{kernel:?}: job {id} did not complete");
             };
@@ -780,6 +797,7 @@ fn stream_runs_each_job_on_its_own_ladder() {
                 count[id % 2] += 1;
             }
         }
+        assert_eq!(outcomes, [1; JOBS], "{kernel:?}: one outcome per job");
         assert_eq!(count, [6 * 64, 6 * 64], "{kernel:?}: every job must report");
         let derived = sum[0] / count[0];
         let hot = sum[1] / count[1];
@@ -793,9 +811,14 @@ fn stream_runs_each_job_on_its_own_ladder() {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
         .into_owned();
+        let dispatch = if public {
+            "prepared fallback batch"
+        } else {
+            "prepared batch"
+        };
         assert!(
             log.lines()
-                .any(|line| line.contains("prepared batch") && line.contains("ladders=2")),
+                .any(|line| line.contains(dispatch) && line.contains("ladders=2")),
             "{kernel:?}: no dispatch held both ladders:\n{log}"
         );
     }

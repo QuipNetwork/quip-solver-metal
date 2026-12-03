@@ -507,7 +507,7 @@ pub fn stream_width(_device: &MetalDevice, kernel: Kernel) -> usize {
 /// scale that list is ~40k pairs (~640 KB), and an owned copy existed only to
 /// free the seed for `batch.push` while `fill_batch` still needed the key.
 /// Callers keep the seed live across `fill_batch`, then assemble `batch`.
-struct BatchKey<'a> {
+pub(crate) struct BatchKey<'a> {
     watermark: Option<u64>,
     n: usize,
     representation: Option<crate::representation::Representation>,
@@ -520,14 +520,14 @@ struct BatchKey<'a> {
     /// The seed's kernel scale when it runs on the wide tier. A wide job
     /// joins only while the batch keeps one scale that holds every field
     /// ([`joins`]).
-    wide: Option<crate::representation::WideScale>,
+    pub(crate) wide: Option<crate::representation::WideScale>,
 }
 
 /// Whether `job` joins a batch whose wide jobs so far share `wide`, updating
 /// it. A job that is not wide always joins: [`BatchKey::matches`] already
 /// requires the seed's tier. A wide job joins only while the shared scale
 /// holds every field, so no wide job runs on Float32 because of a neighbour.
-fn joins(wide: &mut Option<crate::representation::WideScale>, job: &StreamJob) -> bool {
+pub(crate) fn joins(wide: &mut Option<crate::representation::WideScale>, job: &StreamJob) -> bool {
     let Some(shared) = *wide else {
         return true;
     };
@@ -570,7 +570,7 @@ fn ladder_refused(
 
 /// The ladders of `batch`: its distinct pairs of resolved `(hot, cold)`
 /// range, as `f64` bits, and schedule kind.
-fn distinct_ladders(batch: &[StreamJob]) -> usize {
+pub(crate) fn distinct_ladders<'a>(batch: impl IntoIterator<Item = &'a StreamJob>) -> usize {
     let mut ladders = Vec::new();
     for job in batch {
         let (hot, cold) = job
@@ -586,7 +586,7 @@ fn distinct_ladders(batch: &[StreamJob]) -> usize {
 }
 
 impl<'a> BatchKey<'a> {
-    fn from_job(job: &'a StreamJob, kernel: Kernel) -> Self {
+    pub(crate) fn from_job(job: &'a StreamJob, kernel: Kernel) -> Self {
         let representation = representation(job, kernel);
         Self {
             watermark: job.watermark,
@@ -603,7 +603,7 @@ impl<'a> BatchKey<'a> {
         }
     }
 
-    fn matches(&self, job: &StreamJob, kernel: Kernel) -> bool {
+    pub(crate) fn matches(&self, job: &StreamJob, kernel: Kernel) -> bool {
         let job_representation = representation(job, kernel);
         self.watermark == job.watermark
             && self.n == job.graph.h.len()

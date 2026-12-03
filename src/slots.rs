@@ -166,7 +166,7 @@ impl PreparedInputs {
 
 pub(crate) type SlotId = usize;
 
-fn device_time_share(total: u64, count: usize, index: usize) -> u64 {
+pub(crate) fn device_time_share(total: u64, count: usize, index: usize) -> u64 {
     total / count as u64 + u64::from((index as u64) < total % count as u64)
 }
 
