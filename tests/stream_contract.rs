@@ -215,9 +215,10 @@ fn quarter_mixed_ring() -> IsingGraph {
 fn every_read_is_valid_and_scored_exactly() {
     // A batch of one job returns the reads it returned before each problem
     // had its own ladder and seed: fingerprints of `sample_ising` on the unit
-    // and the wide ring, taken before that change on `PINNED_GPU`. Another
-    // GPU may round the float acceptance tests differently, so it skips only
-    // this comparison.
+    // and the wide ring, taken before that change on `PINNED_GPU`. The MSA
+    // unit value was taken again when each unit MSA replica got its own draw.
+    // Another GPU may round the float acceptance tests differently, so it
+    // skips only this comparison.
     const PINNED_GPU: &str = "Apple M4 Max";
     let gpu = metal::Device::all()
         .first()
@@ -230,7 +231,7 @@ fn every_read_is_valid_and_scored_exactly() {
         ),
         (
             Kernel::Msa,
-            9_152_042_185_006_232_715,
+            16_515_902_271_904_283_283,
             6_673_568_924_231_886_361,
         ),
         (

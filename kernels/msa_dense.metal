@@ -40,9 +40,10 @@
 //   with a model whose fields round differently in another order.
 // - Every dense tier draws acceptance per lane via `lane_hash(draw, lane)`.
 //   Weighted and float tiers therefore stay bit-identical to the sparse
-//   weighted and float kernels, while dense unit (`QUIP_MSA_MATRIX_UNIT`)
-//   draws an independent geometric threshold per lane instead of sharing one
-//   across the 32 lanes.
+//   weighted and float kernels. Dense unit (`QUIP_MSA_MATRIX_UNIT`) draws a
+//   geometric threshold per lane from that hash, while the sparse unit
+//   kernel reads bit-sliced Bernoulli masks (`metropolis_lanes`), so the two
+//   unit paths agree in distribution, not bit for bit.
 // Spin words [0, shared_spins) live in threadgroup memory and the rest in
 // `persistent_state`, as `SplitSpins` keeps them. The host scores every read.
 
@@ -271,11 +272,11 @@ kernel void msa_matrix_anneal(
                         d += int(popcount(nz));
                     }
 #ifdef QUIP_MSA_MATRIX_UNIT
-                    // The unit kernel's rule: flip where L <= (d + M) / 2,
+                    // Metropolis by threshold: flip where L <= (d + M) / 2,
                     // with an independent geometric draw per lane.
                     // Only a model of degree at most MSA_UNIT_MAX_DEG takes
                     // this build, so d <= 21 and the draw's cap of
-                    // MSA_MAX_FIELD never binds, as in the unit kernel.
+                    // MSA_MAX_FIELD never binds.
                     int m = geometric_draw(lane_hash(draw, int(lane)), two_beta);
                     int limit = (d + m) >> 1;
                     accept = limit >= d || satisfied <= limit;

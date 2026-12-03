@@ -199,8 +199,9 @@ fn quip_metal_msa_solves_zero_field_max_cut_on_a_lattice() {
     assert_solves_max_cut_torus(env!("CARGO_BIN_EXE_quip-metal-msa"));
 }
 
-/// A one-node model has nothing to anneal around: every read takes the spin
-/// its field prefers.
+/// A one-node model has nothing to anneal around and leaves no node out of a
+/// sweep. Each replica draws its own flips, so at the coldest default rung
+/// (beta = ln(100) / 2) about 1% of reads end against the field.
 #[test]
 fn quip_metal_msa_solves_a_single_node_with_a_field() {
     let problem = json!({
@@ -214,7 +215,13 @@ fn quip_metal_msa_solves_a_single_node_with_a_field() {
         "seed": 7,
     });
     let got = energies(&solve(env!("CARGO_BIN_EXE_quip-metal-msa"), &problem));
-    assert_eq!(got, vec![-1000; READS]);
+    assert_eq!(got.len(), READS);
+    assert!(got.iter().all(|&e| e == -1000 || e == 1000), "{got:?}");
+    let at_ground = got.iter().filter(|&&e| e == -1000).count();
+    assert!(
+        at_ground >= MIN_GROUND_READS,
+        "{at_ground}/{READS}: {got:?}"
+    );
 }
 
 /// Two unconnected nodes, each with a field, annealed for one cold sweep.

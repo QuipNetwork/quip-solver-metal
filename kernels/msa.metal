@@ -22,7 +22,9 @@ using namespace metal;
 // - The host dispatches batches or slot steps and chunks the beta ladder
 //   across command buffers (macOS GPU watchdog). Both entries resume from
 //   persistent spin and RNG buffers.
-// - Geometric thresholds are drawn inline from a 32-bit RNG per word update.
+// - Each replica draws its own acceptance (CUDA faa3846e): bit-sliced
+//   Bernoulli masks compare one fresh 32-bit plane of the thread's
+//   xoshiro128** stream per cutoff bit (`metropolis_lanes`).
 //
 // The host checks CSR degree <= MSA_SPARSE_MAX_DEG for every multi-spin
 // entry. The unit entries read each J and h by sign, and the host sends them
@@ -153,9 +155,8 @@ inline uint sit_out_node(uint word_seed, int beta_idx, int sweep, int n) {
 }
 
 // One geometric draw M with P(M >= m) = exp(-2 beta m), capped at
-// MSA_MAX_FIELD. Same distribution as the old per-rung threshold row
-// (M = max m with u < floor(exp(-2 beta m) 2^32)), drawn per word update so
-// no row is rebuilt at each rung.
+// MSA_MAX_FIELD: the threshold of one lane of the dense-matrix unit kernel
+// (`kernels/msa_dense.metal`), drawn from that lane's own hash.
 inline int geometric_draw(uint u, float two_beta) {
     if (two_beta <= 0.0f) {
         return MSA_MAX_FIELD;
@@ -233,6 +234,67 @@ inline uint le_constant(thread const uint* planes, int limit) {
         ge = both | (either & ~set);
     }
     return ~ge;
+}
+
+// Most random planes one Bernoulli mask reads. A lane still open after the
+// last bit of the cutoff equals the cutoff and is rejected, so each test has
+// probability exactly cut / 2^32.
+#define MSA_BERNOULLI_BITS 32
+
+// Lanes of `care` whose own uniform falls below p. Each lane compares a
+// 32-bit uniform of its own with cut = floor(p 2^32) bit by bit from the top,
+// one fresh random plane per bit (bit r of the plane is lane r's bit): a lane
+// whose bit is below the cutoff's bit succeeds, one above it fails, and an
+// equal lane stays open. Each plane settles about half of the open lanes.
+// The walk stops when no lane is open or no set bit of the cutoff is left,
+// since an open lane then fails. p >= 1 and p <= 0 decide without a draw.
+inline uint bernoulli_lanes(float p, uint care, thread RngState& rng) {
+    if (p >= 1.0f) {
+        return care;
+    }
+    // p < 1, so p * 2^32 rounds to at most 2^32 - 256 and fits a uint.
+    uint cut = (p > 0.0f) ? uint(p * 4294967296.0f) : 0u;
+    if (cut == 0u) {
+        return 0u;
+    }
+    int last = int(ctz(cut));
+    uint below = 0u;
+    uint open = care;
+    for (int b = MSA_BERNOULLI_BITS - 1; b >= last && open != 0u; --b) {
+        uint r = xoshiro128starstar(rng);
+        if ((cut >> uint(b)) & 1u) {
+            below |= open & ~r;
+            open &= r;
+        } else {
+            open &= ~r;
+        }
+    }
+    return below;
+}
+
+// MANDATORY: every lane draws for itself. Lanes that share a draw make the
+// same move in the same state, so replicas merge and a job returns a few
+// distinct reads (CUDA faa3846e, QUI-2590).
+//
+// Lanes that flip. `planes` holds the satisfied count L of each lane and d
+// is the bond count, field included. A flip costs c = 2L - d steps of
+// 2 beta: lanes with c <= 0 flip, and a lane with c > 0 flips with
+// probability exp(-2 beta c), that is after a run of Bernoulli successes:
+// q1 = exp(-2 beta) for the first step of an odd d, q2 = exp(-4 beta) for
+// the first step of an even d and for every later step, since the costs of
+// one spin step by two. The walk stops when no lane is left.
+inline uint metropolis_lanes(thread const uint* planes, int d, float q1, float q2,
+                             thread RngState& rng) {
+    int flat = d >> 1;  // the largest L of cost c <= 0
+    uint accept = le_constant(planes, flat);
+    uint alive = bernoulli_lanes((d & 1) ? q1 : q2, ~accept, rng);
+    for (int j = 1; alive != 0u; ++j) {
+        // le_constant admits every lane once flat + j reaches d.
+        uint upto = le_constant(planes, flat + j);
+        accept |= upto & alive;
+        alive = bernoulli_lanes(q2, alive & ~upto, rng);
+    }
+    return accept;
 }
 
 // ==============================================================================
@@ -522,8 +584,8 @@ inline void lane_energies(
 
 // Satisfied-bond count of `var` across the 32 lanes, into `planes`, and the
 // bond count (field included). The field rides in input 21 of the first
-// chunk. Later chunks leave that input zero and add their planes. One shared
-// geometric draw stays with the caller: the bit-sliced compare needs one limit.
+// chunk. Later chunks leave that input zero and add their planes. The
+// caller decides the flips with `metropolis_lanes`.
 #ifdef QUIP_MSA_DENSE
 template <typename Couplings, typename Spins>
 inline int count_satisfied(
@@ -576,15 +638,17 @@ inline int count_satisfied(
 }
 #endif
 
-// Lanes of `var`'s word that flip this update. The unit overload counts
-// satisfied bonds bit-sliced and compares the count with a geometric draw.
+// Lanes of `var`'s word that flip this update. `q1` and `q2` are
+// exp(-2 beta) and exp(-4 beta) of the rung. The unit overload counts
+// satisfied bonds bit-sliced and draws each lane's flip with
+// `metropolis_lanes`.
 template <typename Couplings, typename Spins>
 inline uint flip_mask(
     Couplings couplings,
     device const int* my_csr_row_ptr,
     device const int* my_csr_col_ind,
     Spins state,
-    int var, int beta_idx, float two_beta,
+    int var, int beta_idx, float two_beta, float q1, float q2,
     thread RngState& rng
 ) {
     int pstart = my_csr_row_ptr[var];
@@ -597,9 +661,7 @@ inline uint flip_mask(
     if (pend - pstart > MSA_UNIT_MAX_DEG) {
         uint planes[MSA_PLANES];
         int d = count_satisfied(couplings, my_csr_col_ind, state, var, pstart, pend, h, planes);
-        int m = geometric_draw(xoshiro128starstar(rng), two_beta);
-        int limit = (d + m) >> 1;
-        return (limit >= d) ? 0xFFFFFFFFu : le_constant(planes, limit);
+        return metropolis_lanes(planes, d, q1, q2, rng);
     }
 #endif
 
@@ -636,11 +698,7 @@ inline uint flip_mask(
 
     uint planes[MSA_PLANES];
     popcount21(x, planes);
-
-    // Metropolis: flip where L <= (d + M) / 2.
-    int m = geometric_draw(xoshiro128starstar(rng), two_beta);
-    int limit = (d + m) >> 1;
-    return (limit >= d) ? 0xFFFFFFFFu : le_constant(planes, limit);
+    return metropolis_lanes(planes, d, q1, q2, rng);
 }
 
 // Per-lane hash of a word update's draw: a splitmix32 finaliser of
@@ -677,7 +735,7 @@ inline uint flip_mask(
     device const int* my_csr_row_ptr,
     device const int* my_csr_col_ind,
     Spins state,
-    int var, int beta_idx, float two_beta,
+    int var, int beta_idx, float two_beta, float q1, float q2,
     thread RngState& rng
 ) {
     int pstart = my_csr_row_ptr[var];
@@ -749,7 +807,7 @@ inline uint flip_mask(
     device const int* my_csr_row_ptr,
     device const int* my_csr_col_ind,
     Spins state,
-    int var, int beta_idx, float two_beta,
+    int var, int beta_idx, float two_beta, float q1, float q2,
     thread RngState& rng
 ) {
     int pstart = my_csr_row_ptr[var];
@@ -877,6 +935,9 @@ static inline void msa_body(
         float beta = beta_schedule[beta_idx];
 
         float two_beta = 2.0f * beta;
+        // Acceptance of one and two steps of unit cost at this rung.
+        float q1 = precise::exp(-two_beta);
+        float q2 = precise::exp(-2.0f * two_beta);
 
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
             // The last sweep of the anneal leaves no node out, so every node
@@ -895,7 +956,7 @@ static inline void msa_body(
                         continue;
                     }
                     uint accept = flip_mask(couplings, my_csr_row_ptr, my_csr_col_ind,
-                                            state, var, beta_idx, two_beta, rng);
+                                            state, var, beta_idx, two_beta, q1, q2, rng);
                     state.set(var, state.get(var) ^ accept);
 #ifdef QUIP_MSA_DIAGNOSTICS
                     accept_count += ulong(popcount(accept));

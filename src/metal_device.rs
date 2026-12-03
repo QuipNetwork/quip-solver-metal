@@ -121,8 +121,9 @@ const MSA_DENSE_SRC: &str = include_str!("../kernels/msa_dense.metal");
 /// planes per 32 columns (a unit model).
 const MSA_MATRIX_BITS_DEFINE: &str = "#define QUIP_MSA_MATRIX_BITS 1\n";
 
-/// Prepended to the bit-matrix variant that accepts with the unit kernel's
-/// geometric draw instead of the weighted lane's fixed-point acceptance table.
+/// Prepended to the bit-matrix variant that accepts with a geometric
+/// threshold per lane instead of the weighted lane's fixed-point acceptance
+/// table.
 const MSA_MATRIX_UNIT_DEFINE: &str = "#define QUIP_MSA_MATRIX_UNIT 1\n";
 
 /// The dense-matrix kernel source after the `defines` of its variant.
@@ -211,7 +212,7 @@ pub(crate) enum PipelineId {
     MsaFloatSpill,
     /// `Msa` for a unit model with a row past one chunk of
     /// `sampler::MSA_UNIT_MAX_DEG` neighbours (the `QUIP_MSA_DENSE` build).
-    /// Couplings stay `int8_t` signs. One geometric draw per word.
+    /// Couplings stay `int8_t` signs. Each lane draws its own acceptance.
     MsaUnitDense,
     /// `Msa` for a unit model of more nodes than threadgroup memory holds
     /// (the `QUIP_MSA_SPILL` build). Rows stay within one chunk.
@@ -220,8 +221,8 @@ pub(crate) enum PipelineId {
     /// threadgroup memory.
     MsaUnitDenseSpill,
     /// Dense-matrix multi-spin (`kernels/msa_dense.metal`) for a unit model
-    /// the unit kernel would run: a bit matrix and the unit kernel's
-    /// geometric draw.
+    /// the unit kernel would run: a bit matrix and a geometric threshold per
+    /// lane.
     MsaMatrixBitsUnit,
     /// Dense-matrix multi-spin for a unit model the weighted lane would run:
     /// a bit matrix and the fixed-point acceptance table.

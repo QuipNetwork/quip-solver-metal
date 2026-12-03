@@ -60,6 +60,31 @@ say which in the report.
   target hardness. Report the rate over time, not one number, and state how
   long the controller ran before the timed interval.
 
+## Replica independence is mandatory
+
+Every replica of the simulated annealing (SA) and multi-spin (MSA) kernels
+must draw its own random numbers.
+
+Replicas with a shared draw move together once their states match, and the
+reads of a job end in one state per word. A cold anneal still brings such replicas
+to the ground state, so ground-state tests do not find the defect.
+
+These tests run the kernel paths at a fixed beta and compare each seed's
+reads with the exact Boltzmann distribution. They also check that replicas in
+one state make different moves:
+
+- `dense_unit_lanes_draw_independently` and
+  `dense_and_sparse_unit_agree_in_distribution` in `tests/msa_dense.rs`.
+- `dense_reads_stay_distinct` in `tests/msa_spill.rs`.
+
+Do not delete, ignore, or loosen these tests. Add a fixed-beta case for each
+new kernel path before it merges.
+
+The unit MSA kernel keeps the multi-spin coding of the paper. Bit-sliced
+counts decide 32 replicas with bitwise operations, and each replica draws for
+itself through bit-sliced Bernoulli masks: see `metropolis_lanes` in
+`kernels/msa.metal`.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:970c3bf2 -->
 ## Beads Issue Tracker
 

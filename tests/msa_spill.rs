@@ -216,9 +216,12 @@ fn a_long_rung_splits_into_sweep_windows() {
 
 /// CUDA `94fd798` (QUI-1596): CPU MSA shares one acceptance draw across
 /// lanes, and on a dense model every read then merges into one
-/// configuration. The weighted lane here must keep its reads apart: more
-/// than an eighth distinct after 16 sweeps, more than one after longer
-/// anneals, where every read may reach the ground state or its flip.
+/// configuration. Every lane here must keep its reads apart: more than an
+/// eighth distinct after 16 sweeps and more than one after 64. After 4,096
+/// sweeps every read may sit in the ground state, so only the host scores
+/// are checked. A hot 64-spin ring of 65 reads (eight sweeps at beta
+/// 0.01-0.02) keeps every read distinct, since two independent reads agree
+/// with probability near 2^-64.
 #[test]
 fn dense_reads_stay_distinct() {
     let dev = MetalDevice::open(0).unwrap();
@@ -230,6 +233,13 @@ fn dense_reads_stay_distinct() {
             let graph = complete(28, 7, path);
             let out = run(&dev, &graph, &p, Tuning::default());
             assert_eq!(out.reads.len(), reads);
+            for read in &out.reads {
+                assert_eq!(
+                    read.energy_milli,
+                    energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+                    "{path:?} at {sweeps} sweeps"
+                );
+            }
             let distinct = spins(&out.reads).into_iter().collect::<HashSet<_>>().len();
             counts.push((path, distinct));
         }
@@ -238,6 +248,9 @@ fn dense_reads_stay_distinct() {
             "{sweeps} sweeps, {reads} reads: {counts:?}"
         )
         .unwrap();
+        if sweeps == 4_096 {
+            continue;
+        }
         for (path, distinct) in counts {
             let floor = if sweeps == 16 { reads / 8 } else { 1 };
             assert!(
@@ -245,6 +258,31 @@ fn dense_reads_stay_distinct() {
                 "{path:?} at {sweeps} sweeps: {distinct} distinct rows of {reads}"
             );
         }
+    }
+
+    let hot = SampleParams {
+        num_reads: 65,
+        num_sweeps: 8,
+        beta_range: Some((0.01, 0.02)),
+        seed: 11,
+        ..SampleParams::default()
+    };
+    // Unit couplings, whole-step weights, and quarter weights.
+    for scale in [1.0, 3.0, 0.25] {
+        let mut h = vec![0.0; 64];
+        h[0] = scale;
+        let ring = IsingGraph::new(
+            h,
+            vec![scale; 64],
+            (0..64).map(|i| (i, (i + 1) % 64)).collect(),
+        );
+        let out = run(&dev, &ring, &hot, Tuning::default());
+        assert_eq!(out.reads.len(), 65, "scale {scale}");
+        let distinct = spins(&out.reads).into_iter().collect::<HashSet<_>>().len();
+        assert_eq!(
+            distinct, 65,
+            "scale {scale}: {distinct} distinct hot reads of 65"
+        );
     }
 }
 

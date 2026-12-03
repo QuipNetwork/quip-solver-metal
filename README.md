@@ -261,8 +261,10 @@ key validation, and model checks.
 annealing in `quip-solver-cuda`'s `quip-cuda-msa` and `quip-solver-cpu`'s
 `quip-cpu-msa` (Isakov, Zintchenko, Rønnow, Troyer, *Optimised simulated
 annealing for Ising spin glasses*, Comput. Phys. Commun. 192, 2015). 32
-replicas share one 32-bit word per spin. The Metropolis test is an integer
-comparison against an inline geometric threshold draw. The kernel drives
+replicas share one 32-bit word per spin. Bit-sliced counts give the cost of
+a flip in every replica. Each replica then draws its own Metropolis test.
+Bit-sliced Bernoulli masks compare fresh random planes with the cutoffs
+exp(-2 beta) and exp(-4 beta), one plane per cutoff bit. The kernel drives
 spins one color class at a time, using the Advantage2 four-coloring by
 default and falling back to the greedy coloring the Gibbs kernel uses when
 the graph is not Advantage2. Set `QUIP_METAL_MSA_FOUR_COLOR` to `0`, `false`,

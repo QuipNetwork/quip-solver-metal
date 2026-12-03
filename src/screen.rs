@@ -736,6 +736,102 @@ mod tests {
                 }
             }
         }
+
+        // The screen draws as the batch CSR entry does: with eight identical
+        // models and the batch's 32-bit word seed, read r of model g is
+        // batch lane g + 8 r, on the two-site fixture and on a model of the
+        // most nodes the screen takes. A repeated dispatch replays itself,
+        // and the gate passes the same models as on the batch reads.
+        let ring = |n: usize, degree: usize| {
+            let edges: Vec<(usize, usize)> = (0..n)
+                .flat_map(|i| (1..=degree / 2).map(move |d| (i, (i + d) % n)))
+                .collect();
+            let j = (0..edges.len())
+                .map(|e| if e % 3 == 0 { -1.0 } else { 1.0 })
+                .collect();
+            IsingGraph::new(vec![0.0; n], j, edges)
+        };
+        let two_site = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 1)]);
+        for (graph, sweeps, beta_range) in [
+            (two_site, 1, Some((0.35, 0.35))),
+            (ring(sampler::MSA_MAX_NODES, 20), 32, None),
+        ] {
+            let params = quip_solver_core::SampleParams {
+                num_reads: sampler::MSA_LANES,
+                num_sweeps: sweeps,
+                sweeps_per_beta: 1,
+                beta_range,
+                seed: 42,
+                ..quip_solver_core::SampleParams::default()
+            };
+            let csr = sampler::Tuning {
+                force_sparse: true,
+                ..sampler::Tuning::default()
+            };
+            let batch =
+                sampler::sample_ising_tuned(&device, &graph, &params, crate::Kernel::Msa, csr)
+                    .unwrap();
+            let schedule =
+                sampler::build_beta_schedule(&graph, sweeps, 1, beta_range, params.schedule).0;
+            let bits = sign_bits(&units(&graph));
+            let models = vec![bits.as_slice(); GROUPS];
+            let mut bank = ScreenBank::new(&device, &graph, 1, &[&schedule], None).unwrap();
+            bank.push(0, sampler::kernel_seed(params.seed), &models)
+                .unwrap();
+            let n = graph.num_nodes();
+            let screen = |bank: &ScreenBank| {
+                run(&device, bank);
+                (0..GROUPS)
+                    .map(|g| {
+                        let energies = bank.energies(0, g).unwrap();
+                        let reads: Vec<_> =
+                            (0..READS).map(|r| bank.spins(0, g, r).unwrap()).collect();
+                        (energies, reads)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let first = screen(&bank);
+            assert_eq!(first, screen(&bank), "{n} nodes");
+            let mut bests = Vec::new();
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for (g, (energies, reads)) in first.iter().enumerate() {
+                for (r, spins) in reads.iter().enumerate() {
+                    let lane = &batch.reads[g + GROUPS * r];
+                    assert_eq!(*spins, lane.spins, "{n} nodes, model {g} read {r}");
+                    assert_eq!(energies[r], lane.energy_milli, "{n} nodes");
+                    assert_eq!(
+                        energies[r],
+                        energy_milli(spins, &graph.h, &graph.j, &graph.edges)
+                    );
+                    for byte in spins
+                        .iter()
+                        .map(|&s| s.to_le_bytes()[0])
+                        .chain(energies[r].to_le_bytes())
+                    {
+                        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+                bests.push(*energies.iter().min().unwrap());
+            }
+            let mut sorted = bests.clone();
+            sorted.sort_unstable();
+            let gate = sorted[GROUPS / 2];
+            let passed: Vec<bool> = bests.iter().map(|&best| best <= gate).collect();
+            let batch_passed: Vec<bool> = (0..GROUPS)
+                .map(|g| {
+                    let best = (0..READS)
+                        .map(|r| batch.reads[g + GROUPS * r].energy_milli)
+                        .min()
+                        .unwrap();
+                    best <= gate
+                })
+                .collect();
+            assert_eq!(passed, batch_passed, "{n} nodes");
+            #[expect(clippy::print_stderr, reason = "records the fixed-seed fingerprint")]
+            {
+                eprintln!("screen word at {n} nodes: fingerprint {hash:#018x}, gate {gate}, passed {passed:?}");
+            }
+        }
     }
 
     /// In draw mode the device builds, from each lease nonce, the same

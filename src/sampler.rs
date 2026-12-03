@@ -6568,9 +6568,9 @@ mod tests {
         assert_eq!(run(spill_tuning).reads, run(plain_tuning).reads);
     }
 
-    /// Degree 40 stays on the unit kernel. Its geometric draw is not the
-    /// weighted table draw, so the mean energy over 256 reads is compared
-    /// with the Metropolis reference, not the spins.
+    /// Degree 40 stays on the unit kernel. Its bit-sliced Bernoulli draws are
+    /// not the weighted table draw, so the mean energy over 256 reads is
+    /// compared with the Metropolis reference, not the spins.
     #[test]
     fn unit_dense_rows_agree_with_metropolis() {
         if crate::metal_device::MetalDevice::device_count() == 0 {

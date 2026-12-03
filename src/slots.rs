@@ -1887,6 +1887,79 @@ mod tests {
         );
         assert_eq!(alone.0, beside.0[2 * READS..]);
         assert_eq!(alone.1, beside.1[2 * alone.1.len()..]);
+
+        // The slot entry draws as the batch CSR entry does: with the same
+        // 32-bit word seed, slot word 0 replays batch word 0 on the two-site
+        // fixture and on a unit model of the most nodes the slots take. The
+        // slot dispatch replays itself, and every energy is the host score.
+        let ring = |n: usize, degree: usize| {
+            let edges: Vec<(usize, usize)> = (0..n)
+                .flat_map(|i| (1..=degree / 2).map(move |d| (i, (i + d) % n)))
+                .collect();
+            let j = (0..edges.len())
+                .map(|e| if e % 3 == 0 { -1.0 } else { 1.0 })
+                .collect();
+            IsingGraph::new(vec![0.0; n], j, edges)
+        };
+        let two_site = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 1)]);
+        for (graph, sweeps, beta_range) in [
+            (two_site, 1, Some((0.35, 0.35))),
+            (ring(sampler::MSA_MAX_NODES, 20), 32, None),
+        ] {
+            let params = SampleParams {
+                num_reads: READS,
+                num_sweeps: sweeps,
+                sweeps_per_beta: 1,
+                beta_range,
+                seed: 42,
+                ..SampleParams::default()
+            };
+            let csr = sampler::Tuning {
+                force_sparse: true,
+                ..sampler::Tuning::default()
+            };
+            let batch =
+                sampler::sample_ising_tuned(&device, &graph, &params, Kernel::Msa, csr).unwrap();
+            let schedule = build_beta_schedule(&graph, sweeps, 1, beta_range, params.schedule).0;
+            let seed = u64::from(sampler::kernel_seed(params.seed));
+            let n = graph.num_nodes();
+            let slot = || {
+                dispatch_slots(
+                    &device,
+                    std::slice::from_ref(&graph),
+                    std::slice::from_ref(&schedule),
+                    &[vec![step(0, seed, 0, sweeps as i32, sweeps as i32)]],
+                )
+            };
+            let (energies, samples) = slot();
+            assert_eq!((energies.clone(), samples.clone()), slot(), "{n} nodes");
+            let packed = n.div_ceil(8);
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for (read, batch_read) in batch.reads.iter().enumerate().take(32) {
+                let spins = unpack_spins(&samples[read * packed..(read + 1) * packed], n);
+                assert_eq!(spins, batch_read.spins, "{n} nodes, read {read}");
+                assert_eq!(
+                    i64::from(energies[read]),
+                    batch_read.energy_milli,
+                    "{n} nodes"
+                );
+                assert_eq!(
+                    batch_read.energy_milli,
+                    energy_milli(&spins, &graph.h, &graph.j, &graph.edges)
+                );
+                for byte in spins
+                    .iter()
+                    .map(|&s| s.to_le_bytes()[0])
+                    .chain(batch_read.energy_milli.to_le_bytes())
+                {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            #[expect(clippy::print_stderr, reason = "records the fixed-seed fingerprint")]
+            {
+                eprintln!("slot word 0 at {n} nodes: fingerprint {hash:#018x}");
+            }
+        }
     }
 
     #[test]

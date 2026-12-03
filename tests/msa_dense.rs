@@ -146,9 +146,11 @@ fn spins(reads: &[SamplerResult]) -> Vec<Vec<i8>> {
     reads.iter().map(|r| r.spins.clone()).collect()
 }
 
-/// Initial 32-lane spin words of nodes 0 and 1 for word 0, matching the MSA
-/// kernels' `kernel_seed` + `seed_rng` + `xoshiro128starstar` initialization.
-fn initial_pair_spins(seed: u64) -> Vec<(i8, i8)> {
+/// Initial 32-lane spin words of nodes `0..n` for word 0, matching the MSA
+/// kernels' `kernel_seed` + `seed_rng` + `xoshiro128starstar`
+/// initialization: thread `v` seeds its stream from the word seed and draws
+/// node `v`'s word first. Valid while `n` is at most the threadgroup width.
+fn initial_words(seed: u64, n: u32) -> Vec<u32> {
     fn kernel_seed(seed: u64) -> u32 {
         let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -173,14 +175,25 @@ fn initial_pair_spins(seed: u64) -> Vec<(i8, i8)> {
     }
     let base = kernel_seed(seed);
     let word_seed = if base == 0 { 1 } else { base };
-    let w0 = first_word(word_seed);
-    let w1 = first_word(word_seed ^ 2_246_822_519);
-    (0..32_u32)
-        .map(|lane| {
-            let s0 = if (w0 >> lane) & 1 == 1 { -1 } else { 1 };
-            let s1 = if (w1 >> lane) & 1 == 1 { -1 } else { 1 };
-            (s0, s1)
-        })
+    (0..n)
+        .map(|v| first_word(word_seed ^ v.wrapping_mul(2_246_822_519)))
+        .collect()
+}
+
+/// Spin of `lane` in a 32-lane word: bit 1 is -1.
+fn lane_spin(word: u32, lane: usize) -> i8 {
+    if (word >> lane) & 1 == 1 {
+        -1
+    } else {
+        1
+    }
+}
+
+/// Initial spins of nodes 0 and 1 in each lane of word 0.
+fn initial_pair_spins(seed: u64) -> Vec<(i8, i8)> {
+    let words = initial_words(seed, 2);
+    (0..32)
+        .map(|lane| (lane_spin(words[0], lane), lane_spin(words[1], lane)))
         .collect()
 }
 
@@ -227,6 +240,9 @@ fn dense_int_lanes_draw_independently() {
     );
 }
 
+/// Every unit lane draws its own acceptance, on the matrix and on CSR. A
+/// shared draw gives every lane of one initial state the same moves, and
+/// every centre lane of a star at one cost the same outcome.
 #[test]
 fn dense_unit_lanes_draw_independently() {
     let dev = MetalDevice::open(0).unwrap();
@@ -240,13 +256,68 @@ fn dense_unit_lanes_draw_independently() {
         seed,
         ..SampleParams::default()
     };
-    let out = run(&dev, &graph, &p, dense(Tuning::default()));
-    assert_eq!(out.storage, Storage::Dense);
-    let patterns = max_accept_patterns_per_initial_state(seed, &out.reads);
-    assert!(
-        patterns >= 2,
-        "msa_matrix_bits_unit lanes shared one acceptance draw (distinct patterns = {patterns})"
+    let csr = Tuning {
+        force_sparse: true,
+        ..Tuning::default()
+    };
+    for (label, tuning, storage) in [
+        (
+            "msa_matrix_bits_unit",
+            dense(Tuning::default()),
+            Storage::Dense,
+        ),
+        ("msa", csr, Storage::Threadgroup),
+    ] {
+        let out = run(&dev, &graph, &p, tuning);
+        assert_eq!(out.storage, storage, "{label}");
+        let patterns = max_accept_patterns_per_initial_state(seed, &out.reads);
+        assert!(
+            patterns >= 2,
+            "{label} lanes shared one acceptance draw (distinct patterns = {patterns})"
+        );
+    }
+
+    // The long-row branch: a degree-21 star with zero fields and every bond
+    // +1. The centre has the most neighbours, so the greedy colouring puts it
+    // in colour 0 and it moves first, against the initial leaves. A centre
+    // lane with L satisfied bonds costs 2L - 21.
+    let leaves = 21_u32;
+    let star = IsingGraph::new(
+        vec![0.0; leaves as usize + 1],
+        vec![1.0; leaves as usize],
+        (1..=leaves as usize).map(|v| (0, v)).collect(),
     );
+    let init = initial_words(seed, leaves + 1);
+    for (label, cap, storage) in [
+        ("msa_unit_dense", None, Storage::Threadgroup),
+        ("msa_unit_dense_spill", Some(8), Storage::Spill),
+    ] {
+        let tuning = Tuning {
+            shared_spins_cap: cap,
+            ..csr
+        };
+        let out = run(&dev, &star, &p, tuning);
+        assert_eq!(out.storage, storage, "{label}");
+        let mut outcomes: BTreeMap<i32, BTreeSet<bool>> = BTreeMap::new();
+        for (lane, read) in out.reads.iter().enumerate() {
+            let centre = lane_spin(init[0], lane);
+            let satisfied = init[1..]
+                .iter()
+                .filter(|&&leaf| lane_spin(leaf, lane) != centre)
+                .count();
+            let cost = 2 * i32::try_from(satisfied).unwrap() - 21;
+            if cost > 0 {
+                outcomes
+                    .entry(cost)
+                    .or_default()
+                    .insert(read.spins[0] != centre);
+            }
+        }
+        assert!(
+            outcomes.values().any(|flips| flips.len() == 2),
+            "{label}: centre lanes of one cost share one outcome: {outcomes:?}"
+        );
+    }
 }
 
 #[test]
@@ -305,8 +376,8 @@ fn a_complete_model_reaches_its_ground_state_at_each_precision() {
 /// The dense kernel keeps the sparse kernels' update order, RNG streams, and
 /// acceptance arithmetic on weighted and float paths, so a model both paths
 /// hold returns the same reads, bit for bit. Dense unit (`msa_matrix_bits_unit`)
-/// draws acceptance per lane while sparse unit (`msa_anneal`) shares one draw
-/// per word, so unit models agree in distribution
+/// hashes one draw per lane while sparse unit (`msa_anneal`) reads bit-sliced
+/// Bernoulli masks, so unit models agree in distribution
 /// (`dense_and_sparse_unit_agree_in_distribution`). Spilled spin words and
 /// sweep windows change nothing at any precision.
 #[test]
@@ -325,7 +396,7 @@ fn the_dense_path_matches_the_sparse_path() {
         assert_eq!(dense_run.storage, Storage::Dense, "{precision:?}");
         assert_eq!(dense_run.plan.len(), 1, "{precision:?}");
         let expected = if precision == Precision::Binary {
-            // Dense unit draws per lane; sparse unit shares one draw per word.
+            // Dense unit hashes per lane; sparse unit reads Bernoulli masks.
             &dense_run.reads
         } else {
             assert_eq!(
@@ -363,8 +434,8 @@ fn the_dense_path_matches_the_sparse_path() {
         }
     }
     // A unit model past one row chunk stays on the unit kernel. Dense unit
-    // draws acceptance per lane and sparse unit shares one draw per word, so
-    // the reads are not the same trajectory. Int8 past one row chunk compares
+    // hashes one draw per lane and sparse unit reads Bernoulli masks, so the
+    // reads are not the same trajectory. Int8 past one row chunk compares
     // dense `int8_t` with the sparse `int` storage of dense rows. 3,000 nodes
     // at degree 4 put about 1,000 nodes in a colour class, so the class wraps
     // the 1,024 RNG streams.
@@ -409,10 +480,18 @@ fn the_dense_path_matches_the_sparse_path() {
     }
 }
 
-/// Dense unit (`msa_matrix_bits_unit`) draws acceptance per lane while sparse
-/// unit (`msa_anneal`) shares one draw per word, so they do not match bit for
-/// bit; on a 64-node unit ring at 1,024 sweeps, their mean energy over 256
-/// reads agrees within 2%.
+/// Dense unit (`msa_matrix_bits_unit`) hashes one draw per lane and sparse
+/// unit (`msa_anneal`) reads bit-sliced Bernoulli masks, so they do not match
+/// bit for bit. On a 64-node unit ring at 1,024 sweeps, their mean energy
+/// over 256 reads agrees within 2%.
+///
+/// A four-spin ring at the fixed beta 0.5 reaches its Boltzmann
+/// distribution: every bond +1 and `h = [1, 0, 0, 0]`, so the ground state
+/// (-5,000 milli) has probability 0.3994141175. Each seed's ground count must
+/// lie within six standard deviations and the pooled count of seeds 0-7
+/// within four. Replicas that share a draw move as one once their states
+/// match, which pushes a seed's count toward 0 or all of its reads. Sparse
+/// SA and the direct Float32 MSA lane are the controls.
 #[test]
 fn dense_and_sparse_unit_agree_in_distribution() {
     let dev = MetalDevice::open(0).unwrap();
@@ -420,24 +499,15 @@ fn dense_and_sparse_unit_agree_in_distribution() {
     let edges: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
     let graph = IsingGraph::new(vec![0.0; n], vec![1.0; n], edges);
     let p = params(256, 1_024, 1, 2026);
-    let sparse_run = run(
-        &dev,
-        &graph,
-        &p,
-        Tuning {
-            force_sparse: true,
-            ..Tuning::default()
-        },
-    );
+    let csr = Tuning {
+        force_sparse: true,
+        ..Tuning::default()
+    };
+    let sparse_run = run(&dev, &graph, &p, csr);
     assert_eq!(sparse_run.storage, Storage::Threadgroup);
     let dense_run = run(&dev, &graph, &p, dense(Tuning::default()));
     assert_eq!(dense_run.storage, Storage::Dense);
 
-    assert_ne!(
-        spins(&dense_run.reads),
-        spins(&sparse_run.reads),
-        "dense unit should diverge bit-for-bit from sparse unit"
-    );
     let mean_energy = |reads: &[SamplerResult]| -> f64 {
         reads.iter().map(|r| r.energy_milli as f64).sum::<f64>() / reads.len() as f64
     };
@@ -452,6 +522,89 @@ fn dense_and_sparse_unit_agree_in_distribution() {
         rel_diff <= 0.02,
         "dense mean {dense_mean:.1} vs sparse mean {sparse_mean:.1} (rel diff {rel_diff:.4} > 0.02)"
     );
+
+    let ring = IsingGraph::new(
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![1.0; 4],
+        vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+    );
+    let float = Tuning {
+        msa_float_lane: true,
+        ..csr
+    };
+    for (label, kernel, tuning, storage, reads, per_seed, pooled) in [
+        (
+            "sparse MSA",
+            Kernel::Msa,
+            csr,
+            Storage::Threadgroup,
+            1_024,
+            315..=503,
+            3_095..=3_449,
+        ),
+        (
+            "matrix MSA",
+            Kernel::Msa,
+            dense(Tuning::default()),
+            Storage::Dense,
+            256,
+            56..=149,
+            730..=906,
+        ),
+        (
+            "sparse SA",
+            Kernel::Sa,
+            csr,
+            Storage::Threadgroup,
+            256,
+            56..=149,
+            730..=906,
+        ),
+        (
+            "Float32 MSA",
+            Kernel::Msa,
+            float,
+            Storage::Threadgroup,
+            256,
+            56..=149,
+            730..=906,
+        ),
+    ] {
+        let mut total = 0;
+        let mut counts = Vec::new();
+        for seed in 0..8 {
+            let p = SampleParams {
+                num_reads: reads,
+                num_sweeps: 256,
+                sweeps_per_beta: 4,
+                beta_range: Some((0.5, 0.5)),
+                seed,
+                ..SampleParams::default()
+            };
+            let out = sample_ising_tuned(&dev, &ring, &p, kernel, tuning).expect("ring samples");
+            assert_eq!(out.storage, storage, "{label}");
+            assert_eq!(out.reads.len(), reads, "{label}");
+            let ground = out
+                .reads
+                .iter()
+                .filter(|read| {
+                    let host = energy_milli(&read.spins, &ring.h, &ring.j, &ring.edges);
+                    assert_eq!(read.energy_milli, host, "{label} seed {seed}");
+                    host == -5_000
+                })
+                .count();
+            counts.push(ground);
+            total += ground;
+        }
+        assert!(
+            counts.iter().all(|count| per_seed.contains(count)),
+            "{label}: ground reads per seed {counts:?} outside {per_seed:?}"
+        );
+        assert!(
+            pooled.contains(&total),
+            "{label}: {total} pooled ground reads outside {pooled:?}"
+        );
+    }
 }
 
 /// `params` on a cold fixed schedule, so a field of 0 and a field of 1 flip
