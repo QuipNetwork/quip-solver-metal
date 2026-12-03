@@ -203,7 +203,7 @@ pub struct MetalDevice {
     /// Same buffer layout as `gibbs_parallel` with `words` at slot 19.
     pub(crate) msa: ComputePipelineState,
     /// `msa` for weighted models: `int` coefficients in scale units (the
-    /// milli value divided by the model's common divisor) and host-built
+    /// milli value divided by the batch's common divisor s) and host-built
     /// fixed-point Metropolis acceptance table at slot 25.
     pub(crate) msa_weighted: ComputePipelineState,
     /// `msa_weighted` for Float32 models: `float` coefficients and a

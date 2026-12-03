@@ -7,8 +7,9 @@
 //! The int8 kernels hold `h` and `J` as whole units in `int8_t`, and the SA
 //! delta `2·s·field` is an `int8_t`. A model qualifies when every coefficient
 //! is a whole number and every local field `|h_i| + Σ_j |J_ij|` is at most 63.
-//! The wide kernels hold `int` coefficients in units of the model's scale:
-//! the greatest common divisor of its milli coefficients. A model qualifies
+//! The wide kernels hold `int` coefficients in units of the batch scale: the
+//! batch's common divisor s, the greatest common divisor of the milli
+//! coefficients of every model in the batch. A model qualifies
 //! when every coefficient is a whole number of milli units and every local
 //! field, in scale units, is at most [`WIDE_MAX_FIELD`]. Any other
 //! finite model needs `float` coefficients. Only a model that no tier can
@@ -35,7 +36,7 @@ use crate::capacity::Precision;
 pub(crate) const INT8_MAX_FIELD_MILLI: u32 = 63_000;
 
 /// Largest local field the wide path takes, in scale units: the milli field
-/// divided by the model's scale (milli at scale 1, the worst case the
+/// divided by the batch's common divisor s (milli at scale 1, the worst case the
 /// identities advertise). CUDA's `WIDE_MAX_FIELD` has the same meaning at
 /// 536,870,911. The SA neighbour update adds `4·J`, which stays inside `int`
 /// because `|J| ≤ field ≤ 268_435_000`.
@@ -131,21 +132,22 @@ pub(crate) fn wide_scale(graph: &IsingGraph) -> Option<i32> {
 /// The sum of the couplings of `graph`'s self-loops in milli: the constant
 /// by which every energy of the model exceeds the energy of the model
 /// without them. A self-loop scores `J * s_u * s_u = J` whatever the spins.
-/// Each term is the consensus scorer's milli value of one loop, and the sum
-/// stays in `i128`, as the scorer's own sum does, so it never clamps early.
+/// Each term is the consensus scorer's milli value of one loop, scored as
+/// the equivalent one-spin graph with the loop `(0, 0)` and no field, and the
+/// sum stays in `i128`, as the scorer's own sum does, so it never clamps
+/// early. The caller validated every loop.
 pub(crate) fn self_loop_offset_milli(graph: &IsingGraph) -> i128 {
-    let spins = vec![1_i8; graph.h.len()];
     graph
         .edges
         .iter()
         .zip(&graph.j)
         .filter(|((u, v), _)| u == v)
-        .map(|(&edge, &j)| {
+        .map(|(_, &j)| {
             i128::from(quip_solver_core::quip_protocol::scoring::energy_milli(
-                &spins,
+                &[1],
                 &[],
                 &[j],
-                &[edge],
+                &[(0, 0)],
             ))
         })
         .sum()
@@ -210,8 +212,10 @@ fn gcd(mut a: i32, mut b: i32) -> i32 {
 /// out, since no kernel sees them.
 struct Survey {
     /// The largest local field in milli, when every value is on the milli
-    /// grid and the field, in units of the model's scale, fits the wide
-    /// bound. `None` means Float32.
+    /// grid and the field, in units of the model's own scale, fits the wide
+    /// bound. `None` means Float32. A batch runs at the common divisor of its
+    /// models, and the stream forms one only while that scale still holds
+    /// every field ([`WideScale::join`]).
     max_field_milli: Option<i64>,
     /// Every `h` and `J` is -1, 0 or 1. `-0.0 == 0.0`, so a negative zero
     /// counts as zero.
@@ -659,6 +663,19 @@ mod tests {
             i64::MAX
         );
         assert_eq!(restore_device_energy(-1000, -2_500), -3_500);
+    }
+
+    #[test]
+    fn one_loop_per_vertex_sums_in_linear_time() {
+        let n = 20_000;
+        let graph = IsingGraph::new(vec![0.0; n], vec![1.5; n], (0..n).map(|v| (v, v)).collect());
+        let start = std::time::Instant::now();
+        assert_eq!(self_loop_offset_milli(&graph), 30_000_000);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

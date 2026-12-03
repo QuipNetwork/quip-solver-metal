@@ -149,7 +149,7 @@ pub enum Precision {
     /// Signed 8-bit coefficients.
     Int8,
     /// Signed 32-bit integer coefficients (the wide representation, in units
-    /// of the model's milli gcd).
+    /// of the batch's common divisor s of milli values).
     Int32,
     /// The wide representation stored as `int8_t` coefficients in the same
     /// units: one byte per coefficient, while deltas and fields stay 32-bit.

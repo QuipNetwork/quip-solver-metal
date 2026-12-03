@@ -13,7 +13,7 @@
 //
 // Matrix element per build, row-major, one row per node:
 // - QUIP_WIDE_I8: `int8_t` in scale units (the milli value divided by the
-//   model's common divisor s).
+//   batch's common divisor s).
 // - QUIP_FLOAT: `float`.
 // - QUIP_WIDE: `int` in scale units.
 // - otherwise: `int8_t`. A unit model runs here too, as the sparse SA

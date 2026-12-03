@@ -2310,8 +2310,8 @@ enum DenseMode {
     Forced,
 }
 
-/// Where a batch may hold wide coefficients as `int8_t` times one scale
-/// ([`batch_i8_scale`]).
+/// Where a batch may hold wide coefficients as `int8_t` in units of the
+/// batch's common divisor s ([`batch_i8_scale`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct I8Storage {
     /// On CSR storage, including the multi-spin spill and dense-rows builds.

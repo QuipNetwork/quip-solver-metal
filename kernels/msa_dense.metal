@@ -16,7 +16,7 @@
 //   (negative, nonzero) for columns 32b .. 32b + 31, so a row is
 //   2 * ceil(N / 32) contiguous `uint`. A unit model only.
 // - QUIP_WIDE_I8: `int8_t` in scale units (the milli value divided by the
-//   model's common divisor s).
+//   batch's common divisor s).
 // - QUIP_FLOAT: `float`.
 // - otherwise: `int` in scale units.
 // The diagonal is zero: the host drops self-loops before upload and routes

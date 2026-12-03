@@ -14,7 +14,7 @@ using namespace metal;
 typedef unsigned int uint;
 
 // Coefficient and delta types. The wide build prepends `#define QUIP_WIDE 1`:
-// `int` coefficients in scale units (the milli value divided by the model's
+// `int` coefficients in scale units (the milli value divided by the batch's
 // common divisor s), an `int` delta, and integer acceptance against a
 // fixed -ln(u) table and per-rung fixed-point beta, so no floating point
 // decides a flip. The float
@@ -43,7 +43,7 @@ typedef int field_t;
 
 // Storage type of the `h` and `J` buffers. The QUIP_WIDE_I8 build (always with
 // QUIP_WIDE) holds each as `int8_t` in scale units (the milli value divided
-// by the model's common divisor s) and widens it to `int` as it reads, so
+// by the batch's common divisor s) and widens it to `int` as it reads, so
 // every field and delta stays an `int` in scale units and the reads equal the
 // plain wide build's.
 #if defined(QUIP_WIDE_I8)

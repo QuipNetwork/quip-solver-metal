@@ -168,7 +168,7 @@ const FEATURES: &[&str] = &[
 ];
 
 /// SA's model limits. A model the int8 kernel cannot hold runs on the wide
-/// kernel, which keeps `int` units of the model's milli gcd. The advertised
+/// kernel, which keeps `int` units of the batch's common divisor s. The advertised
 /// field bound is the wide path's at a gcd of 1 milli, the bound every model
 /// meets. The degree bound is `ADVERTISED_MAX_DEGREE`.
 pub const METAL_SA_LIMITS: quip_solver_core::ModelLimits = quip_solver_core::ModelLimits {

@@ -31,7 +31,7 @@ using namespace metal;
 // build of `msa_anneal` walks a longer row in chunks of that many. The
 // QUIP_MSA_SPILL build keeps spin words past `shared_spins` in device memory.
 // `msa_anneal_weighted` reads `int` coefficients in scale units (the milli
-// value divided by the model's common divisor s) and accepts each flip
+// value divided by the batch's common divisor s) and accepts each flip
 // against a host-built fixed -ln(u) table and per-rung fixed-point beta
 // (`wide_tables::wide_accept_buffer`), so it holds any model whose local fields
 // fit `WIDE_MAX_FIELD`; the host scores its energies. A row of at most
@@ -1082,7 +1082,7 @@ kernel void msa_anneal(
 
 #ifndef QUIP_MSA_DIAGNOSTICS
 // `msa_anneal` for weighted models: buffers 2 and 15 hold `int` coefficients
-// in scale units (the milli value divided by the model's common divisor s)
+// in scale units (the milli value divided by the batch's common divisor s)
 // and buffer 25 the fixed -ln(u) table plus (beta_fixed, cut) per rung.
 // The QUIP_FLOAT build reads `float` coefficients and binds no buffer 25.
 // Energies are left to the host.
