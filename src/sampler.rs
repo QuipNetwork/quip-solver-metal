@@ -1515,7 +1515,7 @@ impl CachedTopology {
 /// Bytes [`TopologyCache::get_or_build`] allocates for the CSR topology of
 /// `graph` with `four_color`: `row_ptr`, `col_ind`, and the colour starts,
 /// counts, and nodes, each at least one `int`. The colouring is the one
-/// `build_cached_topology` builds, so the colour arrays hold one entry per
+/// `host_topology` builds, so the colour arrays hold one entry per
 /// class.
 pub(crate) fn csr_topology_bytes(graph: &IsingGraph, four_color: bool) -> [usize; 5] {
     let colors = SelfFeedingTopology::colors_only(graph, four_color).colors;
@@ -1602,26 +1602,96 @@ impl TopologyCache {
                 return Ok(std::sync::Arc::clone(entry));
             }
         }
-        let cached = std::sync::Arc::new(build_cached_topology(device, graph, four_color, kind)?);
+        let topo = host_topology(graph, four_color, kind);
+        let cached = std::sync::Arc::new(build_cached_topology(
+            device, graph, four_color, kind, topo,
+        )?);
         *slot = Some(std::sync::Arc::clone(&cached));
+        Ok(cached)
+    }
+
+    /// The CSR topology of `graph` without touching the device: the cached
+    /// entry when the cache holds it, otherwise a host build. The cache stays
+    /// as it is. [`Self::upload`] caches a host build once the batch is
+    /// admitted.
+    pub(crate) fn csr_or_host(&self, graph: &IsingGraph, four_color: bool) -> CsrTopology {
+        match self
+            .entry()
+            .filter(|entry| Self::holds(entry, graph, four_color))
+        {
+            Some(entry) => CsrTopology::Cached(entry),
+            None => CsrTopology::Host(host_topology(graph, four_color, TopologyKind::Csr)),
+        }
+    }
+
+    /// The device topology of `graph` from [`Self::csr_or_host`]: the cached
+    /// entry as it is, or a host build uploaded and cached in place of the
+    /// current entry.
+    pub(crate) fn upload(
+        &self,
+        device: &crate::metal_device::MetalDevice,
+        graph: &IsingGraph,
+        four_color: bool,
+        topology: CsrTopology,
+    ) -> Result<std::sync::Arc<CachedTopology>, SampleError> {
+        let topo = match topology {
+            CsrTopology::Cached(entry) => return Ok(entry),
+            CsrTopology::Host(topo) => topo,
+        };
+        let cached = std::sync::Arc::new(build_cached_topology(
+            device,
+            graph,
+            four_color,
+            TopologyKind::Csr,
+            topo,
+        )?);
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(std::sync::Arc::clone(&cached));
         Ok(cached)
     }
 }
 
-fn build_cached_topology(
-    device: &crate::metal_device::MetalDevice,
-    graph: &IsingGraph,
-    four_color: bool,
-    kind: TopologyKind,
-) -> Result<CachedTopology, SampleError> {
-    let topo = match kind {
+/// A CSR topology from [`TopologyCache::csr_or_host`].
+#[derive(Debug)]
+pub(crate) enum CsrTopology {
+    /// The cache's entry, already on the device.
+    Cached(std::sync::Arc<CachedTopology>),
+    /// A host build, with no device buffers yet.
+    Host(SelfFeedingTopology),
+}
+
+impl CsrTopology {
+    /// The size of each colour class.
+    pub(crate) fn colour_counts(&self) -> &[i32] {
+        match self {
+            Self::Cached(entry) => &entry.topo.colors.counts,
+            Self::Host(topo) => &topo.colors.counts,
+        }
+    }
+}
+
+/// The host arrays a cached topology of `kind` holds for `graph`.
+fn host_topology(graph: &IsingGraph, four_color: bool, kind: TopologyKind) -> SelfFeedingTopology {
+    match kind {
         TopologyKind::Bare => SelfFeedingTopology::bare(graph.num_nodes()),
         TopologyKind::Colors => SelfFeedingTopology::colors_only(graph, four_color),
         TopologyKind::Csr if four_color => {
             SelfFeedingTopology::build_with_advantage2_coloring(graph)
         }
         TopologyKind::Csr => SelfFeedingTopology::build(graph),
-    };
+    }
+}
+
+/// The device buffers of `topo`, the host topology of `kind` for `graph`.
+fn build_cached_topology(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    four_color: bool,
+    kind: TopologyKind,
+    topo: SelfFeedingTopology,
+) -> Result<CachedTopology, SampleError> {
     let colors = [&topo.colors.starts, &topo.colors.counts, &topo.colors.nodes]
         .into_iter()
         .map(|values| checked_buffer(device.new_buffer_from_slice(&pad_i32(values))))
@@ -3519,7 +3589,9 @@ fn encode_batch_storage(
         other => other,
     };
     // An automatic weighted multi-spin lane reads the colour classes of the
-    // CSR topology, which the upload below reuses.
+    // CSR topology, which the upload below reuses. On a cache miss that is a
+    // host build, so a refused batch allocates no device buffer and leaves
+    // the cache as it is.
     let four_color = kernel == Kernel::Msa && msa_four_color();
     let mut csr_topology = None;
     let ValidBatch {
@@ -3549,11 +3621,9 @@ fn encode_batch_storage(
         tuning.msa_float_lane,
         tuning.msa_weighted_lane,
         |graph| {
-            let cached = device
-                .topology_cache
-                .get_or_build(device, graph, four_color)?;
-            let counts = cached.topo.colors.counts.clone();
-            csr_topology = Some(cached);
+            let topology = device.topology_cache.csr_or_host(graph, four_color);
+            let counts = topology.colour_counts().to_vec();
+            csr_topology = Some(topology);
             Ok(counts)
         },
     )?;
@@ -3875,7 +3945,9 @@ fn encode_batch_storage(
         (cached, inputs)
     } else {
         let cached = match csr_topology {
-            Some(cached) => cached,
+            Some(topology) => device
+                .topology_cache
+                .upload(device, first, four_color, topology)?,
             None => device
                 .topology_cache
                 .get_or_build(device, first, four_color)?,
@@ -6088,6 +6160,54 @@ mod tests {
                 }
             }
         }
+
+        // On a device, an automatic weighted job on a topology-cache miss
+        // selects its lane from a host colouring. Capacity admission
+        // refuses 2^20 reads after that selection, and allocates no device
+        // buffer: the cache keeps its entry for another graph and the pool
+        // holds nothing. An admitted job then caches the topology it
+        // uploads, and the next job reuses that entry.
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let four_color = msa_four_color();
+        let held = dev
+            .topology_cache
+            .get_or_build(&dev, &chain(8), four_color)
+            .unwrap();
+        let unbounded = SampleParams {
+            num_reads: 1 << 20,
+            ..p.clone()
+        };
+        let message = too_large_msg(
+            encode_msa(&dev, &wide_ring, &unbounded, Tuning::default())
+                .err()
+                .expect("2^20 reads are refused"),
+        );
+        assert!(
+            message.contains("reads this model's storage serves"),
+            "{message}"
+        );
+        let entry = dev.topology_cache.entry().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&held, &entry));
+        assert_eq!(dev.buffer_pool.allocated_bytes(), 0);
+        let batch = encode_msa(&dev, &wide_ring, &p, Tuning::default()).unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &batch.pipeline),
+            "msa_weighted_i8_f32"
+        );
+        let cached = dev.topology_cache.entry().unwrap();
+        assert!(TopologyCache::holds(&cached, &wide_ring, four_color));
+        let again = encode_msa(&dev, &wide_ring, &p, Tuning::default()).unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &again.pipeline),
+            "msa_weighted_i8_f32"
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &cached,
+            &dev.topology_cache.entry().unwrap()
+        ));
     }
 
     #[test]
