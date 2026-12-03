@@ -150,6 +150,7 @@ fn each_binary_prints_the_probe_table_in_grid_order() {
         assert!(lines[1].starts_with("identity: "));
         assert!(lines[2].contains("bytes/instance"));
         assert!(lines[15].starts_with("slowdown per spin update"));
+        assert!(lines[15].ends_with("a complete model of degree + 1 nodes:"));
         for (row, connectivity) in ["degree-20", "degree-60", "complete"]
             .into_iter()
             .enumerate()

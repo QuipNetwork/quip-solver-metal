@@ -427,7 +427,8 @@ fn render_probe(
         ));
     }
     text.push_str(&format!(
-        "slowdown per spin update against the {} tier at degree {BASELINE_DEGREE}:\n",
+        "slowdown per spin update against the {} tier at degree {BASELINE_DEGREE}; \
+         each point prices a complete model of degree + 1 nodes:\n",
         Storage::Threadgroup.name(kernel)
     ));
     for curve in &tiers {
