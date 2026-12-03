@@ -358,13 +358,21 @@ fits no storage as over capacity so the coordinator routes it elsewhere.
 The weighted kernel selects its acceptance arithmetic from the largest local
 field. It uses float acceptance when twice the largest field, in coefficient
 steps, is below 2^24, so every flip cost is exact in `float`. Otherwise it
-uses integer acceptance. Float acceptance keeps the integer coefficients and
-compares a 23-bit uniform with the exponential of the energy change. Integer
-acceptance compares a 16-bit index into a fixed 65,536-entry `-ln(u)` table
-with a fixed-point beta for each rung. The ladder has no rung cap. Each
-replica's uniform is a hash of its word seed, rung, sweep, spin, and replica.
-A replica's draws do not depend on the thread layout. The direct Float32
-path stores real coefficients and stays separate.
+uses integer acceptance. Each replica hashes its word seed, rung, sweep,
+spin, and replica index into one 32-bit value `h` for each spin update. The
+replica's draws do not depend on the thread layout. Both rules accept
+a flip of negative cost.
+
+- Float acceptance keeps the integer coefficients. It accepts a positive
+  cost `de` when the 23-bit uniform from `h` is below `exp(-beta * de)`, and
+  a flat move when that uniform is below 0.9375.
+- Integer acceptance uses `k = h >> 16` to select the threshold `table[k]`
+  from a fixed 65,536-entry `-ln(u)` table in 32.32 fixed point. It accepts
+  a positive cost when `de <= cut && de * beta_fixed < table[k]`, with
+  `beta_fixed` and `cut` stored for each rung. It accepts a flat move when
+  `k < 61,440`. The ladder has no rung cap.
+
+The direct Float32 path stores real coefficients and stays separate.
 
 The 2026-09-15 runs used Apple M4 Max with 40 GPU cores and
 `tests/fixtures/advantage2-system1.edges`, the Advantage2 System 1 working

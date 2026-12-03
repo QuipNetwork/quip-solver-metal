@@ -1,4 +1,4 @@
-# Closing results for the Metal and CUDA gaps, 2026-12-03
+# Closing results for the Metal and Nvidia solver gaps, 2026-12-03
 
 Metal multi-spin annealing now runs 2,000,000 sweeps at one sweep per rung.
 On `spx-2026-11-20.weighted.t11`, `quip-metal-msa` reached a gap of 0.0108%
@@ -10,15 +10,15 @@ section lists the commits that close each one.
 
 ## Setup
 
-- Device: Apple M4 Max, 40 GPU cores, macOS 26.7.1.
+- The device is an Apple M4 Max with 40 GPU cores on macOS 26.7.1.
 - Code: branch `fix/metal-gaps` at `64e72c3`, release build. The base is
   `5155f16` (`origin/main` at the audit).
 - `weighted.t11`: 38,786 nodes, 80,731 edges, integer coefficients, proven
-  ground state -1,394,530. `unit.t00`: 16,332 nodes, 11,983 edges, unit
-  coefficients, proven ground state -22,175. Both models come from the
+  ground state –1,394,530. `unit.t00`: 16,332 nodes, 11,983 edges, unit
+  coefficients, proven ground state –22,175. Both models come from the
   QuantWheel spike. `qwspike run --dump-problem` converted each model into
   `--solve` JSON with 64 reads, seed 1, and one sweep per rung.
-- "Sample time" is `timing.sample_us` from the `--solve` output.
+- The sample time is `timing.sample_us` from the `--solve` output.
 
 ## 2,000,000 sweeps on `weighted.t11`
 
@@ -27,10 +27,10 @@ the raw MSA best of the descent binary equals the best of `quip-metal-msa`.
 
 | Sweeps | Rungs | `quip-metal-msa` best | Gap | Sample time | `quip-metal-msa-descent` best | Gap | Sample time |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4,096 | 4,096 | -1,393,972 | 0.0400% | 3.9 s | -1,394,152 | 0.0271% | 3.8 s |
-| 16,384 | 16,384 | -1,394,154 | 0.0270% | 13.2 s | -1,394,276 | 0.0182% | 13.2 s |
-| 131,072 | 131,072 | -1,394,316 | 0.0153% | 118.7 s | -1,394,390 | 0.0100% | 125.6 s |
-| 2,000,000 | 2,000,000 | -1,394,380 | 0.0108% | 1,407.5 s | -1,394,442 | 0.0063% | 1,381.8 s |
+| 4,096 | 4,096 | –1,393,972 | 0.0400% | 3.9 s | –1,394,152 | 0.0271% | 3.8 s |
+| 16,384 | 16,384 | –1,394,154 | 0.0270% | 13.2 s | –1,394,276 | 0.0182% | 13.2 s |
+| 131,072 | 131,072 | –1,394,316 | 0.0153% | 118.7 s | –1,394,390 | 0.0100% | 125.6 s |
+| 2,000,000 | 2,000,000 | –1,394,380 | 0.0108% | 1,407.5 s | –1,394,442 | 0.0063% | 1,381.8 s |
 
 - The descent took 0.07 to 0.18 s of host time on each job. Tile recovery
   found no tiles on this model, and the loop stage did not run.
@@ -50,20 +50,20 @@ The audit measured these results on `5155f16`:
 
 | Sweeps | Sweeps per rung | Result | Best energy | Gap | Sample time |
 | ---: | ---: | --- | ---: | ---: | ---: |
-| 4,096 | 1 | completes | -1,393,804 | 0.052% | 2.6 s |
+| 4,096 | 1 | completes | –1,393,804 | 0.052% | 2.6 s |
 | 16,384 | 1 | `capacity` | none | none | none |
-| 16,384 | 2 | completes | -1,394,006 | 0.038% | 10.3 s |
-| 131,072 | 16 | completes | -1,394,244 | 0.021% | 81.0 s |
+| 16,384 | 2 | completes | –1,394,006 | 0.038% | 10.3 s |
+| 131,072 | 16 | completes | –1,394,244 | 0.021% | 81.0 s |
 | 1,048,577 | 256 | `capacity` (`MAX_SWEEPS`) | none | none | none |
 
 ## Neural engine timing on `unit.t00`
 
 | Sweeps | Flags | Engine | Best energy | Gap | Sample time |
 | ---: | --- | --- | ---: | ---: | ---: |
-| 4,096 | default | Metal GPU | -22,167 | 0.0361% | 0.54 s |
-| 4,096 | `--no-ane` | Metal GPU | -22,167 | 0.0361% | 0.52 s |
-| 16,384 | default | Metal GPU | -22,175 | 0% | 2.12 s |
-| 16,384 | `--no-ane` | Metal GPU | -22,175 | 0% | 2.06 s |
+| 4,096 | default | Metal GPU | –22,167 | 0.0361% | 0.54 s |
+| 4,096 | `--no-ane` | Metal GPU | –22,167 | 0.0361% | 0.52 s |
+| 16,384 | default | Metal GPU | –22,175 | 0% | 2.12 s |
+| 16,384 | `--no-ane` | Metal GPU | –22,175 | 0% | 2.06 s |
 
 The audit measured 16.1 s at 4,096 sweeps and 36.5 s at 16,384 sweeps on
 the ANE. `unit.t00` has 16,332 nodes, past the 6,016-node threadgroup frame.
@@ -77,10 +77,10 @@ faster at 16,384 sweeps. It also reached the ground state at 16,384 sweeps.
 Each comparison holds the concurrency fixed. The `5155f16` harness anneals
 one model with `sample_ising_tuned`, so the branch rows use
 `quip-metal-bench run --nonces 1`. Each run does one warm-up and then 3
-measured repeats, with seed 0 and default tuning. Best energy is the
+measured repeats. Every run uses seed 0 and the default tuning. Best energy is the
 lowest energy of the first model. The models are:
 
-- Weighted K20: the complete graph on 20 nodes, integer `h` in -1,000 to
+- Weighted K20: the complete graph on 20 nodes, integer `h` in –1,000 to
   1,000 and `J` of random sign in 1 to 1,000. 64 reads, 2,000 sweeps,
   4 sweeps per rung.
 - Weighted Advantage2: `tests/fixtures/advantage2-system1.edges` (4,577 nodes,
@@ -94,9 +94,9 @@ Every run is on Apple M4 Max with `concurrent_models` 1.
 
 | Model | Branch pipeline | `5155f16` GPU ms | Branch GPU ms | Change | `5155f16` wall ms | Branch wall ms | Change | `5155f16` best | Branch best |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Weighted K20 | `msa_weighted_f32` | 131.92 | 31.84 | -75.9% | 138.36 | 32.16 | -76.8% | -37,237 | -39,415 |
-| Weighted Advantage2 | `msa_weighted_f32` | 125.25 | 116.18 | -7.2% | 142.84 | 124.22 | -13.0% | -8,492,665 | -8,491,311 |
-| `weighted.t11` | `msa_weighted_i8_spill_f32` | 2,506.83 | 2,603.45 | +3.9% | 2,577.06 | 2,631.32 | +2.1% | -1,393,822 | -1,393,978 |
+| Weighted K20 | `msa_weighted_f32` | 131.92 | 31.84 | –75.9% | 138.36 | 32.16 | –76.8% | –37,237 | –39,415 |
+| Weighted Advantage2 | `msa_weighted_f32` | 125.25 | 116.18 | –7.2% | 142.84 | 124.22 | –13.0% | –8,492,665 | –8,491,311 |
+| `weighted.t11` | `msa_weighted_i8_spill_f32` | 2,506.83 | 2,603.45 | +3.9% | 2,577.06 | 2,631.32 | +2.1% | –1,393,822 | –1,393,978 |
 
 The default bench width loads 80 models on this device. The branch alone
 gives these full-width figures. `5155f16` has no bench and no load path, so
@@ -104,9 +104,9 @@ these rows have no old counterpart:
 
 | Model | `concurrent_models` | GPU ms | Wall ms | Best of model 0 |
 | --- | ---: | ---: | ---: | ---: |
-| Weighted K20 | 80 | 198.74 | 250.94 | -39,415 |
-| Weighted Advantage2 | 80 | 1,748.22 | 1,834.27 | -8,491,311 |
-| `weighted.t11` | 80 | 38,967.93 | 39,426.76 | -1,393,978 |
+| Weighted K20 | 80 | 198.74 | 250.94 | –39,415 |
+| Weighted Advantage2 | 80 | 1,748.22 | 1,834.27 | –8,491,311 |
+| `weighted.t11` | 80 | 38,967.93 | 39,426.76 | –1,393,978 |
 
 The full-width rows ran right after one hour of continuous GPU load. A
 one-model run at that time was 16% to 21% slower than the paired runs. The
@@ -117,48 +117,62 @@ On `weighted.t11`, the branch is slower than `5155f16`. In the paired runs
 the cost is 3.9% of GPU time and 2.1% of wall time. An earlier
 measurement on this branch, in separate sessions, found 8.4% of GPU time
 (2,500.14 against 2,709.64 ms) and 6.0% of wall time (2,603.5 against
-2,759.8 ms). Two correctness fixes cause the cost.
+2,759.8 ms). Both sides of that measurement ran one model at a time, so
+`concurrent_models` was 1, but the records predate that field. The best
+energies at seed 0 were –1,393,822 on `5155f16` and –1,393,978 on the
+branch. Two correctness fixes cause the cost.
 `5155f16` gave the 32 replicas of a word one shared acceptance draw. That
 made the anneal cheaper and coupled the replicas. `30d243c` gives each
 replica its own draw, and `d7f7fd6` replaces the per-rung threshold rows with
-the fixed acceptance table. The owner accepted this cost. The per-commit
-attribution at 64 reads and 1,024 sweeps (median GPU ms) is:
+the fixed acceptance table. The owner accepted this cost.
 
-| Commit | Change | GPU ms |
-| --- | --- | ---: |
-| `5155f16` | base | 628.2 |
-| `d7f7fd6` | fixed acceptance table, fixed-point beta per rung | 689.9 |
-| `30d243c` | acceptance draws per lane | 1,089.7 |
-| `e2c3d07` | flat-move relaxation | 1,157.8 |
-| `81e4c47` | parallel replica updates | 773.7 |
-| `2e001fe` | bounds and RNG cleanup (auto I32) | 764.9 |
-| `a2e48d3` | auto F32 lane by flip cost | 676.7 |
+The per-commit attribution ran `weighted.t11` at 64 reads and 1,024 sweeps
+on Apple M4 Max and gives the median GPU ms of 3 repeats. Each row ran one
+model through `sample_ising_tuned`, so `concurrent_models` was 1. That
+harness did not record the field or the best energy. The last row,
+from `quip-metal-bench`, is the one row with a best energy. Read the GPU times as a
+latency trend, not as a comparison of solution quality.
+
+| Commit | Change | `concurrent_models` | GPU ms | Best energy |
+| --- | --- | ---: | ---: | ---: |
+| `5155f16` | base | 1 (not recorded) | 628.2 | not recorded |
+| `d7f7fd6` | fixed acceptance table, fixed-point beta per rung | 1 (not recorded) | 689.9 | not recorded |
+| `30d243c` | acceptance draws per lane | 1 (not recorded) | 1,089.7 | not recorded |
+| `e2c3d07` | flat-move relaxation | 1 (not recorded) | 1,157.8 | not recorded |
+| `81e4c47` | parallel replica updates | 1 (not recorded) | 773.7 | not recorded |
+| `2e001fe` | bounds and RNG cleanup (auto I32) | 1 (not recorded) | 764.9 | not recorded |
+| `a2e48d3` | auto F32 lane by flip cost | 1 (not recorded) | 676.7 | –1,393,708 |
 
 The weighted lane rule picks F32 when twice the largest local field is below
 2^24 coefficient steps. On every shape measured, F32 was at least as fast as
-I32:
+I32. These runs used `quip-metal-bench` on Apple M4 Max before the bench had
+a load path. Each run annealed one model, so `concurrent_models` was 1 on
+both lanes, but the records predate that field. The best energy is the
+lowest of 3 repeats at seed 0.
 
-| Model | Nodes | Reads | Sweeps | I32 GPU ms | F32 GPU ms |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| K20, integer to 1,000 | 20 | 64 | 2,000 | 38.1 | 32.0 |
-| K20, integer to 1,000 | 20 | 1,024 | 2,000 | 37.9 | 32.5 |
-| Advantage2, integer to 1,000 | 4,577 | 64 | 1,024 | 150.3 | 117.3 |
-| Advantage2, integer to 1,000 | 4,577 | 256 | 1,024 | 154.1 | 117.4 |
-| `weighted.t11` (spill) | 38,786 | 64 | 4,096 | 3,042.9 | 2,681.1 |
-| `weighted.t11` (spill) | 38,786 | 256 | 1,024 | 763.6 | 672.8 |
-| Circulant degree 20, int32 | 200,000 | 64 | 256 | 1,372.9 | 1,020.2 |
-| Circulant degree 40, int32 (dense rows) | 4,096 | 64 | 1,024 | 785.4 | 707.6 |
-| Circulant degree 40, int8 (dense rows) | 4,096 | 64 | 1,024 | 751.5 | 730.3 |
-| Circulant degree 62, int32 (spill) | 20,000 | 64 | 1,024 | 2,144.0 | 1,901.6 |
+| Model | Nodes | Reads | Sweeps | I32 GPU ms | I32 best | F32 GPU ms | F32 best |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| K20, integer to 1,000 | 20 | 64 | 2,000 | 38.1 | –39,415 | 32.0 | –39,415 |
+| K20, integer to 1,000 | 20 | 1,024 | 2,000 | 37.9 | –39,415 | 32.5 | –39,415 |
+| Advantage2, integer to 1,000 | 4,577 | 64 | 1,024 | 150.3 | –8,492,861 | 117.3 | –8,491,311 |
+| Advantage2, integer to 1,000 | 4,577 | 256 | 1,024 | 154.1 | –8,502,735 | 117.4 | –8,501,945 |
+| `weighted.t11` (spill) | 38,786 | 64 | 4,096 | 3,042.9 | –1,393,960 | 2,681.1 | –1,393,978 |
+| `weighted.t11` (spill) | 38,786 | 256 | 1,024 | 763.6 | –1,393,738 | 672.8 | –1,393,708 |
+| Circulant degree 20, int32 | 200,000 | 64 | 256 | 1,372.9 | –299,835,343 | 1,020.2 | –299,845,245 |
+| Circulant degree 40, int32 (dense rows) | 4,096 | 64 | 1,024 | 785.4 | –9,659,829 | 707.6 | –9,647,249 |
+| Circulant degree 40, int8 (dense rows) | 4,096 | 64 | 1,024 | 751.5 | –1,236,432 | 730.3 | –1,235,532 |
+| Circulant degree 62, int32 (spill) | 20,000 | 64 | 1,024 | 2,144.0 | –65,270,070 | 1,901.6 | –65,210,944 |
+
+One seed per row cannot rank the lanes on solution quality.
 
 ## Costs of the replica-independence fixes
 
 - **Sparse unit MSA (`3aa2ed9`).** Each replica now draws its own Bernoulli
   masks. On the 4,577-node Advantage2 unit model (64 reads, 4,096 sweeps, a
-  batch of 20 problems), GPU throughput fell from 473,893 to 350,952 model
-  sweeps per second (-25.9%). The lease screen fell from 210,433 to 173,230
-  salts per second (-17.7%). The mean best energy did not get worse
-  (-14,395,200 against -14,391,300 before).
+  batch of 20 problems), GPU throughput was 473,893 model sweeps per second
+  before and 350,952 after, a drop of 25.9%. The lease screen ran 210,433
+  salts per second before and 173,230 after, a drop of 17.7%. The mean best
+  energy did not get worse (–14,395,200 against –14,391,300 before).
 - **Lease screen dispersion (`23126ea`).** On a zero-field four-spin ring at
   beta 0.3, 12,288 screen reads in 384 words reach the ground state with a
   share of 0.3470, against the exact Boltzmann share of 0.3451. The
@@ -178,13 +192,14 @@ on Apple M4 Max. They record regression evidence. They are not a
 bit-identity rule: the resident slot path may change.
 
 The stream fingerprints come from `sample_ising` on the 32-node mixed ring
-(`tests/stream_contract.rs`): 8 reads, 64 sweeps, seed 3. The unit row uses
+(`tests/stream_contract.rs`). The fixture runs 8 reads for 64 sweeps with
+seed 3. The unit row uses
 the ring's own weights and the wide row uses a quarter of them. The resident
 rows hash word 0 of the batch CSR run that the slot entry replays
 (`slots::resident_parity_cases`): 32 reads, seed 42. A scratch test ran the
 same code on `5155f16`, `d7f7fd6`, `30d243c`, and the branch.
 
-| Fingerprint | `5155f16` | Branch | Changed by |
+| Fingerprint | Baseline | Branch | Changed by |
 | --- | --- | --- | --- |
 | SA unit | 12425980530880257925 | 18138086574704816891 | `2647764` (xoshiro128++ stream per read) |
 | SA wide | 8418181311743094675 | 15904645880884546705 | `d7f7fd6` (fixed acceptance table), then `2647764` |
@@ -194,16 +209,17 @@ same code on `5155f16`, `d7f7fd6`, `30d243c`, and the branch.
 | Gibbs wide | 12052230942957033081 | 7040016920039837415 | `d7f7fd6` |
 | Resident slot word 0, 2 nodes | `0x2db3e6416eec6190` | `0xcd3b269398879250` | `3aa2ed9` |
 | Resident slot word 0, 6,016 nodes | `0xcb16ab4596db8b35` | `0x5b6fa648da3ba62c` | `3aa2ed9` |
-| Lease screen word, 2 nodes | `0xe4e597c3f7b7b418` | `0x6034ecb32e5f0fa4` | `3aa2ed9` |
-| Lease screen word, 6,016 nodes | `0x4614dd8c9b2d1989` | `0x9e2063097c5062b0` | `3aa2ed9` |
+| Lease screen word, 2 nodes | `0xe4e597c3f7b7b418` on `d277fa1`, the parent of `3aa2ed9` | `0x6034ecb32e5f0fa4` | `3aa2ed9` |
+| Lease screen word, 6,016 nodes | `0x4614dd8c9b2d1989` on `d277fa1`, the parent of `3aa2ed9` | `0x9e2063097c5062b0` | `3aa2ed9` |
 
 The intermediate values are SA wide 2424098260669824963 and Gibbs wide
 7040016920039837415 from `d7f7fd6`, and MSA wide 5800519120233906579 at
 `d7f7fd6` and 6673568924231886361 at `30d243c`. The resident slot values on
 `5155f16`, `d7f7fd6`, and `30d243c` equal the values on the parent of
-`3aa2ed9`, so the resident unit path kept its reads until `3aa2ed9`. The
-lease screen values in the `5155f16` column come from the parent of
-`3aa2ed9`, where the screen test first ran.
+`3aa2ed9`, so the resident unit path kept its reads until `3aa2ed9`. The baseline
+is `5155f16` on every row except the two lease screen rows. The screen test
+first ran on `d277fa1`, the parent of `3aa2ed9`, and was not run on
+`5155f16`.
 
 ## Gap status
 

@@ -55,18 +55,36 @@ chunks below 400 ms. A compute-only device has no graphics watchdog, so
 the CUDA miner runs a whole model in one launch.
 
 Consequence: the multi-spin kernel persists its spin words and per-thread RNG
-state every chunk and reloads them when `beta_start > 0`. Whether a chunk holds
-whole rungs, a window of sweeps inside one rung, or parts of one sweep, the
-chunked anneal is bit-identical to an unchunked one. `chunk_plan` needs a
-word-update rate for this kernel.
+state at the end of every chunk. A chunk names its start with three offsets:
 
-A sweep that would take longer than `ONE_PART_MAX_MS` (400 ms) splits into
-parts. Dense multi-spin and dense Gibbs run one colour class per part. Dense
-SA and global SA run node blocks of `ceil(nodes / parts)`. `chunk_plan` packs
-consecutive parts of one sweep into each chunk up to the 500 ms budget. The
-kernels write samples and energies only on the last part of the last sweep.
-Every other build keeps whole sweeps, and admission refuses a model whose one
-sweep exceeds 400 ms on such a build.
+| Offset | Meaning |
+| --- | --- |
+| `beta_start` | First rung of the chunk |
+| `sweep_start` | First sweep inside that rung |
+| `part_start` | First part inside that sweep (`MsaWindow` on dense multi-spin) |
+
+A dispatch starts a new anneal when every offset that its kernel takes is
+zero, and resumes otherwise. The sparse multi-spin entries take the rung and
+sweep offsets. The dense multi-spin, dense Gibbs, dense SA, and global SA
+kernels also take the part offset. A later part of rung 0 reloads the
+persisted state, although its `beta_start` is 0. A slot step starts a new
+anneal when its `beta_start` is 0 or when it carries the restart flag. With
+the same offsets, a chunked anneal is bit-identical to an unchunked one.
+`chunk_plan` needs a word-update rate for this kernel.
+
+Admission refuses a sweep that takes longer than `ONE_PART_MAX_MS` (400 ms)
+unless the kernel can split that sweep into parts. Four kernels split a
+sweep. The dense multi-spin and dense Gibbs parts are color classes, and the
+dense SA and global SA parts are node blocks of `ceil(nodes / parts)`.
+`chunk_plan` packs consecutive parts of one sweep into each chunk up to the
+500 ms budget.
+
+A dispatch writes its output when it holds the last part of the last sweep
+of the last rung, and at no other time. Dense multi-spin then writes the
+packed samples and no energies, and the host scores every dense read. One
+path gives the host device energies: the sparse unit multi-spin kernel on a
+model with exact integer coefficients (`device_energy` in
+`encode_batch_storage`). The host scores the reads of every other path.
 
 ### Problem-to-hardware mapping
 
@@ -132,19 +150,25 @@ position, so resume needs no extra state.
 
 ### Zero-field models
 
-Every annealing kernel accepts a flat move, one with `ΔE = 0`, without a
-draw. On a model with no linear field, a sweep that visits the nodes the same
-way every time then moves the domain walls of a chain in step, and walls that
-move in step never meet. A read keeps the energy of its random start at any
-temperature (QUI-1980). Every sweep but the last of an anneal therefore leaves
-one node out, chosen afresh each sweep. The last sweep visits every node. A
-model of one node leaves none out. `quip-solver-cpu` applies the same rule.
+SA and the unit multi-spin kernel accept a flat move, one with `ΔE = 0`,
+without a draw. On a model with no linear field, a sweep that visits the
+nodes the same way every time then moves the domain walls of a chain in
+step. Walls that move in step never meet. A read then keeps the energy of
+its random start at any temperature (QUI-1980). On these kernels, every sweep
+but the last of an anneal leaves one node out, chosen again for each sweep.
+The last sweep visits every node. A model of one node leaves none out.
+`quip-solver-cpu` applies the same rule.
 
-- `kernels/sa.metal` and `kernels/sa_dense.metal` draw the node from the
-  read's xoshiro128++ stream, one draw per sweep. Global SA splits a sweep
-  into node blocks and draws on part 0. It keeps the node in the fifth RNG
-  plane (`SA_SIT_OUT_PLANE`) for the later parts. The stream advances once
-  per sweep.
+The weighted multi-spin lanes use a different rule. They visit every node on
+every sweep and accept a flat move with probability 0.9375 from the replica's
+own draw (see [Acceptance cutoffs](#acceptance-cutoffs)).
+
+- `kernels/sa.metal` and `kernels/sa_dense.metal` take one sit-out draw per
+  sweep from the read's xoshiro128++ stream. The acceptance draws of the
+  sweep come from the same stream. The last sweep takes its sit-out draw but
+  visits every node. Global SA splits a sweep into node blocks and takes the
+  sit-out draw on part 0. It keeps the node in the fifth RNG plane
+  (`SA_SIT_OUT_PLANE`) for the later parts.
 - `kernels/msa.metal` takes it per replica word from a hash of the word's
   seed and the sweep's position within the anneal, so every thread of the
   threadgroup agrees and no RNG stream moves. A slot step carries the bounds
@@ -177,15 +201,25 @@ rung adds 16 bytes to the acceptance buffer and 4 bytes to the beta
 schedule. The rung count has no fixed cap. The earlier design stored a
 2,048-entry threshold row for each rung and refused jobs past 8,192 rungs.
 
-The weighted lanes hash their draws: each replica's uniform is
-`lane_hash(base, replica)`, where `base` mixes the word seed, the rung, the
-sweep, and the spin. The I32 lane takes the high 16 bits as a table index.
-It accepts a flat move when that index is below 61,440 (`MSA_ZERO_ACCEPT`).
-The F32 lane compares a 23-bit uniform with `exp(-beta * de)` and accepts a
-flat move below 0.9375. A replica's draw does not depend on the thread
-layout, the colour-class size, or the chunking. The weighted path picks F32
-when twice the largest local field, in coefficient steps, is below 2^24
-(`capacity::msa_weighted_lane`).
+Each weighted replica takes the hash `h = lane_hash(base, replica)` for
+each spin update. The value `base` hashes the word seed together with the
+rung, the sweep, and the spin. A replica's draw does not depend on the
+thread layout, the color-class size, or the chunking. `de` is the flip
+cost in coefficient steps.
+
+| Cost | I32 lane, `k = h >> 16` | F32 lane, `u = ((h >> 9) + 0.5) / 2^23` |
+| --- | --- | --- |
+| `de < 0` | accept | accept |
+| `de == 0` | accept if `k < 61,440` (`MSA_ZERO_ACCEPT`) | accept if `u < 0.9375` |
+| `de > 0` | accept if `de <= cut && de * beta_fixed < table[k]` | accept if `u < exp(-beta * de)` |
+
+In the I32 lane, `k` selects the threshold `table[k]`, which is
+`-ln((k + 0.5) / 65,536)` in 32.32 fixed point. The `cut` bound keeps the
+64-bit product inside the table's range. When the rung's thresholds fit in
+threadgroup memory, the lane reads a per-rung copy of the same decisions.
+The weighted path picks the F32 lane when twice the largest local field, in
+coefficient steps, is below 2^24. Then every `float(de)` is exact
+(`capacity::msa_weighted_lane`). Otherwise it picks the I32 lane.
 
 ### Kernel compilation
 
@@ -265,11 +299,11 @@ and returns each job's credit after its committed chunk finishes.
   nodes spills its spin words past threadgroup memory. The unit kernel
   (`msa_unit_spill` past the cap) and the weighted lanes (milli and Float32)
   walk each row in chunks of 20 neighbours, up to 62 neighbours
-  (`MSA_SPARSE_MAX_DEG`). A unit model stays on the bit-sliced kernel at any
-  node count up to degree 62. Spilled and dense-row weighted models store
-  `int8` couplings when every coupling fits. A denser model goes to dense
-  storage. A model that fits no tier returns `TooLarge`, so the coordinator
-  routes the job elsewhere. On the
+  (`MSA_SPARSE_MAX_DEG`). Up to degree 62, a unit model stays on the
+  bit-sliced kernel at any node count. Spilled and dense-row weighted models store
+  `int8` couplings when every coupling fits. Dense storage takes a denser
+  model. If no tier fits, the sampler returns `TooLarge`, and the
+  coordinator routes the job elsewhere. On the
   threadgroup tier, `N * 4 + static <= max_threadgroup_memory_length` on
   the opened device.
 - **Chunk rate.** `MSA_OCCUPANCY_CURVE` records word-updates/s at each
