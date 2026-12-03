@@ -341,7 +341,7 @@ impl Pool {
         capacity: usize,
         stride: usize,
     ) -> Result<Self, SampleError> {
-        let reads = job.params.num_reads.clamp(1, sampler::MAX_READS);
+        let reads = job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS);
         Ok(Self {
             slots: SlotPool::new(device, &job.graph, reads, capacity, stride)?,
             live: (0..capacity).map(|_| None).collect(),
@@ -354,7 +354,7 @@ impl Pool {
         self.slots.matches_prepared(
             edges,
             job.graph.num_nodes(),
-            job.params.num_reads.clamp(1, sampler::MAX_READS),
+            job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS),
         ) && schedule_len <= self.stride
     }
 
@@ -534,6 +534,15 @@ fn validate(job: &StreamJob) -> Result<(), SampleError> {
         return Err(SampleError::TooLarge(
             "resident job exceeds edge or sweep limit".into(),
         ));
+    }
+    // A slot unit on a cached topology skips `sampler::admit_one`, so the
+    // read cap of CSR storage, the only storage a slot runs, applies here.
+    if job.params.num_reads > sampler::MSA_JOB_MAX_READS {
+        return Err(SampleError::TooLarge(format!(
+            "{} reads exceed the {} reads a multi-spin job gets",
+            job.params.num_reads,
+            sampler::MSA_JOB_MAX_READS
+        )));
     }
     if job.graph.j.len() != job.graph.edges.len() {
         return Err(SampleError::TooLarge(
@@ -1641,7 +1650,7 @@ fn run_fallback(
     let budget = scale_budget(
         batch_size_for_reads(
             Kernel::Msa,
-            job.params.num_reads.clamp(1, sampler::MAX_READS),
+            job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS),
         ),
         gov.budget_scale(),
     );
@@ -1979,7 +1988,7 @@ fn admit_unit(
         }
         let capacity = batch_size_for_reads(
             Kernel::Msa,
-            job.params.num_reads.clamp(1, sampler::MAX_READS),
+            job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS),
         );
         // Room for a long rerun copy beside short gated units, so a copy
         // never waits for the pools to drain.
@@ -5111,25 +5120,38 @@ mod tests {
         }
         let device = MetalDevice::open(0).unwrap();
         let (out, mut replies) = tokio::sync::mpsc::channel(1);
-        let input = job(0, 1);
-        run_fallback(
-            &device,
-            input,
-            Origin::Stream,
-            usize::MAX,
-            &mut VecDeque::new(),
-            &out,
-            &Governor,
-            &CancelToken::default(),
-            &mut FallbackLane::new(&device.device, StallPolicy::default()),
-        )
-        .unwrap();
-        let reply = replies.try_recv().unwrap();
-        assert!(matches!(
-            reply.outcome,
-            StreamOutcome::Completed(Err(quip_solver_core::SampleError::Capacity))
-        ));
-        assert_eq!(reply.device_access_time_us, 0);
+        let mut lane = FallbackLane::new(&device.device, StallPolicy::default());
+        // A 1,024-read job that the memory beside the slot pools cannot hold
+        // is refused with no reads, and the 64-read job after it completes.
+        for (reads, reserved) in [(sampler::MSA_JOB_MAX_READS, usize::MAX), (64, 0)] {
+            let mut input = job(0, 1);
+            input.params.num_reads = reads;
+            run_fallback(
+                &device,
+                input,
+                Origin::Stream,
+                reserved,
+                &mut VecDeque::new(),
+                &out,
+                &Governor,
+                &CancelToken::default(),
+                &mut lane,
+            )
+            .unwrap();
+            let reply = replies.try_recv().unwrap();
+            if reserved == usize::MAX {
+                assert!(matches!(
+                    reply.outcome,
+                    StreamOutcome::Completed(Err(quip_solver_core::SampleError::Capacity))
+                ));
+                assert_eq!(reply.device_access_time_us, 0);
+            } else {
+                let StreamOutcome::Completed(Ok(reads)) = reply.outcome else {
+                    panic!("the 64-read job after the refusal did not complete");
+                };
+                assert_eq!(reads.len(), 64);
+            }
+        }
     }
 
     #[test]

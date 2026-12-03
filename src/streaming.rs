@@ -298,14 +298,19 @@ fn drain_closed<B: Pending>(
 ///
 /// # Examples
 ///
+/// A multi-spin job gets up to 1,024 reads on CSR storage and 256 on
+/// dense-matrix storage. The capacity model refuses a job whose storage
+/// serves fewer reads than it asks for, or whose footprint does not fit.
+///
 /// ```
 /// use quip_solver_metal::{streaming, Kernel};
 ///
 /// assert_eq!(streaming::max_reads(Kernel::Sa), 256);
 /// assert_eq!(streaming::max_reads(Kernel::Gibbs), 256);
+/// assert_eq!(streaming::max_reads(Kernel::Msa), 1_024);
 /// ```
-pub fn max_reads(_kernel: Kernel) -> u32 {
-    sampler::MAX_READS as u32
+pub fn max_reads(kernel: Kernel) -> u32 {
+    u32::try_from(sampler::kernel_max_reads(kernel)).unwrap_or(u32::MAX)
 }
 
 /// Threadgroup budget per GPU core, per kernel — the measured definition of
@@ -593,7 +598,10 @@ impl<'a> BatchKey<'a> {
             n: job.graph.h.len(),
             representation,
             edges: &job.graph.edges,
-            num_reads: job.params.num_reads.clamp(1, sampler::MAX_READS),
+            num_reads: job
+                .params
+                .num_reads
+                .clamp(1, sampler::kernel_max_reads(kernel)),
             num_sweeps: job.params.num_sweeps,
             sweeps_per_beta: job.params.sweeps_per_beta.max(1),
             ladder_refused: ladder_refused(job, representation),
@@ -607,7 +615,11 @@ impl<'a> BatchKey<'a> {
         let job_representation = representation(job, kernel);
         self.watermark == job.watermark
             && self.n == job.graph.h.len()
-            && self.num_reads == job.params.num_reads.clamp(1, sampler::MAX_READS)
+            && self.num_reads
+                == job
+                    .params
+                    .num_reads
+                    .clamp(1, sampler::kernel_max_reads(kernel))
             && self.num_sweeps == job.params.num_sweeps
             && self.sweeps_per_beta == job.params.sweeps_per_beta.max(1)
             && self.representation == job_representation
@@ -2134,7 +2146,10 @@ mod tests {
             sampler::simd_rounded_reads(sampler::MAX_READS),
             sampler::MAX_READS
         );
-        assert_eq!(sampler::simd_rounded_reads(usize::MAX), sampler::MAX_READS);
+        assert_eq!(
+            sampler::simd_rounded_reads(usize::MAX),
+            sampler::MSA_JOB_MAX_READS
+        );
     }
 
     #[test]

@@ -7,7 +7,9 @@
 //! applies the one-sweep limit and `maxDegree`, so it can advertise less than
 //! the probe reports.
 
-use crate::capacity::{max_model, Connectivity, DeviceLimits, Precision};
+use crate::capacity::{
+    max_model, Connectivity, DeviceLimits, Footprint, ModelShape, Precision, Storage,
+};
 use crate::sampler::Kernel;
 use serde::{Serialize, Serializer};
 use std::io::Write;
@@ -74,10 +76,41 @@ const fn kernel_name(kernel: Kernel) -> &'static str {
     }
 }
 
+/// The largest model of `connectivity` and `precision`, with each storage
+/// tier sized at the most reads it serves: the kernel's read cap
+/// (`streaming::max_reads`) on every tier that serves it, and
+/// `sampler::MAX_READS` on a dense multi-spin tier, which serves fewer.
+/// The larger of the two models wins.
+fn largest_model(
+    kernel: Kernel,
+    connectivity: Connectivity,
+    precision: Precision,
+    limits: &DeviceLimits,
+) -> Option<(ModelShape, Footprint)> {
+    let cap = crate::sampler::kernel_max_reads(kernel);
+    let at_cap = max_model(kernel, connectivity, precision, limits, cap);
+    if cap <= crate::sampler::MAX_READS {
+        return at_cap;
+    }
+    let dense = max_model(
+        kernel,
+        connectivity,
+        precision,
+        limits,
+        crate::sampler::MAX_READS,
+    )
+    .filter(|(_, footprint)| footprint.storage == Storage::Dense);
+    match (at_cap, dense) {
+        (Some(sparse), Some(dense)) if dense.0.nodes > sparse.0.nodes => Some(dense),
+        (None, dense) => dense,
+        (sparse, _) => sparse,
+    }
+}
+
 /// The twelve cells: degree 20, degree 60, then complete, each at the four
-/// precisions.
+/// precisions, with each tier sized at the most reads it serves.
 #[must_use]
-pub fn probe(kernel: Kernel, limits: &DeviceLimits, reads: usize) -> Vec<ProbeCell> {
+pub fn probe(kernel: Kernel, limits: &DeviceLimits) -> Vec<ProbeCell> {
     let connectivities = [
         ("degree-20", Connectivity::Degree(20)),
         ("degree-60", Connectivity::Degree(60)),
@@ -87,7 +120,7 @@ pub fn probe(kernel: Kernel, limits: &DeviceLimits, reads: usize) -> Vec<ProbeCe
     for (name, connectivity) in connectivities {
         for precision in PRECISIONS {
             let (nodes, couplers, bytes_per_instance, tier) =
-                match max_model(kernel, connectivity, precision, limits, reads) {
+                match largest_model(kernel, connectivity, precision, limits) {
                     Some((shape, footprint)) => (
                         shape.nodes,
                         shape.edges,
@@ -110,8 +143,7 @@ pub fn probe(kernel: Kernel, limits: &DeviceLimits, reads: usize) -> Vec<ProbeCe
     cells
 }
 
-/// Print [`probe`] for `kernel` on stdout, as JSON or as a table. The reads
-/// are the kernel's read cap, as the advertised limits use.
+/// Print [`probe`] for `kernel` on stdout, as JSON or as a table.
 pub fn print_probe(kernel: Kernel, limits: &DeviceLimits, json: bool) {
     let text = render_probe(kernel, limits, json);
     if let Err(error) = std::io::stdout().write_all(text.as_bytes()) {
@@ -121,8 +153,7 @@ pub fn print_probe(kernel: Kernel, limits: &DeviceLimits, json: bool) {
 
 /// The text [`print_probe`] prints.
 fn render_probe(kernel: Kernel, limits: &DeviceLimits, json: bool) -> String {
-    let reads = crate::streaming::max_reads(kernel) as usize;
-    let cells = probe(kernel, limits, reads);
+    let cells = probe(kernel, limits);
     if json {
         let report = ProbeReport {
             kernel: kernel_name(kernel),

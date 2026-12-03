@@ -270,6 +270,17 @@ or `off` (case-insensitive) to force the greedy coloring. One threadgroup
 anneals one 32-replica word of one problem in
 threadgroup memory. A 128-read job dispatches four threadgroups per problem.
 
+A multi-spin job on CSR storage gets the read count that it asks for, up to
+1,024 reads (`sampler::MSA_JOB_MAX_READS`). The limit is 16 logical 64-lane
+words, as in the CUDA miner (`MSA_SESSION_MAX_WORDS`). At 1,024 reads, a job
+runs 32 threadgroups of 32-bit words per problem. A multi-spin job on
+dense-matrix storage, and every SA and Gibbs job, gets at most 256 reads. The
+capacity model refuses a job that asks for more reads than its storage
+serves, or whose buffers do not fit the memory at its read count. That
+refusal is a `Capacity` reject that returns no reads. The adapt envelope of
+the multi-spin identity stays at 64 reads, and the advertised limits hold at
+every read count from 32 to 256.
+
 The CUDA kernel packs 64 replicas per `u64` in 99 KB of shared memory. Apple
 GPUs cap threadgroup memory at 32 KB per threadgroup, which one 64-bit word
 per spin exceeds for Advantage2's 4577 spins, so this port uses 32-bit

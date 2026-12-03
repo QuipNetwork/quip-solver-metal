@@ -32,8 +32,8 @@
 //! correct one without touching the routing.
 
 use crate::sampler::{
-    simd_rounded_reads, Kernel, MAX_READS, MSA_LANES, MSA_SPARSE_MAX_DEG, MSA_THREADS,
-    MSA_UNIT_MAX_DEG, SIMD_WIDTH,
+    max_storage_reads, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES, MSA_SPARSE_MAX_DEG,
+    MSA_THREADS, MSA_UNIT_MAX_DEG, SIMD_WIDTH,
 };
 use crate::streaming::{batch_size_for_reads, STREAM_IN_FLIGHT};
 use quip_solver_core::IsingGraph;
@@ -424,6 +424,15 @@ pub enum CapacityError {
         /// Entries the largest index addresses.
         entries: usize,
         /// The most the index addresses.
+        max: usize,
+    },
+    /// The job asks for more reads than every tier that admits its degree
+    /// serves (`sampler::max_storage_reads`).
+    #[error("{reads} reads exceed the {max} reads this model's storage serves")]
+    Reads {
+        /// Reads the job asks for.
+        reads: usize,
+        /// The most reads an admitting tier serves.
         max: usize,
     },
     /// The degree exceeds what every admitting tier supports.
@@ -896,6 +905,8 @@ fn models_per_buffer(kernel: Kernel, reads: usize) -> usize {
 ///   most `col_ind` entries 32-bit indexing addresses. It reports the
 ///   `col_ind` bytes needed and the bytes `u32::MAX` entries occupy.
 /// - [`CapacityError::Degree`] when no tier admits the degree.
+/// - [`CapacityError::Reads`] when every tier that admits the degree serves
+///   fewer reads than `shape.reads` (`sampler::max_storage_reads`).
 /// - [`CapacityError::Index`] when one model passes a 32-bit index of the
 ///   tier (`check_indices`). Of the per-tier checks this runs first; the
 ///   node and `col_ind` bounds above run before any tier.
@@ -1077,13 +1088,30 @@ pub(crate) fn footprint_in(
         });
     }
     let tiling = models_per_buffer(kernel, shape.reads);
+    let degree_tiers: Vec<Storage> = [Storage::Threadgroup, Storage::Spill, Storage::Dense]
+        .into_iter()
+        .filter(|&storage| tiers.contains(&storage) && admits(kernel, storage, shape))
+        .collect();
+    // Each tier serves its own read cap: a dense multi-spin tier serves
+    // fewer reads than a CSR one.
+    let serves = |storage: Storage| shape.reads <= max_storage_reads(kernel, storage);
+    if !degree_tiers.is_empty() && !degree_tiers.iter().any(|&storage| serves(storage)) {
+        return Err(CapacityError::Reads {
+            reads: shape.reads,
+            max: degree_tiers
+                .iter()
+                .map(|&storage| max_storage_reads(kernel, storage))
+                .max()
+                .unwrap_or(0),
+        });
+    }
     let mut admitted: Vec<(Footprint, usize)> = [
         (Storage::Threadgroup, threadgroup_sizes(kernel, shape)),
         (Storage::Spill, spill_sizes(kernel, shape)),
         (Storage::Dense, dense_sizes(kernel, shape)),
     ]
     .into_iter()
-    .filter(|(storage, _)| tiers.contains(storage) && admits(kernel, *storage, shape))
+    .filter(|(storage, _)| degree_tiers.contains(storage) && serves(*storage))
     .map(|(storage, sizes)| {
         let footprint = Footprint {
             storage,

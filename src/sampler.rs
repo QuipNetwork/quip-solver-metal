@@ -104,9 +104,30 @@ impl SampleError {
     }
 }
 
-/// Largest `num_reads` a dispatch allocates for (mirrors CUDA). Also the
-/// per-threadgroup thread count, well under `maxTotalThreadsPerThreadgroup`.
+/// Largest `num_reads` an SA, Gibbs, or dense-matrix multi-spin dispatch
+/// serves (mirrors CUDA). Also the SA per-threadgroup thread count, well
+/// under `maxTotalThreadsPerThreadgroup`. A multi-spin job on CSR storage
+/// serves up to [`MSA_JOB_MAX_READS`] ([`max_storage_reads`]).
 pub(crate) const MAX_READS: usize = 256;
+
+/// The most reads one job of `kernel` gets on any storage: the cap
+/// `Sampler::max_reads` reports.
+pub(crate) const fn kernel_max_reads(kernel: Kernel) -> usize {
+    match kernel {
+        Kernel::Msa => MSA_JOB_MAX_READS,
+        Kernel::Sa | Kernel::Gibbs => MAX_READS,
+    }
+}
+
+/// The most reads one job of `kernel` gets on `storage`: [`MSA_JOB_MAX_READS`]
+/// for a multi-spin job on CSR storage, whose threadgroups each hold one
+/// 32-read word, and [`MAX_READS`] everywhere else.
+pub(crate) const fn max_storage_reads(kernel: Kernel, storage: Storage) -> usize {
+    match (kernel, storage) {
+        (Kernel::Msa, Storage::Threadgroup | Storage::Spill) => MSA_JOB_MAX_READS,
+        _ => MAX_READS,
+    }
+}
 
 /// Apple GPU SIMD width (threads per simdgroup).
 ///
@@ -117,21 +138,25 @@ pub(crate) const MAX_READS: usize = 256;
 /// costs ~20% against `reads = 64`.
 pub(crate) const SIMD_WIDTH: usize = 32;
 
-/// Round a job's `num_reads` up to a full simdgroup, capped at [`MAX_READS`].
+/// Round a job's `num_reads` up to a full simdgroup, capped at
+/// [`MSA_JOB_MAX_READS`], the most any job gets. The capacity model refuses
+/// a count past the cap of the job's kernel and storage
+/// ([`max_storage_reads`]) before any dispatch, so an SA or Gibbs dispatch
+/// never rounds past [`MAX_READS`].
 ///
 /// The dispatch computes the rounded count; the extra samples are discarded
 /// when the result is assembled — `streaming::finish_batch` on the batched path
 /// and [`sample_ising`] on the synchronous one both truncate to the count the
 /// job asked for — so this never changes what the coordinator sees.
 /// It costs nothing: those lanes execute regardless of whether we use them.
-/// `MAX_READS` is itself a multiple of `SIMD_WIDTH`, so the cap cannot round
-/// back down below the request.
+/// Both caps are multiples of `SIMD_WIDTH`, so a cap cannot round back down
+/// below the request.
 pub(crate) fn simd_rounded_reads(num_reads: usize) -> usize {
     num_reads
-        .clamp(1, MAX_READS)
+        .clamp(1, MSA_JOB_MAX_READS)
         .div_ceil(SIMD_WIDTH)
         .saturating_mul(SIMD_WIDTH)
-        .min(MAX_READS)
+        .min(MSA_JOB_MAX_READS)
 }
 
 /// SA local-build `N` cap: `thread int8_t delta_energy[4593]` in
@@ -155,6 +180,33 @@ const _: () = assert!(
     MSA_LANES == SIMD_WIDTH,
     "simd_rounded_reads must produce whole 32-lane multi-spin words"
 );
+/// Replicas per logical multi-spin word: CUDA's 64-bit word. The read limit
+/// of a multi-spin job counts these words. Metal keeps 32-bit spin words, so
+/// one logical word is two [`MSA_LANES`] words on the device.
+const MSA_LOGICAL_LANES: usize = 64;
+
+/// Most logical words per spin one multi-spin job runs on CSR storage
+/// (CUDA's `MSA_SESSION_MAX_WORDS`): 32 device words of 32 lanes.
+pub const MSA_SESSION_MAX_WORDS: usize = 16;
+
+/// Most reads one multi-spin job gets on CSR storage (CUDA's
+/// `MSA_JOB_MAX_READS`): [`MSA_SESSION_MAX_WORDS`] logical words. A job runs
+/// the count it asks for where its footprint fits the device. Dense-matrix
+/// storage, SA, and Gibbs stay at [`MAX_READS`].
+pub const MSA_JOB_MAX_READS: usize = MSA_LOGICAL_LANES * MSA_SESSION_MAX_WORDS;
+
+/// Logical 64-lane words per spin that hold `reads` reads, rounded up to a
+/// power of two as CUDA's `msa_words` rounds them. A job is within the
+/// multi-spin limit while this is at most [`MSA_SESSION_MAX_WORDS`].
+#[must_use]
+pub fn msa_words(reads: usize) -> usize {
+    reads
+        .max(1)
+        .div_ceil(MSA_LOGICAL_LANES)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+}
+
 /// 1,024 threads split each colour class, bounded at dispatch by the pipeline's
 /// `max_total_threads_per_threadgroup`. The persistent RNG buffer is sized by
 /// that clamped width, not by this constant.
@@ -3228,7 +3280,8 @@ fn encode_batch_storage(
         ));
     };
     if problems.iter().any(|(_, p)| {
-        p.num_reads.clamp(1, MAX_READS) != params.num_reads.clamp(1, MAX_READS)
+        p.num_reads.clamp(1, kernel_max_reads(kernel))
+            != params.num_reads.clamp(1, kernel_max_reads(kernel))
             || p.num_sweeps != params.num_sweeps
             || p.sweeps_per_beta.max(1) != params.sweeps_per_beta.max(1)
     }) {
@@ -6822,10 +6875,10 @@ mod tests {
 
     #[test]
     fn simd_rounded_reads_are_whole_msa_words() {
-        for reads in [1usize, 31, 32, 33, 64, 100, 255, 256, 1000] {
+        for reads in [1usize, 31, 32, 33, 64, 100, 255, 256, 1000, 1025] {
             let r = simd_rounded_reads(reads);
             assert_eq!(r % MSA_LANES, 0, "reads={reads} rounded to {r}");
-            assert!((1..=MAX_READS / MSA_LANES).contains(&(r / MSA_LANES)));
+            assert!((1..=MSA_JOB_MAX_READS / MSA_LANES).contains(&(r / MSA_LANES)));
         }
     }
 

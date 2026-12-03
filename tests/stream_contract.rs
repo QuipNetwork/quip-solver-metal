@@ -824,3 +824,122 @@ fn stream_runs_each_job_on_its_own_ladder() {
         );
     }
 }
+
+/// [`ring`] with couplings of a quarter and fields of a quarter: a weighted
+/// multi-spin model.
+fn quarter_ring(n: usize) -> IsingGraph {
+    let mut graph = ring(n);
+    graph.h = (0..n).map(|i| [0.25, 0.0, -0.25][i % 3]).collect();
+    graph.j.iter_mut().for_each(|j| *j = -0.25);
+    graph
+}
+
+/// Every read of `reads` has one spin per node, each ±1, and the host score.
+fn assert_rescored(reads: &[quip_solver_core::SamplerResult], graph: &IsingGraph, what: &str) {
+    for read in reads {
+        assert_eq!(read.spins.len(), graph.num_nodes(), "{what}");
+        assert!(read.spins.iter().all(|&s| s == -1 || s == 1), "{what}");
+        assert_eq!(
+            read.energy_milli,
+            energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+            "{what}: energy is not the host score"
+        );
+    }
+}
+
+/// A sparse multi-spin job returns exactly the reads it asks for, up to
+/// `MSA_JOB_MAX_READS`, directly and through the stream. The 5,000-node row
+/// caps the threadgroup words, so its direct anneal spills. A sparse job of
+/// 1,025 reads and a dense job of 257 reads are refused as capacity, and the
+/// 64-read job after them completes.
+#[test]
+fn msa_serves_each_requested_read_count() {
+    use quip_solver_metal::sampler::{msa_words, sample_ising_tuned, Tuning, MSA_JOB_MAX_READS};
+    let Some(sampler) = open(Kernel::Msa) else {
+        return;
+    };
+    let dev = MetalDevice::open(0).unwrap();
+    for (reads, words) in [(65, 2), (200, 4), (512, 8), (1_024, 16)] {
+        assert_eq!(msa_words(reads), words, "logical words of {reads} reads");
+    }
+    let rows: [(&str, IsingGraph, usize, Option<usize>); 7] = [
+        ("unit-12", ring(12), 256, None),
+        ("unit-12", ring(12), 65, None),
+        ("quarter-12", quarter_ring(12), 200, None),
+        ("quarter-12", quarter_ring(12), 1_024, None),
+        ("unit-12", ring(12), 512, None),
+        ("unit-5000", ring(5_000), 1_024, Some(1_000)),
+        ("unit-12", ring(12), 64, None),
+    ];
+    for (i, (name, graph, reads, spill)) in rows.iter().enumerate() {
+        let what = format!("{name}/{reads}");
+        let tuning = Tuning {
+            shared_spins_cap: *spill,
+            ..Tuning::default()
+        };
+        let direct = sample_ising_tuned(
+            &dev,
+            graph,
+            &params(*reads, 64, i as u64 + 1),
+            Kernel::Msa,
+            tuning,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"))
+        .reads;
+        assert_eq!(direct.len(), *reads, "{what}: direct");
+        assert_rescored(&direct, graph, &what);
+    }
+    let sparse = ring(12);
+    let dense = complete_int32(70);
+    for (graph, reads) in [(&sparse, MSA_JOB_MAX_READS + 1), (&dense, 257)] {
+        let refused = sample_ising(&dev, graph, &params(reads, 64, 1), Kernel::Msa).unwrap_err();
+        assert_eq!(
+            refused.to_sample_error(),
+            SampleError::Capacity,
+            "{reads} reads: {refused}"
+        );
+    }
+    assert_eq!(sampler.max_reads(), 1_024);
+    let mut jobs: Vec<StreamJob> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (_, graph, reads, _))| {
+            job(
+                &format!("row-{i}"),
+                graph.clone(),
+                params(*reads, 64, 1),
+                None,
+            )
+        })
+        .collect();
+    jobs.insert(
+        jobs.len() - 1,
+        job(
+            "sparse-1025",
+            sparse,
+            params(MSA_JOB_MAX_READS + 1, 64, 1),
+            None,
+        ),
+    );
+    jobs.insert(
+        jobs.len() - 1,
+        job("dense-257", dense, params(257, 64, 1), None),
+    );
+    let results = stream(&sampler, jobs, &CancelToken::default(), || {});
+    assert_eq!(results.len(), rows.len() + 2);
+    for result in &results {
+        let id = id_of(result);
+        match (id.strip_prefix("row-"), &result.outcome) {
+            (None, StreamOutcome::Completed(Err(SampleError::Capacity))) => {}
+            (Some(row), StreamOutcome::Completed(Ok(reads))) => {
+                let (name, graph, asked, _) = &rows[row.parse::<usize>().unwrap()];
+                let what = format!("{name}/{asked} streamed");
+                assert_eq!(reads.len(), *asked, "{what}");
+                assert_rescored(reads, graph, &what);
+            }
+            (_, StreamOutcome::Completed(Ok(reads))) => panic!("{id}: {} reads", reads.len()),
+            (_, StreamOutcome::Completed(Err(error))) => panic!("{id}: {error:?}"),
+            (_, StreamOutcome::Cancelled) => panic!("{id}: cancelled"),
+        }
+    }
+}
