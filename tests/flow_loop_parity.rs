@@ -22,6 +22,8 @@ use std::fmt::Write;
 
 #[path = "support/flow_session.rs"]
 mod flow_session;
+#[path = "support/local_session.rs"]
+mod local_session;
 
 fn topology(name: &str) -> BaseTopology {
     let t = quip_solver_conformance::topology(name).unwrap();
@@ -616,9 +618,16 @@ fn largest_flow_jobs_pass_times() {
         |v| v.split(',').map(|s| s.parse().unwrap()).collect(),
     );
     let replicas: u64 = std::env::var("FLOW_TIMING_REPLICAS").map_or(256, |v| v.parse().unwrap());
-    for contract in [FLOW_V1, POLARITON_V1] {
+    let families: Vec<Contract> = match std::env::var("FLOW_TIMING_FAMILY").as_deref() {
+        Ok("flow") => vec![FLOW_V1],
+        Ok("polariton") => vec![POLARITON_V1],
+        _ => vec![FLOW_V1, POLARITON_V1],
+    };
+    for contract in families {
         for &side in &sides {
-            let (params, i) = zephyr_instance(&contract, side.div_ceil(2) + 1, side);
+            let m =
+                std::env::var("FLOW_TIMING_M").map_or(side.div_ceil(2) + 1, |v| v.parse().unwrap());
+            let (params, i) = zephyr_instance(&contract, m, side);
             let problem = FlowProblem::from_instance(&contract, &params, &i).unwrap();
             let n = problem.task().positions().len();
             let Outcome::Optimal(o) = orient(problem.task(), &mut || false).unwrap() else {
@@ -641,27 +650,38 @@ fn largest_flow_jobs_pass_times() {
 
 #[test]
 fn jobs_past_the_per_pass_bound_are_declined_before_any_device_work() {
-    use quip_solver_metal::families::flow_loops::{MAX_LINKS, METAL_FLOW_LOOPS_IDENTITY};
-    // Open side 12 has 312 links; side 13 has 364. A flow-static pass at
-    // 684 links measured 510 ms on an M4 Max, past the 400 ms budget.
+    use quip_solver_metal::families::flow_loops::{
+        max_links, Mode, MAX_LINKS, MAX_LINKS_FLOW_STATIC, MAX_LINKS_POLARITON,
+        METAL_FLOW_LOOPS_IDENTITY,
+    };
+    // Worst measured passes on an M4 Max, against 400 ms / 3: F-static
+    // 137.6 ms at 312 links (open side 12); adapted P 119.2 ms at 840 links
+    // (side 20) and 152.8 ms at 924 (side 21).
+    assert_eq!(MAX_LINKS_FLOW_STATIC, 312);
+    assert_eq!(MAX_LINKS_POLARITON, 840);
+    assert_eq!(max_links(Mode::FlowStatic), MAX_LINKS_FLOW_STATIC);
+    assert_eq!(max_links(Mode::AdaptedP), MAX_LINKS_POLARITON);
+    // A capability lists one size for both families: the smaller cap.
     assert_eq!(MAX_LINKS, 312);
     assert_eq!(METAL_FLOW_LOOPS_IDENTITY.max_nodes as usize, MAX_LINKS);
-    for contract in [FLOW_V1, POLARITON_V1] {
-        let (params, i) = zephyr_instance(&contract, 7, 12);
+    for (contract, (fit_m, fit_side, fit_links), (past_m, past_side, past_links)) in [
+        (FLOW_V1, (7, 12, 312), (8, 13, 364)),
+        (POLARITON_V1, (11, 20, 840), (12, 21, 924)),
+    ] {
+        let (params, i) = zephyr_instance(&contract, fit_m, fit_side);
         let fits = FlowProblem::from_instance(&contract, &params, &i).unwrap();
-        assert_eq!(fits.task().positions().len(), MAX_LINKS);
-        let starts = vec![vec![1; MAX_LINKS]; 256];
-        fits.admit(&starts, 10, usize::MAX).unwrap();
-        let (params, i) = zephyr_instance(&contract, 8, 13);
+        assert_eq!(fits.task().positions().len(), fit_links);
+        fits.admit(&vec![vec![1; fit_links]; 256], 10, usize::MAX)
+            .unwrap();
+        let (params, i) = zephyr_instance(&contract, past_m, past_side);
         let past = FlowProblem::from_instance(&contract, &params, &i).unwrap();
-        let n = past.task().positions().len();
-        assert_eq!(n, 364);
+        assert_eq!(past.task().positions().len(), past_links);
         assert!(matches!(
-            past.admit(&[vec![1; n]], 10, usize::MAX),
+            past.admit(&[vec![1; past_links]], 10, usize::MAX),
             Err(LoopError::Parameter(_))
         ));
         assert!(matches!(
-            past.run(usize::MAX, &[vec![1; n]], 10),
+            past.run(usize::MAX, &[vec![1; past_links]], 10),
             Err(LoopError::Parameter(_))
         ));
     }
@@ -669,7 +689,7 @@ fn jobs_past_the_per_pass_bound_are_declined_before_any_device_work() {
 
 #[test]
 fn sampler_declines_mismatched_graphs_before_opening_a_device() {
-    if !flow_session::in_child("sampler_declines_mismatched_graphs_before_opening_a_device") {
+    if !local_session::in_child("sampler_declines_mismatched_graphs_before_opening_a_device") {
         return;
     }
     for (family, _) in flow_session::contexts() {
@@ -700,7 +720,7 @@ fn sampler_declines_mismatched_graphs_before_opening_a_device() {
 
 #[test]
 fn metal_sampler_cold_count_warm_order_and_fixed_policy() {
-    if !flow_session::in_child("metal_sampler_cold_count_warm_order_and_fixed_policy") {
+    if !local_session::in_child("metal_sampler_cold_count_warm_order_and_fixed_policy") {
         return;
     }
     let sampler = FlowLoopsSampler::new(0);

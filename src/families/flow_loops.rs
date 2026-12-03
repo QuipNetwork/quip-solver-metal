@@ -28,15 +28,56 @@ use quip_solver_core::ising_generators::square::{Axis, Boundary};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// Largest link count Metal admits: open side 12. One pass of one command
-/// buffer must stay under the 400 ms budget of one GPU part
-/// (`sampler::ONE_PART_MAX_MS`). On an Apple M4 Max (40 GPU cores) the
-/// longest flow-static pass from random starts measured 137 ms at 312 links,
-/// 326 ms at 420, 304 ms at 544, and 510 ms at 684, with nearly the same time
-/// from 16 to 256 replicas; polariton passes ran about five times faster.
-/// The cap keeps the measured worst case under half of the budget, for
-/// slower Apple GPUs. CUDA advertises 8,320.
-pub const MAX_LINKS: usize = 312;
+/// Largest F-static link count Metal admits: open side 12.
+/// See [`max_links`].
+pub const MAX_LINKS_FLOW_STATIC: usize = 312;
+
+/// Largest adapted-P link count Metal admits: open side 20. See
+/// [`max_links`].
+pub const MAX_LINKS_POLARITON: usize = 840;
+
+/// The advertised node limit: the smaller cap, because a capability lists
+/// one size for every claimed family. Each family is admitted up to its own
+/// cap ([`max_links`]).
+pub const MAX_LINKS: usize = if MAX_LINKS_FLOW_STATIC < MAX_LINKS_POLARITON {
+    MAX_LINKS_FLOW_STATIC
+} else {
+    MAX_LINKS_POLARITON
+};
+
+/// Largest link count Metal admits for `mode`. One pass runs in one command
+/// buffer, and its worst measured time must stay at or under a third of the
+/// 400 ms budget of one GPU part (`sampler::ONE_PART_MAX_MS`), for slower
+/// Apple GPUs. CUDA advertises 8,320 for both families.
+///
+/// Worst single pass from random starts, 256 replicas, release build, on an
+/// Apple M4 Max with 40 GPU cores (the time barely changes from 16 to 256
+/// replicas):
+///
+/// | links (open side) | F-static | adapted P |
+/// |---|---|---|
+/// | 312 (12) | 137.6 ms | 20.3 ms |
+/// | 420 (14) | 325.8 ms | 33.8 ms |
+/// | 544 (16) | 304.2 ms | 50.3 ms |
+/// | 684 (18) | 510.1 ms | 91.1 ms |
+/// | 840 (20) | | 119.2 ms |
+/// | 924 (21) | | 152.8 ms |
+/// | 1,012 (22) | | 192.5 ms |
+/// | 1,200 (24) | | 291.5 ms |
+/// | 1,624 (28) | | 473.0 ms |
+/// | 2,112 (32) | 1,484.5 ms | 842.3 ms |
+/// | 4,704 (48) | 3,570.8 ms | 3,220.9 ms |
+///
+/// Adapted P stops at 840 links (119.2 ms). F-static stops at 312 links
+/// (137.6 ms, 2.9 times under the budget); the next measured size, 420,
+/// takes 325.8 ms.
+#[must_use]
+pub const fn max_links(mode: Mode) -> usize {
+    match mode {
+        Mode::FlowStatic => MAX_LINKS_FLOW_STATIC,
+        Mode::AdaptedP => MAX_LINKS_POLARITON,
+    }
+}
 
 /// Score ordered first by pin loss, then by mismatched link costs.
 /// CPU-12 flow_loops.rs:94-136.
@@ -231,6 +272,7 @@ pub struct FlowProblem {
     instance: Instance,
     layout: LoopLayout,
     weight: u64,
+    mode: Mode,
 }
 
 impl FlowProblem {
@@ -282,6 +324,7 @@ impl FlowProblem {
             instance: instance.clone(),
             layout,
             weight,
+            mode,
         })
     }
 
@@ -308,7 +351,7 @@ impl FlowProblem {
         if starts.is_empty() {
             return Err(LoopError::Empty);
         }
-        if self.task.positions().len() > MAX_LINKS {
+        if self.task.positions().len() > max_links(self.mode) {
             return Err(LoopError::Parameter(
                 "links exceed the Metal per-pass watchdog bound",
             ));

@@ -18,6 +18,8 @@
 mod charged_ice;
 #[path = "support/descent_session.rs"]
 mod descent_session;
+#[path = "support/local_session.rs"]
+mod local_session;
 
 use std::sync::Mutex;
 
@@ -200,6 +202,11 @@ fn the_declaration_accepts_every_charged_ice_parameter_set() {
 
 #[test]
 fn charged_ice_jobs_with_any_params_reach_the_sampler_with_their_metadata_tiles() {
+    if !local_session::in_child(
+        "charged_ice_jobs_with_any_params_reach_the_sampler_with_their_metadata_tiles",
+    ) {
+        return;
+    }
     let record = &fixture().records[0];
     let recipe = regenerate(record);
     let other = other_instance(record);
@@ -281,6 +288,11 @@ fn stream_job(id: u8, graph: &IsingGraph, seed: u64, watermark: Option<u64>) -> 
 
 #[test]
 fn the_pipeline_descends_family_jobs_with_metadata_tiles_and_declines_a_mismatch() {
+    if !local_session::in_child(
+        "the_pipeline_descends_family_jobs_with_metadata_tiles_and_declines_a_mismatch",
+    ) {
+        return;
+    }
     let record = &fixture().records[0];
     let instance = other_instance(record);
     let contexts = descent_session::contexts(&[(other_params(), instance.clone())]);
