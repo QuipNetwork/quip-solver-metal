@@ -528,22 +528,6 @@ mod tests {
             .filter(|spins| energy_milli(spins, &ring.h, &ring.j, &ring.edges) == -3_000)
             .count();
         assert!(at_ground >= 48, "{at_ground}/64 reads at -3000 milli");
-        // An even ring of 12 has colour classes of 6. At 64 reads that product
-        // is above 4, so automatic mode is the integer lane.
-        let auto =
-            sample_ising_tuned(&dev, &ring, &ring_params, Kernel::Msa, Tuning::default()).unwrap();
-        assert_eq!(auto.pipeline, i32_run.pipeline);
-        assert_eq!(
-            auto.reads
-                .iter()
-                .map(|read| &read.spins)
-                .collect::<Vec<_>>(),
-            i32_run
-                .reads
-                .iter()
-                .map(|read| &read.spins)
-                .collect::<Vec<_>>()
-        );
         let force_f32 = Tuning {
             msa_weighted_lane: Some(MsaLane::F32),
             ..Tuning::default()
@@ -551,6 +535,22 @@ mod tests {
         let f32_run =
             sample_ising_tuned(&dev, &ring, &ring_params, Kernel::Msa, force_f32).unwrap();
         assert_eq!(f32_run.pipeline, "msa_weighted_i8_f32");
+        // The ring's largest flip cost is far below 2^24 steps, so automatic
+        // mode is the float lane.
+        let auto =
+            sample_ising_tuned(&dev, &ring, &ring_params, Kernel::Msa, Tuning::default()).unwrap();
+        assert_eq!(auto.pipeline, f32_run.pipeline);
+        assert_eq!(
+            auto.reads
+                .iter()
+                .map(|read| &read.spins)
+                .collect::<Vec<_>>(),
+            f32_run
+                .reads
+                .iter()
+                .map(|read| &read.spins)
+                .collect::<Vec<_>>()
+        );
         for read in &f32_run.reads {
             assert_eq!(
                 read.energy_milli,

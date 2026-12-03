@@ -32,8 +32,8 @@
 //! correct one without touching the routing.
 
 use crate::sampler::{
-    max_storage_reads, msa_words, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES,
-    MSA_SPARSE_MAX_DEG, MSA_THREADS, MSA_UNIT_MAX_DEG, SIMD_WIDTH,
+    max_storage_reads, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES, MSA_SPARSE_MAX_DEG,
+    MSA_THREADS, MSA_UNIT_MAX_DEG, SIMD_WIDTH,
 };
 use crate::streaming::{batch_size_for_reads, STREAM_IN_FLIGHT};
 use quip_solver_core::IsingGraph;
@@ -1459,24 +1459,33 @@ pub enum MsaLane {
     F32,
 }
 
-/// Largest colour class times logical words at or below which sparse weighted
-/// multi-spin uses float acceptance. CUDA's `MSA_THREADS_PER_NONCE / MSA_LANES`.
-const MSA_F32_LANE_LIMIT: usize = 4;
+/// Uphill flip costs, in coefficient steps, that the F32 lane converts to
+/// `float` exactly: every integer below 2^24.
+const MSA_F32_EXACT_STEPS: i64 = 1 << 24;
 
-/// Weighted acceptance lane for a colouring and a read count.
+/// Weighted acceptance lane for a batch whose largest local field
+/// `|h_i| + sum_j |J_ij|` is `field_max` coefficient steps.
 ///
-/// `counts` is `topology.colors.counts`. The largest class times
-/// [`msa_words`] selects [`MsaLane::F32`] at or below `MSA_F32_LANE_LIMIT`.
-/// A negative count is not a class size.
+/// [`MsaLane::F32`] when the largest flip cost, `2 * field_max`, is below
+/// 2^24, so the lane's `float(de)` is exact; [`MsaLane::I32`] otherwise.
+/// This differs from CUDA, which takes F32 only while the largest colour
+/// class times the logical words is at most 4. On Metal the F32 lane was
+/// never slower than I32 at any class size or read count measured (Apple M4
+/// Max, `quip-metal-bench run`, median GPU ms of 3 repeats after one warmup):
+///
+/// ```text
+/// model                          nodes    reads  sweeps  I32 ms   F32 ms
+/// complete K20, int +-1000          20       64    2000    38.1     32.0
+/// complete K20, int +-1000          20     1024    2000    37.9     32.5
+/// Advantage2, int +-1000         4,577       64    1024   150.3    117.3
+/// Advantage2, int +-1000         4,577      256    1024   154.1    117.4
+/// spx t11 (spill storage)       38,786       64    4096  3042.9   2681.1
+/// spx t11 (spill storage)       38,786      256    1024   763.6    672.8
+/// circulant degree 20, int32   200,000       64     256  1372.9   1020.2
+/// ```
 #[must_use]
-pub fn msa_weighted_lane(counts: &[i32], reads: usize) -> MsaLane {
-    let largest = counts
-        .iter()
-        .copied()
-        .max()
-        .and_then(|count| usize::try_from(count).ok())
-        .unwrap_or(0);
-    if largest.saturating_mul(msa_words(reads)) <= MSA_F32_LANE_LIMIT {
+pub fn msa_weighted_lane(field_max: i64) -> MsaLane {
+    if field_max.saturating_mul(2) < MSA_F32_EXACT_STEPS {
         MsaLane::F32
     } else {
         MsaLane::I32
@@ -2647,25 +2656,19 @@ mod tests {
     }
 
     #[test]
-    fn weighted_lane_follows_class_size_and_reads() {
-        let f32_cases = [(0, 64), (1, 64), (4, 64), (2, 128), (1, 256), (4, 8)];
-        let i32_cases = [(5, 64), (3, 128), (3, 65), (1, 1024)];
-        for (class, reads) in f32_cases {
-            assert_eq!(
-                msa_weighted_lane(&[class], reads),
-                MsaLane::F32,
-                "class {class} reads {reads}"
-            );
-        }
-        for (class, reads) in i32_cases {
-            assert_eq!(
-                msa_weighted_lane(&[class], reads),
+    fn weighted_lane_takes_f32_while_flip_costs_are_exact_in_float() {
+        // (largest local field in coefficient steps, lane)
+        for (field_max, lane) in [
+            (0, MsaLane::F32),
+            (14_642, MsaLane::F32),
+            ((1 << 23) - 1, MsaLane::F32),
+            (1 << 23, MsaLane::I32),
+            (
+                i64::from(crate::representation::WIDE_MAX_FIELD),
                 MsaLane::I32,
-                "class {class} reads {reads}"
-            );
+            ),
+        ] {
+            assert_eq!(msa_weighted_lane(field_max), lane, "field {field_max}");
         }
-        // The largest class decides, not the first entry.
-        assert_eq!(msa_weighted_lane(&[1, 5], 64), MsaLane::I32);
-        assert_eq!(msa_weighted_lane(&[1, 4], 64), MsaLane::F32);
     }
 }

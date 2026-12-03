@@ -340,13 +340,18 @@ fn weighted_msa_updates_every_replica_byte() {
                 );
             }
         };
+        // The integer lane, which the threshold table belongs to.
+        let i32_lane = Tuning {
+            msa_weighted_lane: Some(MsaLane::I32),
+            ..Tuning::default()
+        };
         let whole = run(
             &dev,
             &graph,
             &p,
             Tuning {
                 planning_rate: Some(ONE_CHUNK),
-                ..Tuning::default()
+                ..i32_lane
             },
         );
         check(&whole, "whole");
@@ -371,7 +376,7 @@ fn weighted_msa_updates_every_replica_byte() {
                 "windows",
                 Tuning {
                     planning_rate: Some(1.0),
-                    ..Tuning::default()
+                    ..i32_lane
                 },
             ),
             (
@@ -379,7 +384,7 @@ fn weighted_msa_updates_every_replica_byte() {
                 Tuning {
                     planning_rate: Some(ONE_CHUNK),
                     shared_spins_cap: Some(graph.num_nodes() / 3),
-                    ..Tuning::default()
+                    ..i32_lane
                 },
             ),
             (
@@ -387,7 +392,7 @@ fn weighted_msa_updates_every_replica_byte() {
                 Tuning {
                     planning_rate: Some(ONE_CHUNK),
                     msa_exact_neglog: true,
-                    ..Tuning::default()
+                    ..i32_lane
                 },
             ),
         ];

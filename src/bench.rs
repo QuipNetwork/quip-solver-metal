@@ -18,8 +18,6 @@ use crate::{IsingGraph, SampleParams};
 use clap::{Args, Subcommand, ValueEnum};
 use quip_solver_core::ising_generators::rng::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 use thiserror::Error;
@@ -192,8 +190,12 @@ pub enum Scope {
 pub enum Source {
     /// Derived from a count and another measurement.
     CounterDerived,
-    /// Metal command-buffer `GPUStartTime` and `GPUEndTime` timestamps.
-    GpuTimestamp,
+    /// Device timestamps around the work, CUDA's `cuda-event`. On Metal these
+    /// are the command buffers' `GPUStartTime` and `GPUEndTime`, which time
+    /// the GPU work as CUDA events do, so records share the one source value
+    /// CUDA's reader accepts for device time.
+    #[serde(rename = "cuda-event")]
+    DeviceTimestamp,
 }
 
 /// One timed part of a bench record.
@@ -485,7 +487,7 @@ fn assemble_record(
                 Scope::Device,
                 gpu_ns,
                 command_buffers.max(1),
-                Source::GpuTimestamp,
+                Source::DeviceTimestamp,
             ),
             Part::new(
                 "sweep",
@@ -572,7 +574,7 @@ fn run_cell(
     let path = args
         .out
         .join(format!("{backend}_n{}_s{num_sweeps}.jsonl", cfg.nodes));
-    let mut file = File::create(&path).map_err(|e| BenchError::Io(e.to_string()))?;
+    let mut lines = String::new();
     for i in 0..(args.warmup + args.repeats) {
         let start = Instant::now();
         let run = sample_ising_tuned(device, graph, &params, args.kernel.kernel(), tuning)
@@ -584,6 +586,7 @@ fn run_cell(
         tracing::info!(
             pipeline = run.pipeline,
             storage = ?run.storage,
+            layout = ?run.weighted_layout,
             num_sweeps,
             gpu_us = run.gpu_time_us,
             "bench repeat"
@@ -618,8 +621,14 @@ fn run_cell(
             ));
         }
         let line = serde_json::to_string(&record).map_err(|e| BenchError::Io(e.to_string()))?;
-        writeln!(file, "{line}").map_err(|e| BenchError::Io(e.to_string()))?;
+        lines.push_str(&line);
+        lines.push('\n');
     }
+    // Replace the cell only once every repeat succeeded, so a failed or
+    // interrupted run leaves an earlier file of the same cell intact.
+    let partial = path.with_extension("jsonl.partial");
+    std::fs::write(&partial, lines).map_err(|e| BenchError::Io(e.to_string()))?;
+    std::fs::rename(&partial, &path).map_err(|e| BenchError::Io(e.to_string()))?;
     Ok(path)
 }
 
@@ -640,11 +649,81 @@ mod tests {
         RunCli::try_parse_from(argv).unwrap().args
     }
 
+    /// CUDA's record types at quip-solver-cuda v0.3.8-rc1 (`src/schema.rs`),
+    /// with its closed `Source` enum, so the test reads each line as CUDA's
+    /// reader does.
+    mod cuda {
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub(super) enum Scope {
+            Host,
+            Device,
+        }
+
+        #[derive(Deserialize, PartialEq, Eq, Debug)]
+        #[serde(rename_all = "kebab-case")]
+        pub(super) enum Source {
+            Tracing,
+            CounterDerived,
+            CudaEvent,
+            Nsys,
+            Ncu,
+        }
+
+        #[expect(dead_code, reason = "deserialized only to check the schema")]
+        #[derive(Deserialize)]
+        pub(super) struct Part {
+            pub(super) part: String,
+            pub(super) scope: Scope,
+            pub(super) total_ns: u64,
+            pub(super) count: u64,
+            pub(super) per_call_ns: f64,
+            pub(super) source: Source,
+        }
+
+        #[expect(dead_code, reason = "deserialized only to check the schema")]
+        #[derive(Deserialize)]
+        pub(super) struct Metric {
+            pub(super) name: String,
+            pub(super) value: f64,
+            pub(super) unit: String,
+            pub(super) source: Source,
+        }
+
+        #[expect(dead_code, reason = "deserialized only to check the schema")]
+        #[derive(Deserialize)]
+        pub(super) struct BenchRecord {
+            pub(super) backend: String,
+            pub(super) device: String,
+            pub(super) nonce: String,
+            pub(super) topology_hash: String,
+            pub(super) reads: u64,
+            pub(super) sweeps: u64,
+            pub(super) sweeps_per_beta: u64,
+            pub(super) nodes: u64,
+            pub(super) edges: u64,
+            pub(super) model_total_ns: u64,
+            pub(super) parts: Vec<Part>,
+            #[serde(default)]
+            pub(super) metrics: Vec<Metric>,
+            pub(super) residual_ns: u64,
+        }
+    }
+
+    /// Each line as a Metal record, after CUDA's reader accepts it and reads
+    /// the GPU time as a `cuda-event` launch.
     fn records(path: &std::path::Path) -> Vec<BenchRecord> {
         std::fs::read_to_string(path)
             .unwrap()
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(|line| {
+                let cuda: cuda::BenchRecord = serde_json::from_str(line).unwrap();
+                let launch = cuda.parts.iter().find(|p| p.part == "launch").unwrap();
+                assert_eq!(launch.source, cuda::Source::CudaEvent);
+                serde_json::from_str(line).unwrap()
+            })
             .collect()
     }
 
@@ -659,7 +738,11 @@ mod tests {
 
     #[test]
     fn bench_writes_one_cell_per_sweep_count() {
-        let dir = tempfile::tempdir().unwrap();
+        // Under the build tree's scratch directory, as `CARGO_TARGET_TMPDIR`
+        // is set only for integration tests.
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        std::fs::create_dir_all(&parent).unwrap();
+        let dir = tempfile::tempdir_in(parent).unwrap();
         // The sweep counts of the cells and the samples of each record.
         type Cells = (&'static [u64], f64);
         // Arguments, then the cells, or the refusal message.

@@ -1872,76 +1872,6 @@ impl TopologyCache {
         *slot = Some(std::sync::Arc::clone(&cached));
         Ok(cached)
     }
-
-    /// The CSR topology of `graph` without touching the device: the cached
-    /// entry when the cache holds it, otherwise a host build. The cache stays
-    /// as it is. [`Self::upload`] caches a host build once the batch is
-    /// admitted.
-    pub(crate) fn csr_or_host(&self, graph: &IsingGraph, four_color: bool) -> CsrTopology {
-        match self
-            .entry()
-            .filter(|entry| Self::holds(entry, graph, four_color))
-        {
-            Some(entry) => CsrTopology::Cached(entry),
-            None => CsrTopology::Host(host_topology(graph, four_color, TopologyKind::Csr)),
-        }
-    }
-
-    /// The device topology of `graph` from [`Self::csr_or_host`]: the cached
-    /// entry as it is, or a host build uploaded and cached in place of the
-    /// current entry. The upload runs under the cache lock and first rechecks
-    /// the entry, so batches that missed on the same graph at the same time
-    /// share one upload.
-    pub(crate) fn upload(
-        &self,
-        device: &crate::metal_device::MetalDevice,
-        graph: &IsingGraph,
-        four_color: bool,
-        topology: CsrTopology,
-    ) -> Result<std::sync::Arc<CachedTopology>, SampleError> {
-        let topo = match topology {
-            CsrTopology::Cached(entry) => return Ok(entry),
-            CsrTopology::Host(topo) => topo,
-        };
-        let mut slot = self
-            .slot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(entry) = slot
-            .as_ref()
-            .filter(|entry| Self::holds(entry, graph, four_color))
-        {
-            return Ok(std::sync::Arc::clone(entry));
-        }
-        let cached = std::sync::Arc::new(build_cached_topology(
-            device,
-            graph,
-            four_color,
-            TopologyKind::Csr,
-            topo,
-        )?);
-        *slot = Some(std::sync::Arc::clone(&cached));
-        Ok(cached)
-    }
-}
-
-/// A CSR topology from [`TopologyCache::csr_or_host`].
-#[derive(Debug)]
-pub(crate) enum CsrTopology {
-    /// The cache's entry, already on the device.
-    Cached(std::sync::Arc<CachedTopology>),
-    /// A host build, with no device buffers yet.
-    Host(SelfFeedingTopology),
-}
-
-impl CsrTopology {
-    /// The size of each colour class.
-    pub(crate) fn colour_counts(&self) -> &[i32] {
-        match self {
-            Self::Cached(entry) => &entry.topo.colors.counts,
-            Self::Host(topo) => &topo.colors.counts,
-        }
-    }
 }
 
 /// The host arrays a cached topology of `kind` holds for `graph`.
@@ -2844,21 +2774,7 @@ fn validate_batch_within<'a>(
     in_flight: usize,
 ) -> Result<ValidBatch<'a>, SampleError> {
     validate_batch_inner(
-        graphs,
-        params,
-        kernel,
-        limits,
-        i8,
-        node_cap,
-        dense,
-        in_flight,
-        false,
-        None,
-        |graph| {
-            Ok(SelfFeedingTopology::colors_only(graph, msa_four_color())
-                .colors
-                .counts)
-        },
+        graphs, params, kernel, limits, i8, node_cap, dense, in_flight, false, None,
     )
 }
 
@@ -2877,7 +2793,6 @@ fn validate_batch_inner<'a>(
     in_flight: usize,
     msa_float_lane: bool,
     msa_weighted_lane: Option<MsaLane>,
-    colour_counts: impl FnOnce(&IsingGraph) -> Result<Vec<i32>, SampleError>,
 ) -> Result<ValidBatch<'a>, SampleError> {
     let Some(&first) = graphs.first() else {
         // Was a `debug_assert!`, which is compiled out in release — an empty
@@ -2953,10 +2868,8 @@ fn validate_batch_inner<'a>(
     let i8_scale = scale.filter(|_| i8.csr);
     let dense_i8_scale = scale.filter(|_| i8.dense && !unit);
     // A wide multi-spin model that can stay on CSR storage takes the lane its
-    // largest colour class and read count select, or the override. Past
-    // `MSA_SPARSE_MAX_DEG` it runs dense, which keeps the integer table, so
-    // its colouring is not needed. `colour_counts` gives the colour class
-    // sizes of `first`, from the caller's topology when it has one.
+    // largest local field in coefficient steps selects, or the override.
+    // Past `MSA_SPARSE_MAX_DEG` it runs dense, which keeps the integer table.
     let csr_lane = if kernel == Kernel::Msa
         && rep == Representation::Wide
         && dense != DenseMode::Forced
@@ -2964,9 +2877,14 @@ fn validate_batch_inner<'a>(
     {
         match msa_weighted_lane {
             Some(lane) => lane,
-            None => {
-                crate::capacity::msa_weighted_lane(&colour_counts(first)?, params.num_reads.max(1))
-            }
+            None => crate::representation::batch_wide_unit(graphs).map_or(MsaLane::I32, |unit| {
+                let milli = graphs
+                    .iter()
+                    .filter_map(|graph| crate::representation::max_field_milli(graph))
+                    .max()
+                    .unwrap_or(0);
+                crate::capacity::msa_weighted_lane(milli / i64::from(unit))
+            }),
         }
     } else {
         MsaLane::I32
@@ -3882,12 +3800,7 @@ fn encode_batch_storage(
         DenseMode::Auto if tuning.force_sparse => DenseMode::Off,
         other => other,
     };
-    // An automatic weighted multi-spin lane reads the colour classes of the
-    // CSR topology, which the upload below reuses. On a cache miss that is a
-    // host build, so a refused batch allocates no device buffer and leaves
-    // the cache as it is.
     let four_color = kernel == Kernel::Msa && msa_four_color();
-    let mut csr_topology = None;
     let ValidBatch {
         first,
         n,
@@ -3914,12 +3827,6 @@ fn encode_batch_storage(
         in_flight,
         tuning.msa_float_lane,
         tuning.msa_weighted_lane,
-        |graph| {
-            let topology = device.topology_cache.csr_or_host(graph, four_color);
-            let counts = topology.colour_counts().to_vec();
-            csr_topology = Some(topology);
-            Ok(counts)
-        },
     )?;
     let matrix = storage == Storage::Dense;
     // A model past the SA thread-private frame runs the global build, which
@@ -4282,14 +4189,9 @@ fn encode_batch_storage(
         let inputs = upload_dense_inputs(device, graphs, n, kind)?;
         (cached, inputs)
     } else {
-        let cached = match csr_topology {
-            Some(topology) => device
-                .topology_cache
-                .upload(device, first, four_color, topology)?,
-            None => device
-                .topology_cache
-                .get_or_build(device, first, four_color)?,
-        };
+        let cached = device
+            .topology_cache
+            .get_or_build(device, first, four_color)?;
         let inputs = upload_inputs(device, &cached, graphs, kernel, rep, wide_unit, i8_scale)?;
         (cached, inputs)
     };
@@ -6419,8 +6321,9 @@ mod tests {
         // A weighted multi-spin F32 batch binds no acceptance table. At 1,024
         // rungs the I32 lane's largest buffer is the table plus every rung
         // pair. A buffer limit at the F32 shape's largest buffer admits F32
-        // and refuses I32, through the whole admission. The ring's colour
-        // classes of two at 64 reads select F32 when nothing forces a lane.
+        // and refuses I32, through the whole admission. The ring's largest
+        // flip cost, far below 2^24 steps, selects F32 when nothing forces a
+        // lane.
         let wide_ring = IsingGraph::new(
             vec![0.25, 0.0, 0.0, 0.0],
             vec![0.5; 4],
@@ -6435,11 +6338,6 @@ mod tests {
             memory_bytes: 1 << 40,
             max_buffer_bytes: usize::MAX,
         };
-        let colours = |graph: &IsingGraph| {
-            Ok(SelfFeedingTopology::colors_only(graph, msa_four_color())
-                .colors
-                .counts)
-        };
         let shape = validate_batch_inner(
             &[&wide_ring],
             &p,
@@ -6451,7 +6349,6 @@ mod tests {
             1,
             false,
             Some(MsaLane::F32),
-            colours,
         )
         .unwrap()
         .shape;
@@ -6494,7 +6391,6 @@ mod tests {
                 1,
                 false,
                 forced,
-                colours,
             );
             match admitted {
                 Some(lane) => {
@@ -7376,8 +7272,8 @@ mod tests {
     }
 
     /// A 7,000-node weighted model with couplings in `-19..=19` units runs on
-    /// `msa_weighted_i8_spill`, and its reads equal those of the `int` spill
-    /// build.
+    /// `msa_weighted_i8_spill` on the integer lane, and its reads equal those
+    /// of the `int` spill build.
     #[test]
     fn spilled_weighted_i8_matches_int() {
         let graph = weighted_unit_circulant(7_000, 4);
@@ -7396,6 +7292,7 @@ mod tests {
         };
         let tuning = Tuning {
             force_sparse: true,
+            msa_weighted_lane: Some(MsaLane::I32),
             ..Tuning::default()
         };
         let narrow = encode_batch_storage(
@@ -7443,8 +7340,8 @@ mod tests {
     }
 
     /// A degree-40 weighted model with couplings in `-19..=19` units runs on
-    /// `msa_weighted_i8_dense_f32`. Its largest colour class is at most 2, so
-    /// the lane is float. Its reads equal those of the `int` dense build.
+    /// `msa_weighted_i8_dense_f32`. Its largest flip cost is far below 2^24
+    /// steps, so the lane is float. Its reads equal those of the `int` dense build.
     #[test]
     fn dense_rows_weighted_i8_matches_int() {
         let graph = weighted_unit_circulant(48, 40);
@@ -7528,13 +7425,17 @@ mod tests {
             seed: 7,
             ..Default::default()
         };
-        let default_batch = encode_msa(&dev, &graph, &p, Tuning::default()).unwrap();
+        let integer_lane = Tuning {
+            msa_weighted_lane: Some(MsaLane::I32),
+            ..Tuning::default()
+        };
+        let integer_batch = encode_msa(&dev, &graph, &p, integer_lane).unwrap();
         assert_eq!(
-            msa_pipeline_name(&dev, &default_batch.pipeline),
+            msa_pipeline_name(&dev, &integer_batch.pipeline),
             "msa_weighted_i8"
         );
-        assert!(default_batch.i8_storage);
-        assert!(default_batch.wide_accept.is_some());
+        assert!(integer_batch.i8_storage);
+        assert!(integer_batch.wide_accept.is_some());
 
         let float_tuning = Tuning {
             msa_float_lane: true,
@@ -7882,21 +7783,6 @@ mod tests {
         assert_eq!(other.n, b.num_nodes());
         let colored = dev.topology_cache.get_or_build(&dev, &b, true).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&other, &colored));
-        // Two batches that both missed on `a` hold host builds. The first
-        // upload allocates and caches; the second finds that entry under the
-        // lock and allocates nothing.
-        let host = || dev.topology_cache.csr_or_host(&a, false);
-        let (one, two) = (host(), host());
-        assert!(matches!(
-            (&one, &two),
-            (CsrTopology::Host(_), CsrTopology::Host(_))
-        ));
-        let uploaded = dev.topology_cache.upload(&dev, &a, false, one).unwrap();
-        let shared = dev.topology_cache.upload(&dev, &a, false, two).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&uploaded, &shared));
-        assert!(
-            matches!(host(), CsrTopology::Cached(entry) if std::sync::Arc::ptr_eq(&entry, &uploaded))
-        );
     }
 
     #[test]
@@ -8445,7 +8331,8 @@ mod tests {
     /// past the first starts at a nonzero rung. A job reads its own rungs and
     /// its own seed there: it returns the same reads alone, in slot 0, in
     /// slot 1, and beside a neighbour of another seed. The quarter chain runs
-    /// the wide Metropolis (SA, MSA) and wide heat-bath (Gibbs) kernels.
+    /// the wide Metropolis (SA), weighted F32 (MSA), and wide heat-bath (Gibbs)
+    /// kernels.
     #[test]
     fn all_kernels_resume_beyond_the_command_queue_limit_without_changing_samples() {
         let device = crate::metal_device::MetalDevice::open(0).unwrap();
@@ -8482,7 +8369,13 @@ mod tests {
                         batch.wait_until_completed();
                     }
                     assert!(batch.failed_status().is_none(), "{kernel:?}");
-                    assert_eq!(batch.wide_accept.is_some(), wide, "{kernel:?}");
+                    // The wide multi-spin chain takes the F32 lane, which
+                    // binds no acceptance table.
+                    assert_eq!(
+                        batch.wide_accept.is_some(),
+                        wide && kernel != Kernel::Msa,
+                        "{kernel:?}"
+                    );
                     let half = 64 * batch.packed_size;
                     let samples = read_i8_buffer(&batch.d_samples, problems.len() * half).unwrap();
                     (samples, half, batch.cmds.len())
