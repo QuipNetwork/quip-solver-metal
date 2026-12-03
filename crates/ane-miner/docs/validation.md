@@ -52,7 +52,7 @@ Ordinary protocol tests:
 cargo test --manifest-path crates/ane-miner/Cargo.toml --locked --test protocol
 ```
 
-4 tests passed. The runner ignored 4 hardware tests.
+4 tests passed. The runner ignored 5 hardware tests.
 
 The four passing tests run the real `quip-ane-msa` binary:
 

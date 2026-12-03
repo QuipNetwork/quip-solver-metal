@@ -18,7 +18,7 @@ simulated annealing for Ising spin glasses*, Comput. Phys. Commun. 192, 2015).
 | `cuda_msa_identity` with algorithm `"msa"` and an envelope of 7392 to 29568 sweeps at 128 reads | Yes, with a Metal envelope measured on Apple hardware | Throughput per threadgroup is unknown until measured |
 | Stop on cancel: check `EXIT_NOW` inside the sweep loop | No | Metal cannot stop a committed command buffer. It checks cancellation before each chunk and uses a safety margin to target chunks below 400 ms. |
 | Parallel host scoring (`QUIP_SCORE_THREADS`) | Already present | `harvest_batch` scores problems on a rayon pool |
-| `QUIP_MSC_DIAG` compile switches | Yes, in tests only | metal-rs 0.33 exposes no preprocessor defines, so `tests/diagnostics.rs` prepends `#define QUIP_MSA_DIAGNOSTICS` to the kernel source. That build renames the entry point to `msa_anneal_diag` and adds a flip counter at buffer 25 and energy parts at buffer 29. No production code compiles it |
+| `QUIP_MSC_DIAG` compile switches | Yes, optional kernel build | metal-rs 0.33 exposes no preprocessor defines, so a diagnostic caller prepends `#define QUIP_MSA_DIAGNOSTICS` to `kernels/msa.metal`. That build renames the entry point to `msa_anneal_diag` and adds a flip counter at buffer 25 and energy parts at buffer 29. No production code compiles it |
 
 ## Architecture comparison, CUDA versus Metal
 
@@ -190,11 +190,12 @@ loads. It does not have the rule.
 The unit kernels accept a flip of cost `c = 2L - d` with probability
 `exp(-2 * beta * c)`, as a run of Bernoulli successes (`metropolis_lanes`).
 The first step of an odd `d` uses `q1 = exp(-2 * beta)`. The first step of an
-even `d`, and every later step, uses `q2 = exp(-4 * beta)`. Each rung computes
-both with `float` `exp` and stores each as a 32-bit cutoff
-`floor(q * 2^32)`. CUDA uses 64-bit cutoffs. A probability below `2^-32`
-rounds to a cutoff of 0 and never succeeds. A `float` mantissa carries 24 bits,
-adequate for a cutoff.
+even `d`, and every later step, uses `q2 = exp(-4 * beta)`. Each rung keeps
+both probabilities as `float` values from `precise::exp`, and `bernoulli_lanes`
+converts the active probability `p` to a 32-bit cutoff `floor(p * 2^32)` per
+draw (`p >= 1` accepts without a draw). CUDA uses 64-bit cutoffs. A probability
+below `2^-32` rounds to a cutoff of 0 and never succeeds. A `float` mantissa
+carries 24 bits, adequate for a cutoff.
 
 The wide kernels (weighted multi-spin, wide SA, and wide Gibbs) bind one
 fixed table of 65,536 entries (`NEGLOG_LEN`) in 32.32 fixed point:
@@ -392,10 +393,10 @@ opt-in because measurement did not support a new default.
   `src/streaming.rs`. Each batch commits one chunk at a time and checks
   cancellation before it encodes and commits each later chunk. The planner
   accounts for the two batches that overlap.
-- Diagnostic compile switches. In tests only. `tests/diagnostics.rs` prepends
-  `#define QUIP_MSA_DIAGNOSTICS` to the kernel source, which renames the entry
-  point to `msa_anneal_diag` and adds a flip counter and energy parts. No
-  production code compiles it.
+- Diagnostic compile switches. Prepending `#define QUIP_MSA_DIAGNOSTICS` to
+  `kernels/msa.metal` renames the entry point to `msa_anneal_diag` and adds a
+  flip counter at buffer 25 and energy parts at buffer 29. No production code
+  compiles it.
 - A `ulong` word variant with state in device memory. An isolated experiment in
   `kernels/msa64.metal` and `tests/msa64_experiment.rs`. At equal group counts
   the paired speed ratios ranged from 1.20 to 1.50, with a median of 1.44. The

@@ -185,6 +185,32 @@ One seed per row cannot rank the lanes on solution quality.
   per read allocated and 4 bytes per read in the capacity model before.
   The capacity model now charges the allocated 20 bytes.
 
+## High-degree sparse multi-spin chunk ceiling
+
+The ignored hardware timing test `sampler::tests::weighted_msa_high_degree_chunks_stay_under_the_ceiling`
+ran in release mode on the Apple M4 Max at `f12ad87`:
+
+```sh
+cargo test --release --lib weighted_msa_high_degree_chunks_stay_under_the_ceiling -- --ignored --nocapture
+```
+
+Each case runs a 6,016-node, degree-62 circulant graph (`MSA_MAX_NODES`, 186,496 edges)
+at 128 reads, 8,192 sweeps, and seed 42. It tests both 128 and 1 sweeps per rung.
+Every chunk stayed below the 400 ms ceiling. The test passed in 86.71 s.
+
+| Batch | Sweeps per rung | Chunks | Max chunk ms | Total GPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| `weighted x1` | 128 | 320 | 52.2 | 13,913.9 |
+| `weighted x8` | 128 | 576 | 29.8 | 14,445.8 |
+| `unit x1` | 128 | 64 | 85.4 | 4,028.2 |
+| `unit x8` | 128 | 128 | 68.2 | 4,060.2 |
+| `float x8` | 128 | 448 | 13.9 | 5,794.0 |
+| `weighted x1` | 1 | 316 | 45.8 | 14,002.3 |
+| `weighted x8` | 1 | 547 | 27.3 | 14,436.7 |
+| `unit x1` | 1 | 47 | 118.4 | 4,054.7 |
+| `unit x8` | 1 | 81 | 68.5 | 4,082.9 |
+| `float x8` | 1 | 432 | 17.0 | 5,816.5 |
+
 ## Fixed-seed fingerprints, `5155f16` against the branch
 
 The fingerprints are FNV-1a hashes over the spins and energies of each read,

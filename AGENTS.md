@@ -69,16 +69,18 @@ Replicas with a shared draw move together once their states match, and the
 reads of a job end in one state per word. A cold anneal still brings such replicas
 to the ground state, so ground-state tests do not find the defect.
 
-These tests run the kernel paths at a fixed beta and compare each seed's
-reads with the exact Boltzmann distribution. They also check that replicas in
-one state make different moves:
+These tests run the kernel paths at a fixed beta and compare reads with the
+exact Boltzmann distribution. They also check that replicas in one state make
+different moves:
 
 - `dense_unit_lanes_draw_independently` and
-  `dense_and_sparse_unit_agree_in_distribution` in `tests/msa_dense.rs`.
+  `dense_and_sparse_unit_agree_in_distribution` in `tests/msa_dense.rs`, which
+  check each seed's reads and the pooled total.
 - `dense_reads_stay_distinct` in `tests/msa_spill.rs`.
 - `lane_energies_match_each_lanes_model` in `src/screen.rs`, for the lease
-  screen (`msa_screen`). One nonce fills every model slot of a word, and the
-  ground-state reads of each 32-lane word must scatter as independent samples.
+  screen (`msa_screen`). One nonce fills every model slot of a word. The test
+  pools 8 seeds for the ground-state share and averages per-word dispersion
+  over 384 words so the 32-lane words must scatter as independent samples.
 
 SA gives each read its own xoshiro128++ stream, seeded by splitmix64 from
 the problem seed and the read index (`sa_read_rng` in `kernels/sa.metal`).
