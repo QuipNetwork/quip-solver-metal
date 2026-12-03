@@ -875,5 +875,52 @@ mod tests {
                 );
             }
         }
+        // One model plans its command buffers as the single-model path does,
+        // with no second batch sharing the dispatch budget. Gibbs plans at a
+        // fixed rate, so a second batch halves each chunk.
+        let device = crate::metal_device::MetalDevice::open(0).unwrap();
+        let ring = super::circulant_graph(64, 2);
+        let tuning = crate::sampler::Tuning::default();
+        let gibbs = crate::SampleParams {
+            num_reads: 256,
+            num_sweeps: 65_536,
+            sweeps_per_beta: 4,
+            ..crate::SampleParams::default()
+        };
+        let kernel = crate::Kernel::Gibbs;
+        let alone = crate::sampler::sample_ising_tuned(&device, &ring, &gibbs, kernel, tuning)
+            .unwrap()
+            .plan
+            .len();
+        let load =
+            crate::sampler::sample_load_tuned(&device, &ring, &gibbs, kernel, tuning, 1).unwrap();
+        assert!(alone > 1, "one chunk cannot tell the budgets apart");
+        assert_eq!(load.command_buffers, alone);
+        // A full-width load submits every batch: at a planning rate that
+        // fits each anneal in one chunk, one command buffer per batch.
+        let kernel = crate::Kernel::Msa;
+        let msa = crate::SampleParams {
+            num_reads: 8,
+            num_sweeps: 64,
+            sweeps_per_beta: 4,
+            ..crate::SampleParams::default()
+        };
+        let fast = crate::sampler::Tuning {
+            planning_rate: Some(1e18),
+            ..tuning
+        };
+        let cap = crate::sampler::one_sweep_problem_cap(
+            &ring,
+            &msa,
+            kernel,
+            crate::streaming::STREAM_IN_FLIGHT,
+            crate::streaming::batch_size_for_reads(kernel, msa.num_reads),
+        )
+        .unwrap();
+        let batches = width.div_ceil(cap);
+        assert!(batches > 1, "{width} models fit one batch of {cap}");
+        let load =
+            crate::sampler::sample_load_tuned(&device, &ring, &msa, kernel, fast, width).unwrap();
+        assert_eq!(load.command_buffers, batches);
     }
 }

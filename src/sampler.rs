@@ -4804,8 +4804,9 @@ pub struct LoadRun {
 /// batches of at most `streaming::batch_size_for_reads` problems, fewer
 /// when one sweep beside a second batch would pass the chunk limit, and
 /// `streaming::STREAM_IN_FLIGHT` batches on the GPU at once,
-/// each with one committed chunk. A model the admission runs only alone,
-/// and every dense-matrix model, runs one per batch with no second batch.
+/// each with one committed chunk. A load of one model, a model the
+/// admission runs only alone, and every dense-matrix model run one per
+/// batch with no second batch.
 /// Copy `i` takes seed `params.seed + i`, so copy zero anneals as
 /// [`sample_ising_tuned`] does. Only copy zero's reads are scored.
 ///
@@ -4835,8 +4836,10 @@ pub fn sample_load_tuned(
     }
     let nominal = crate::streaming::batch_size_for_reads(kernel, params.num_reads);
     let in_flight = crate::streaming::STREAM_IN_FLIGHT;
+    // One model runs alone, so its plan gets the whole dispatch budget, as
+    // `sample_ising_tuned` plans it.
     let (cap, in_flight) = match one_sweep_problem_cap(graph, params, kernel, in_flight, nominal) {
-        Some(cap) if !tuning.force_dense => (cap, in_flight),
+        Some(cap) if models > 1 && !tuning.force_dense => (cap, in_flight),
         _ => (1, 1),
     };
     let jobs: Vec<SampleParams> = (0..models.max(1) as u64)
