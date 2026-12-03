@@ -87,8 +87,9 @@ fn with_device<R>(
 pub(super) enum Dispatch {
     /// One command buffer per pass, the production path.
     PerPass,
-    /// Every pass in one command buffer, as the CUDA launch. A reference
-    /// for tests and measurements.
+    /// Every pass in one command buffer, as the CUDA launch. Test builds
+    /// only: the reference for [`Dispatch::PerPass`].
+    #[cfg(test)]
     Single,
 }
 
@@ -175,6 +176,7 @@ fn launch(
     let t = Instant::now();
     let (commands, per_command) = match dispatch {
         Dispatch::PerPass => (passes, 1),
+        #[cfg(test)]
         Dispatch::Single => (1, passes),
     };
     let mut pass_times = Vec::new();

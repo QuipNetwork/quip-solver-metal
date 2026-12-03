@@ -427,10 +427,10 @@ fn metal_large_instances_strides_and_determinism() {
             .unwrap()
             .params[0]
             .to_vec();
-        // Canonical TLV fields: Zephyr m=10, side=12, the largest Metal admits
-        // (CUDA uses side 18). Keep the family-specific field 4.
+        // Canonical TLV fields: Zephyr m=10, side=10, the largest F-static
+        // side Metal admits (CUDA uses side 18). Keep the family-specific field 4.
         params[7..9].copy_from_slice(&10_u16.to_le_bytes());
-        params[22..24].copy_from_slice(&12_u16.to_le_bytes());
+        params[22..24].copy_from_slice(&10_u16.to_le_bytes());
         let i = export_instances(&contract, &params, &topology, &[[1; 32]])
             .unwrap()
             .pop()
@@ -439,9 +439,9 @@ fn metal_large_instances_strides_and_determinism() {
         let problem = FlowProblem::from_instance(&contract, &params, &i).unwrap();
         let model = graph(&i);
         let n = problem.task().positions().len();
-        assert_eq!(n, 312);
-        assert_eq!(problem.task().labels().len(), 169);
-        assert_eq!(LoopLayout::new(problem.task()).cycles().len() / 5, 144);
+        assert_eq!(n, 220);
+        assert_eq!(problem.task().labels().len(), 121);
+        assert_eq!(LoopLayout::new(problem.task()).cycles().len() / 5, 100);
         let starts: Vec<Vec<i8>> = (0..16_u64)
             .map(|k| {
                 let mut state = k + 1;
@@ -561,34 +561,6 @@ fn random_starts(replicas: u64, n: usize) -> Vec<Vec<i8>> {
         .collect()
 }
 
-#[test]
-fn per_pass_command_buffers_match_one_launch() {
-    for contract in [FLOW_V1, POLARITON_V1] {
-        for (topology_name, nonce) in [
-            ("../topologies/routing-small.bin.gz", 1),
-            ("../topologies/polariton-l3-permuted.bin.gz", 0),
-        ] {
-            let (params, i) = instance(&contract, topology_name, nonce);
-            let problem = FlowProblem::from_instance(&contract, &params, &i).unwrap();
-            let n = problem.task().positions().len();
-            let mut starts = random_starts(32, n);
-            let Outcome::Optimal(o) = orient(problem.task(), &mut || false).unwrap() else {
-                panic!("feasible fixture")
-            };
-            starts.push(problem.task().node_spins(&o.link_spins).unwrap());
-            for passes in [1, 2, 10] {
-                let split = problem.run(0, &starts, passes).unwrap();
-                let single = problem.run_single_launch(0, &starts, passes).unwrap();
-                assert_eq!(single.pass_times.len(), 1);
-                assert!((1..=passes as usize).contains(&split.pass_times.len()));
-                assert_eq!(split.spins, single.spins, "{topology_name} {passes}");
-                assert_eq!(split.scores, single.scores, "{topology_name} {passes}");
-                assert_eq!(split.energies, single.energies);
-            }
-        }
-    }
-}
-
 /// A family instance on a Zephyr `m`, tile 4 topology with lattice side `side`.
 fn zephyr_instance(contract: &Contract, m: u16, side: u16) -> (Vec<u8>, Instance) {
     use quip_solver_core::ising_generators::ice::topology::zephyr_lattice;
@@ -614,7 +586,7 @@ fn zephyr_instance(contract: &Contract, m: u16, side: u16) -> (Vec<u8>, Instance
 #[expect(clippy::print_stderr, reason = "report measured pass times")]
 fn largest_flow_jobs_pass_times() {
     let sides: Vec<u16> = std::env::var("FLOW_TIMING_SIDES").map_or_else(
-        |_| vec![4, 6, 8, 10, 12],
+        |_| vec![4, 6, 8, 10],
         |v| v.split(',').map(|s| s.parse().unwrap()).collect(),
     );
     let replicas: u64 = std::env::var("FLOW_TIMING_REPLICAS").map_or(256, |v| v.parse().unwrap());
@@ -655,17 +627,17 @@ fn jobs_past_the_per_pass_bound_are_declined_before_any_device_work() {
         METAL_FLOW_LOOPS_IDENTITY,
     };
     // Worst measured passes on an M4 Max, against 400 ms / 3: F-static
-    // 137.6 ms at 312 links (open side 12); adapted P 119.2 ms at 840 links
-    // (side 20) and 152.8 ms at 924 (side 21).
-    assert_eq!(MAX_LINKS_FLOW_STATIC, 312);
+    // 104.7 ms at 220 links (open side 10) and 159.4 ms at 264 (side 11);
+    // adapted P 119.2 ms at 840 links (side 20) and 152.8 ms at 924 (side 21).
+    assert_eq!(MAX_LINKS_FLOW_STATIC, 220);
     assert_eq!(MAX_LINKS_POLARITON, 840);
     assert_eq!(max_links(Mode::FlowStatic), MAX_LINKS_FLOW_STATIC);
     assert_eq!(max_links(Mode::AdaptedP), MAX_LINKS_POLARITON);
     // A capability lists one size for both families: the smaller cap.
-    assert_eq!(MAX_LINKS, 312);
+    assert_eq!(MAX_LINKS, 220);
     assert_eq!(METAL_FLOW_LOOPS_IDENTITY.max_nodes as usize, MAX_LINKS);
     for (contract, (fit_m, fit_side, fit_links), (past_m, past_side, past_links)) in [
-        (FLOW_V1, (7, 12, 312), (8, 13, 364)),
+        (FLOW_V1, (6, 10, 220), (7, 11, 264)),
         (POLARITON_V1, (11, 20, 840), (12, 21, 924)),
     ] {
         let (params, i) = zephyr_instance(&contract, fit_m, fit_side);

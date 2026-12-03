@@ -120,6 +120,25 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Removes a fallback socket in the scratch root when dropped, on every exit
+/// path. A socket inside the temporary directory goes with the directory.
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            // The bind may have failed before the file existed.
+            if let Err(error) = std::fs::remove_file(path) {
+                assert!(
+                    error.kind() == std::io::ErrorKind::NotFound || std::thread::panicking(),
+                    "remove {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 /// A socket path under `directory`. A path past the `sun_path` limit falls
 /// back to a short name hashed from the directory, in the scratch root.
 fn socket_path(root: &Path, directory: &Path) -> PathBuf {
@@ -162,6 +181,7 @@ pub(super) fn serve<S: Sampler>(
         std::fs::create_dir_all(root).unwrap();
         let directory = tempfile::tempdir_in(root).unwrap();
         let path = socket_path(root, directory.path());
+        let _fallback = RemoveOnDrop((path.parent() == Some(root)).then(|| path.clone()));
         let incoming = UnixListenerStream::new(tokio::net::UnixListener::bind(&path).unwrap());
         let _server = AbortOnDrop(tokio::spawn(
             tonic::transport::Server::builder()
@@ -185,8 +205,5 @@ pub(super) fn serve<S: Sampler>(
             .unwrap()
             .unwrap();
         assert_eq!(exit, quip_solver_core::ExitCode::Clean);
-        if path.parent() == Some(root) {
-            std::fs::remove_file(&path).unwrap();
-        }
     });
 }

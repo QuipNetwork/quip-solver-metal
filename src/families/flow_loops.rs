@@ -28,9 +28,9 @@ use quip_solver_core::ising_generators::square::{Axis, Boundary};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// Largest F-static link count Metal admits: open side 12.
+/// Largest F-static link count Metal admits: open side 10.
 /// See [`max_links`].
-pub const MAX_LINKS_FLOW_STATIC: usize = 312;
+pub const MAX_LINKS_FLOW_STATIC: usize = 220;
 
 /// Largest adapted-P link count Metal admits: open side 20. See
 /// [`max_links`].
@@ -56,7 +56,10 @@ pub const MAX_LINKS: usize = if MAX_LINKS_FLOW_STATIC < MAX_LINKS_POLARITON {
 ///
 /// | links (open side) | F-static | adapted P |
 /// |---|---|---|
-/// | 312 (12) | 137.6 ms | 20.3 ms |
+/// | 180 (9) | 55.1 ms | |
+/// | 220 (10) | 104.7 ms | 8.9 ms |
+/// | 264 (11) | 159.4 ms | |
+/// | 312 (12) | 137.7 ms | 20.3 ms |
 /// | 420 (14) | 325.8 ms | 33.8 ms |
 /// | 544 (16) | 304.2 ms | 50.3 ms |
 /// | 684 (18) | 510.1 ms | 91.1 ms |
@@ -68,9 +71,8 @@ pub const MAX_LINKS: usize = if MAX_LINKS_FLOW_STATIC < MAX_LINKS_POLARITON {
 /// | 2,112 (32) | 1,484.5 ms | 842.3 ms |
 /// | 4,704 (48) | 3,570.8 ms | 3,220.9 ms |
 ///
-/// Adapted P stops at 840 links (119.2 ms). F-static stops at 312 links
-/// (137.6 ms, 2.9 times under the budget); the next measured size, 420,
-/// takes 325.8 ms.
+/// F-static stops at 220 links: the worst of four runs was 104.7 ms, and
+/// 264 links take 159.4 ms. Adapted P stops at 840 links (119.2 ms).
 #[must_use]
 pub const fn max_links(mode: Mode) -> usize {
     match mode {
@@ -434,13 +436,10 @@ impl FlowProblem {
     }
 
     /// [`Self::run`] with every pass in one command buffer, as the CUDA
-    /// launch runs them. A reference for the per-pass split; production
-    /// calls [`Self::run`].
-    ///
-    /// # Errors
-    /// The errors of [`Self::run`].
-    #[doc(hidden)]
-    pub fn run_single_launch(
+    /// launch runs them. Test builds only: the reference for the per-pass
+    /// split, which a library caller cannot reach.
+    #[cfg(test)]
+    fn run_single_launch(
         &self,
         device: usize,
         starts: &[Vec<i8>],
@@ -559,4 +558,78 @@ pub(crate) fn section(metadata: &[u8], kind: u16) -> Option<&[u8]> {
         rest = next;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{orient, FlowProblem, Outcome};
+    use quip_solver_core::ising_generators::descriptor::Contract;
+    use quip_solver_core::ising_generators::family::BaseTopology;
+    use quip_solver_core::ising_generators::flow::FLOW_V1;
+    use quip_solver_core::ising_generators::instance::Instance;
+    use quip_solver_core::ising_generators::polariton::POLARITON_V1;
+
+    fn instance(contract: &Contract, name: &str, nonce: u8) -> (Vec<u8>, Instance) {
+        use quip_solver_conformance::families::{export_instances, reference_revision};
+        let t = quip_solver_conformance::topology(name).unwrap();
+        let topology = BaseTopology::new(t.nodes, &t.edges).unwrap();
+        let reference = reference_revision(contract.family_id, contract.revision).unwrap();
+        for &params in reference.params {
+            if let Ok(built) = export_instances(contract, params, &topology, &[[nonce; 32]]) {
+                if let Some(i) = built.into_iter().find_map(Result::ok) {
+                    return (params.to_vec(), i);
+                }
+            }
+        }
+        panic!("no instance for {} on {name}", contract.family_id)
+    }
+
+    /// Seeded xorshift starts, one per replica.
+    fn random_starts(replicas: u64, n: usize) -> Vec<Vec<i8>> {
+        (0..replicas)
+            .map(|k| {
+                let mut state = k * 2_654_435_761 + 1;
+                (0..n)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        if state & 1 == 0 {
+                            -1
+                        } else {
+                            1
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn per_pass_command_buffers_match_one_launch() {
+        for contract in [FLOW_V1, POLARITON_V1] {
+            for (topology_name, nonce) in [
+                ("../topologies/routing-small.bin.gz", 1),
+                ("../topologies/polariton-l3-permuted.bin.gz", 0),
+            ] {
+                let (params, i) = instance(&contract, topology_name, nonce);
+                let problem = FlowProblem::from_instance(&contract, &params, &i).unwrap();
+                let n = problem.task().positions().len();
+                let mut starts = random_starts(32, n);
+                let Outcome::Optimal(o) = orient(problem.task(), &mut || false).unwrap() else {
+                    panic!("feasible fixture")
+                };
+                starts.push(problem.task().node_spins(&o.link_spins).unwrap());
+                for passes in [1, 2, 10] {
+                    let split = problem.run(0, &starts, passes).unwrap();
+                    let single = problem.run_single_launch(0, &starts, passes).unwrap();
+                    assert_eq!(single.pass_times.len(), 1);
+                    assert!((1..=passes as usize).contains(&split.pass_times.len()));
+                    assert_eq!(split.spins, single.spins, "{topology_name} {passes}");
+                    assert_eq!(split.scores, single.scores, "{topology_name} {passes}");
+                    assert_eq!(split.energies, single.energies);
+                }
+            }
+        }
+    }
 }
