@@ -2,8 +2,11 @@
 
 Metal Ising miners for the [quip.network](https://gitlab.com/quip.network) v0.3
 mining protocol: simulated annealing (`quip-metal-sa`), multi-spin coded SA
-(`quip-metal-msa`), heat-bath Gibbs (`quip-metal-gibbs`) and the Otsuka
-cluster anneal (`quip-metal-otsuka`), shipped as separate binaries.
+(`quip-metal-msa`), multi-spin coded SA with host descent
+(`quip-metal-msa-descent`), heat-bath Gibbs (`quip-metal-gibbs`), the Otsuka
+cluster anneal (`quip-metal-otsuka`), and the family solvers
+`quip-metal-flow-loops` and `quip-metal-dipolar`, shipped as separate
+binaries. `quip-metal-bench` times the kernels.
 
 **macOS arm64 only (Apple Silicon).** Metal and IOKit exist on no other
 platform, so this crate does not build anywhere else and offers no stub or CPU
@@ -24,6 +27,39 @@ other kernels, and of graphs with other coefficients.
 | `quip-metal-msa` | multi-spin coded simulated annealing (32 replicas per word) |
 | `quip-metal-gibbs` | heat-bath Gibbs |
 | `quip-metal-otsuka` | Otsuka cluster anneal on `quip/twisted-ice-dimer` revision 1 jobs, simulated annealing on every other job |
+| `quip-metal-msa-descent` | `quip-metal-msa` with the ANE off, then the `msa-nat-loop/1` host descent on each job's reads. It rejects coordinator leases |
+| `quip-metal-flow-loops` | constrained loop search for adapted P and F-static revision 1 family jobs |
+| `quip-metal-dipolar` | D-static string and loop search for explicit family instances |
+| `quip-metal-bench` | timing tool, not a miner: `quip-metal-bench run` writes CUDA-schema bench records |
+
+The SA, Gibbs, MSA, MSA descent, and Otsuka binaries take a stall watchdog:
+`--stall-secs-per-sweep` (default 0.0004) and `--stall-floor-secs`. The floor
+is `max(600 s, total sweeps × seconds per sweep)`, or the fixed floor. If no
+batch completes for `max(floor, 4 × longest completion gap)`, the stream
+refuses every held job as `DeviceBusy` and starts again on fresh batches.
+
+`quip-metal-msa --no-ane` runs every job on the Metal GPU, as
+`enable_ane = false` does. The SA, Gibbs, and MSA kernels admit jobs of up
+to 16,777,216 sweeps (`sampler::MAX_SWEEPS`). A job past the
+ANE limit of 65,536 sweeps runs on the GPU.
+
+### Bench (`quip-metal-bench`)
+
+`quip-metal-bench run` writes one JSONL file per `--sweeps` value, with one
+record for each measured repeat. Each record has the GPU time of the load
+(`launch`, from the command-buffer GPU timestamps), the host wall time
+(`model_total_ns`), the best energy and read count of the first model, and
+`concurrent_models`.
+
+- By default the bench anneals one model per nonce at the device's stream
+  width, the load that a miner runs. On an Apple M4 Max the MSA width is 80.
+- `--nonces 1` measures the latency of one model. One model ranks kernel
+  variants differently from a full device. Compare two runs at the same
+  `--nonces`.
+- `--msa-path` forces a multi-spin path: `auto`, `weighted-i32`,
+  `weighted-f32`, `f32`, or `dense`.
+- `--model FILE.qmodel` benches a real model in place of the synthetic
+  circulant graph (`--nodes`, `--degree`, `--precision`).
 
 Each
 [Release](https://gitlab.com/quip.network/quip-solver-metal/-/releases)
@@ -311,16 +347,24 @@ kernel. It computes on-device energies, and the host rescores 1 job in 1,000
 with `energy_milli` to check them. Other models whose coefficients are whole
 milli values run on the weighted MSA kernel, and the host scores every read.
 The weighted kernel holds coefficients in units of their greatest common
-divisor and a local field of at most 268,435,000 of those units. The CSR
-degree must be at most 20. The miner rejects any other model as over capacity
-so the coordinator routes it elsewhere.
+divisor and a local field of at most 268,435,000 of those units. When every
+coupling fits in `int8` units, spilled and dense-row models store their
+couplings as `int8`. The CSR degree must be at most 62. On the bit-sliced
+unit kernel, a model past 6,016 nodes spills its spin words to device memory,
+and the kernel walks a row past 20 neighbors in chunks of 20. A model
+past degree 62 goes to dense-matrix storage. The miner rejects a model that
+fits no storage as over capacity so the coordinator routes it elsewhere.
 
-The sparse weighted kernel selects its acceptance arithmetic from the coloring
-and the read count. It uses float acceptance when the largest color class
-times the logical word count is 4 or less. It uses integer acceptance when
-that product is greater than 4. Float acceptance keeps the integer coefficients
-and compares a 23-bit uniform with the exponential of the energy change.
-The direct Float32 path stores real coefficients and stays separate.
+The weighted kernel selects its acceptance arithmetic from the largest local
+field. It uses float acceptance when twice the largest field, in coefficient
+steps, is below 2^24, so every flip cost is exact in `float`. Otherwise it
+uses integer acceptance. Float acceptance keeps the integer coefficients and
+compares a 23-bit uniform with the exponential of the energy change. Integer
+acceptance compares a 16-bit index into a fixed 65,536-entry `-ln(u)` table
+with a fixed-point beta for each rung. The ladder has no rung cap. Each
+replica's uniform is a hash of its word seed, rung, sweep, spin, and replica.
+A replica's draws do not depend on the thread layout. The direct Float32
+path stores real coefficients and stays separate.
 
 The 2026-09-15 runs used Apple M4 Max with 40 GPU cores and
 `tests/fixtures/advantage2-system1.edges`, the Advantage2 System 1 working

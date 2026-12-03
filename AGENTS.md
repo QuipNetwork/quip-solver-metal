@@ -80,6 +80,12 @@ one state make different moves:
   screen (`msa_screen`). One nonce fills every model slot of a word, and the
   ground-state reads of each 32-lane word must scatter as independent samples.
 
+SA gives each read its own xoshiro128++ stream, seeded by splitmix64 from
+the problem seed and the read index (`sa_read_rng` in `kernels/sa.metal`).
+The same stream draws the node that each sweep leaves out.
+`reads_follow_the_full_seed` in `src/sampler.rs` checks that the first and
+last reads of a problem differ across seeds.
+
 Do not delete, ignore, or loosen these tests. Add a fixed-beta case for each
 new kernel path before it merges.
 

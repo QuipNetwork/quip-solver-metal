@@ -55,9 +55,18 @@ chunks below 400 ms. A compute-only device has no graphics watchdog, so
 the CUDA miner runs a whole model in one launch.
 
 Consequence: the multi-spin kernel persists its spin words and per-thread RNG
-state every chunk and reloads them when `beta_start > 0`. Chunk boundaries
-fall on rung boundaries, so a chunked anneal is bit-identical to an unchunked
-one. `chunk_plan` needs a word-update rate for this kernel.
+state every chunk and reloads them when `beta_start > 0`. Whether a chunk holds
+whole rungs, a window of sweeps inside one rung, or parts of one sweep, the
+chunked anneal is bit-identical to an unchunked one. `chunk_plan` needs a
+word-update rate for this kernel.
+
+A sweep that would take longer than `ONE_PART_MAX_MS` (400 ms) splits into
+parts. Dense multi-spin and dense Gibbs run one colour class per part. Dense
+SA and global SA run node blocks of `ceil(nodes / parts)`. `chunk_plan` packs
+consecutive parts of one sweep into each chunk up to the 500 ms budget. The
+kernels write samples and energies only on the last part of the last sweep.
+Every other build keeps whole sweeps, and admission refuses a model whose one
+sweep exceeds 400 ms on such a build.
 
 ### Problem-to-hardware mapping
 
@@ -108,8 +117,12 @@ is unchanged.
 ### Random numbers
 
 CUDA SA uses xorshift32 per thread. CUDA Gibbs and the multi-spin kernel use
-splitmix64 seeding with xorshift64 streams. Metal SA uses xorshift32 and
-Metal Gibbs uses xoshiro128** seeded by splitmix32, both persisted per chunk.
+splitmix64 seeding with xorshift64 streams. Metal SA gives each read its own
+xoshiro128++ stream, seeded by splitmix64 from the key
+`(base_seed << 32) | read` (`sa_read_rng`). Metal Gibbs uses xoshiro128**
+seeded by splitmix32. Both persist their four state words per chunk. The SA
+state buffer holds five 32-bit planes per read, 20 bytes: four state words
+and the node that the current sweep leaves out.
 
 Consequence: the Metal multi-spin kernel uses xoshiro128** per thread, four
 `uint` in the layout `persistent_rng` already stores for Gibbs. The initial
@@ -127,8 +140,11 @@ temperature (QUI-1980). Every sweep but the last of an anneal therefore leaves
 one node out, chosen afresh each sweep. The last sweep visits every node. A
 model of one node leaves none out. `quip-solver-cpu` applies the same rule.
 
-- `kernels/sa.metal` draws the node from the thread's xorshift32 stream, one
-  draw per sweep.
+- `kernels/sa.metal` and `kernels/sa_dense.metal` draw the node from the
+  read's xoshiro128++ stream, one draw per sweep. Global SA splits a sweep
+  into node blocks and draws on part 0. It keeps the node in the fifth RNG
+  plane (`SA_SIT_OUT_PLANE`) for the later parts. The stream advances once
+  per sweep.
 - `kernels/msa.metal` takes it per replica word from a hash of the word's
   seed and the sweep's position within the anneal, so every thread of the
   threadgroup agrees and no RNG stream moves. A slot step carries the bounds
@@ -139,7 +155,7 @@ model of one node leaves none out. `quip-solver-cpu` applies the same rule.
 `tests/zero_field_annealing.rs` runs a 16-spin zero-field ring and a
 zero-field Max-Cut lattice through `--solve` on `quip-metal-sa` and
 `quip-metal-msa`. `kernels/msa64.metal` is an experiment that no binary
-loads; it does not have the rule.
+loads. It does not have the rule.
 
 ### Acceptance cutoffs
 
@@ -151,6 +167,25 @@ both with `float` `exp` and stores each as a 32-bit cutoff
 `floor(q * 2^32)`. CUDA uses 64-bit cutoffs. A probability below `2^-32`
 rounds to a cutoff of 0 and never succeeds. A `float` mantissa carries 24 bits,
 adequate for a cutoff.
+
+The wide kernels (weighted multi-spin, wide SA, and wide Gibbs) bind one
+fixed table of 65,536 entries (`NEGLOG_LEN`) in 32.32 fixed point:
+`-ln(u_k)` for Metropolis or `logit(u_k)` for heat-bath, at the midpoints
+`u_k = (k + 0.5) / 65,536`. After the table come two `i64` values for each
+rung: `beta_fixed` and `cut`. Each problem of a batch has its own ladder. A
+rung adds 16 bytes to the acceptance buffer and 4 bytes to the beta
+schedule. The rung count has no fixed cap. The earlier design stored a
+2,048-entry threshold row for each rung and refused jobs past 8,192 rungs.
+
+The weighted lanes hash their draws: each replica's uniform is
+`lane_hash(base, replica)`, where `base` mixes the word seed, the rung, the
+sweep, and the spin. The I32 lane takes the high 16 bits as a table index.
+It accepts a flat move when that index is below 61,440 (`MSA_ZERO_ACCEPT`).
+The F32 lane compares a 23-bit uniform with `exp(-beta * de)` and accepts a
+flat move below 0.9375. A replica's draw does not depend on the thread
+layout, the colour-class size, or the chunking. The weighted path picks F32
+when twice the largest local field, in coefficient steps, is below 2^24
+(`capacity::msa_weighted_lane`).
 
 ### Kernel compilation
 
@@ -227,11 +262,14 @@ and returns each job's credit after its committed chunk finishes.
   state, `num_streams * 256 * 16` bytes of RNG.
 - **Validation.** `MSA_MAX_NODES = 6016` (compile-time asserted against the
   32 KB cap) is the threadgroup limit, not a refusal. A model with more
-  nodes spills its spin words past threadgroup memory. The weighted lanes
-  (milli and Float32) walk each row in chunks of 20 neighbours, up to 62
-  neighbours (`MSA_SPARSE_MAX_DEG`). The unit kernel admits 20. A denser
-  complete model goes to dense storage. A model that fits no tier returns
-  `TooLarge`, so the coordinator routes the job elsewhere. On the
+  nodes spills its spin words past threadgroup memory. The unit kernel
+  (`msa_unit_spill` past the cap) and the weighted lanes (milli and Float32)
+  walk each row in chunks of 20 neighbours, up to 62 neighbours
+  (`MSA_SPARSE_MAX_DEG`). A unit model stays on the bit-sliced kernel at any
+  node count up to degree 62. Spilled and dense-row weighted models store
+  `int8` couplings when every coupling fits. A denser model goes to dense
+  storage. A model that fits no tier returns `TooLarge`, so the coordinator
+  routes the job elsewhere. On the
   threadgroup tier, `N * 4 + static <= max_threadgroup_memory_length` on
   the opened device.
 - **Chunk rate.** `MSA_OCCUPANCY_CURVE` records word-updates/s at each
@@ -276,8 +314,8 @@ and returns each job's credit after its committed chunk finishes.
   valid proofs per second on 60 regenerated qblocks and moved the envelope
   to 64 reads at 14336 sweeps: 1.67 times the valid proofs per second of
   the first envelope, with the chance per job flat from 14336 to 16384.
-  The envelope chunks peaked at 258 ms. `MAX_SWEEPS = 65536` still bounds
-  every accepted job.
+  The envelope chunks peaked at 258 ms. `MAX_SWEEPS = 16,777,216` bounds
+  every accepted job. The ANE path keeps its own cap of 65,536 sweeps.
 - **Binary.** `quip-metal-msa`, same CLI as `quip-metal-sa`.
 
 ### Precondition on inputs
