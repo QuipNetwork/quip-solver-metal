@@ -3441,15 +3441,16 @@ fn encode_batch_storage(
     } else {
         (device.pipeline(sparse_id)?, i8_scale)
     };
-    // The sparse pipeline's thread limit. The dense-matrix multi-spin and
-    // Gibbs kernels keep its RNG streams, so they take its width. A
-    // dense-matrix SA batch never reads it and does not compile it.
-    let sparse_threads = if matrix && kernel == Kernel::Sa {
-        0
-    } else {
+    // The sparse pipeline's thread limit, read by the multi-spin width and by
+    // the dense-matrix Gibbs kernel that is not wide (both keep the sparse RNG
+    // streams). Every other batch never reads it, so a dense-matrix SA or
+    // wide Gibbs batch does not compile the sparse pipeline.
+    let sparse_threads = if kernel == Kernel::Msa || (kernel == Kernel::Gibbs && matrix && !wide) {
         device
             .pipeline(sparse_id)?
             .max_total_threads_per_threadgroup() as usize
+    } else {
+        0
     };
 
     // Dispatch geometry is constant across a batch's chunks, and must be: the

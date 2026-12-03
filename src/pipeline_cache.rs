@@ -132,6 +132,11 @@ impl PipelineCache {
     /// archive goes to a temporary file renamed over the old one, so a
     /// concurrent reader sees a whole archive. A failed save keeps the
     /// archive dirty for the next save.
+    ///
+    /// Two processes that save the same file are last-writer-wins: the
+    /// later rename drops the other process's additions. That is acceptable
+    /// for a cache, because a lost pipeline costs one recompile on the next
+    /// run, which adds it again.
     pub(crate) fn save(&self) {
         let mut archive = self.lock();
         if !archive.dirty {
