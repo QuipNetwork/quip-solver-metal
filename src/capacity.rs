@@ -361,6 +361,32 @@ pub fn flow_loop_footprint(links: usize, vertices: usize, cycles: usize) -> Foot
     }
 }
 
+/// Device bytes for independent dipolar string searches, as the CUDA
+/// `dipolar_footprint`. `shared_bytes` counts the fields and the dense matrix
+/// (`i64`) and the topology (`i32`). `per_instance_bytes` counts one replica's
+/// start, best, and terminal spins, two `i64` scores, the `i32` search flag,
+/// and per proposal one raw state, one `i64` score, 24 `i32` move links, and
+/// the `i32` length and decision. The CUDA pool allowance does not apply on
+/// Metal. The caller passes the replica count and `batches = 1` to
+/// [`Footprint::total`]. Products saturate so an oversized launch cannot wrap
+/// into admission.
+#[must_use]
+pub fn dipolar_footprint(nodes: usize, proposals: usize) -> Footprint {
+    let n = nodes;
+    Footprint {
+        storage: Storage::Dense,
+        per_instance_bytes: n
+            .saturating_mul(3)
+            .saturating_add(20)
+            .saturating_add(proposals.max(1).saturating_mul(n.saturating_add(112))),
+        shared_bytes: n
+            .saturating_mul(n)
+            .saturating_add(n)
+            .saturating_mul(8)
+            .saturating_add(n.saturating_mul(4).saturating_add(16).saturating_mul(4)),
+    }
+}
+
 /// Why a model does not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CapacityError {

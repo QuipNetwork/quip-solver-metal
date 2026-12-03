@@ -1,6 +1,6 @@
 //! Metal Ising samplers.
 //!
-//! Six binaries share this library:
+//! Seven binaries share this library:
 //! - `quip-metal-sa` — Metropolis simulated annealing on one Apple GPU
 //! - `quip-metal-msa` — multi-spin annealing on selected Metal and ANE engines
 //! - `quip-metal-gibbs` — single-site heat-bath Gibbs on one Apple GPU
@@ -10,6 +10,8 @@
 //!   the `msa-nat-loop/1` host descent ([`descent`])
 //! - `quip-metal-flow-loops` — constrained loop search for the flow and
 //!   polariton families ([`families::flow_loops`])
+//! - `quip-metal-dipolar` — string and loop search for the defects-static
+//!   family ([`families::dipolar`])
 //!
 //! Kernels take **explicit per-job** CSR buffers from the host (no kernel-side
 //! nonce economy / rotating slots). Solution energies are always scored with
