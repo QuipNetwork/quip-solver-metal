@@ -557,6 +557,15 @@ mod tests {
                 energy_milli(&read.spins, &ring.h, &ring.j, &ring.edges)
             );
         }
+        let f32_ground = f32_run
+            .reads
+            .iter()
+            .filter(|read| read.energy_milli == -3_000)
+            .count();
+        assert!(
+            f32_ground >= 48,
+            "F32: {f32_ground}/64 reads at -3000 milli"
+        );
         let n = 64;
         let edges: Vec<(usize, usize)> = (0..n).map(|v| (v, (v + 1) % n)).collect();
         // Include a 0.127 coupler so gcd is 1 milli (plain `msa_weighted` path).
@@ -598,5 +607,15 @@ mod tests {
             .max(1);
         let want = reference_msa(&graph, &p, group);
         assert_eq!(got, want);
+        let f32_forced = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, force_f32)
+            .expect("16384-rung weighted F32 MSA must succeed");
+        assert_eq!(f32_forced.pipeline, "msa_weighted_f32");
+        assert_eq!(f32_forced.reads.len(), 32);
+        for read in &f32_forced.reads {
+            assert_eq!(
+                read.energy_milli,
+                energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
+            );
+        }
     }
 }

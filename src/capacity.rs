@@ -659,10 +659,11 @@ fn beta_buffer_bytes(slots: usize, rungs: usize) -> Option<usize> {
 }
 
 /// Device bytes of `slots` ladders of `rungs` rungs each: the beta buffer,
-/// and on the wide tier the acceptance buffer. `None` on overflow.
-pub(crate) fn ladder_bytes(slots: usize, rungs: usize, wide: bool) -> Option<usize> {
+/// and, when the selected pipeline binds it, the wide acceptance buffer.
+/// `None` on overflow.
+pub(crate) fn ladder_bytes(slots: usize, rungs: usize, accept_table: bool) -> Option<usize> {
     let beta = beta_buffer_bytes(slots, rungs)?;
-    if wide {
+    if accept_table {
         beta.checked_add(wide_accept_bytes(slots, rungs)?)
     } else {
         Some(beta)
@@ -672,29 +673,35 @@ pub(crate) fn ladder_bytes(slots: usize, rungs: usize, wide: bool) -> Option<usi
 /// Host bytes that building `slots` ladders of `rungs` rungs holds at once:
 /// the uploaded ladders and table of [`ladder_bytes`], and the `f64` ladder
 /// and its `f32` copy of the one problem under construction.
-pub(crate) fn ladder_staging_bytes(slots: usize, rungs: usize, wide: bool) -> Option<usize> {
-    ladder_bytes(slots, rungs, wide)?.checked_add(rungs.checked_mul(8 + 4)?)
+pub(crate) fn ladder_staging_bytes(
+    slots: usize,
+    rungs: usize,
+    accept_table: bool,
+) -> Option<usize> {
+    ladder_bytes(slots, rungs, accept_table)?.checked_add(rungs.checked_mul(8 + 4)?)
 }
 
 /// Refuse `slots` ladders of `rungs` rungs, before any ladder is built,
 /// when their host staging passes `budget_bytes` or one of their two device
-/// buffers passes `max_buffer_bytes`.
+/// buffers passes `max_buffer_bytes`. `accept_table` is whether the selected
+/// pipeline binds the wide acceptance buffer. Every wide pipeline does
+/// except the weighted multi-spin [`MsaLane::F32`] builds.
 ///
 /// # Errors
 ///
 /// - [`CapacityError::Memory`] with the staging bytes, saturated on
 ///   overflow.
 /// - [`CapacityError::Buffer`] with the larger buffer: the beta buffer, or
-///   on the wide tier the table and every rung pair in one buffer.
+///   with `accept_table` the table and every rung pair in one buffer.
 pub(crate) fn check_ladders(
     slots: usize,
     rungs: usize,
-    wide: bool,
+    accept_table: bool,
     budget_bytes: usize,
     max_buffer_bytes: usize,
 ) -> Result<(), CapacityError> {
     // An overflowing count passes every budget.
-    match ladder_staging_bytes(slots, rungs, wide) {
+    match ladder_staging_bytes(slots, rungs, accept_table) {
         Some(needed) if needed <= budget_bytes => {}
         needed => {
             return Err(CapacityError::Memory {
@@ -705,7 +712,7 @@ pub(crate) fn check_ladders(
     }
     // Staging covers both buffers, so neither overflows here.
     let beta = beta_buffer_bytes(slots, rungs).unwrap_or(usize::MAX);
-    let accept = if wide {
+    let accept = if accept_table {
         wide_accept_bytes(slots, rungs).unwrap_or(usize::MAX)
     } else {
         0
@@ -1483,6 +1490,31 @@ mod tests {
         );
         assert_eq!(check_ladders(2, 64, false, roomy, 512), Ok(()));
         assert!(check_ladders(2, 64, false, roomy, 511).is_err());
+        // A weighted multi-spin F32 batch binds no acceptance buffer. Its
+        // ladder fits the staging budget and buffer limit that refuse the
+        // I32 table one byte short.
+        let f32_staging = 512 + 64 * 12;
+        for (budget, max_buffer, i32_err) in [
+            (
+                f32_staging,
+                roomy,
+                CapacityError::Memory {
+                    needed: 526_848 + 64 * 12,
+                    usable: f32_staging,
+                },
+            ),
+            (
+                roomy,
+                526_335,
+                CapacityError::Buffer {
+                    needed: 526_336,
+                    max: 526_335,
+                },
+            ),
+        ] {
+            assert_eq!(check_ladders(2, 64, false, budget, max_buffer), Ok(()));
+            assert_eq!(check_ladders(2, 64, true, budget, max_buffer), Err(i32_err));
+        }
         // The footprint's largest buffer is that one acceptance buffer for
         // two models of one node, whose other buffers are smaller.
         let tiny = ModelShape {

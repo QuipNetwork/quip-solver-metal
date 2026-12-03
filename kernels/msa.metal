@@ -800,6 +800,15 @@ inline float lane_uniform_23(uint h) {
 
 // `beta` is the schedule value, already scaled by scale_milli/1000. `de` is
 // the uphill cost in coefficient steps.
+//
+// Rounding boundary: the integer field sum is exact, but float(de) is exact
+// only up to 2^24. The admitted fields reach WIDE_MAX_FIELD (268,435,000),
+// so 2*g can round to a float spacing of up to 64 steps, and precise::exp
+// rounds again. Where u lies within that error of the exact probability, an
+// uphill decision can differ from exact arithmetic. Example: g = 16,777,231
+// at beta 2^-25 rounds 2*g to 33,554,464, and midpoint index 3,085,993
+// (u = 0.36787909) then rejects where the exact cost accepts. CUDA casts
+// the same way. The admitted field range stays as it is.
 inline bool weighted_f32_accept(int de, float beta, uint h) {
     float u = lane_uniform_23(h);
     if (de < 0) {

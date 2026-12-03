@@ -3527,9 +3527,37 @@ fn encode_batch_storage(
     let staging_budget =
         usize::try_from(device.device.recommended_max_working_set_size()).unwrap_or(usize::MAX);
     let max_buffer = usize::try_from(device.device.max_buffer_length()).unwrap_or(usize::MAX);
-    crate::capacity::check_ladders(num_problems, rungs, wide, staging_budget, max_buffer).map_err(
-        |e| SampleError::TooLarge(format!("{num_problems} ladders of {rungs} rungs: {e}")),
-    )?;
+    let four_color = kernel == Kernel::Msa && msa_four_color();
+    // Sparse weighted MSA only. The cached topology's colour classes and the
+    // requested read count fix the lane for the whole dispatch. A matrix
+    // batch stays on the integer table. An explicit override wins over the
+    // class-size rule. The CSR upload below reuses this topology.
+    let weighted_topology = if kernel == Kernel::Msa && wide && !matrix {
+        Some(
+            device
+                .topology_cache
+                .get_or_build(device, first, four_color)?,
+        )
+    } else {
+        None
+    };
+    let weighted_lane = match &weighted_topology {
+        Some(cached) => tuning.msa_weighted_lane.unwrap_or_else(|| {
+            crate::capacity::msa_weighted_lane(&cached.topo.colors.counts, params.num_reads.max(1))
+        }),
+        None => MsaLane::I32,
+    };
+    let weighted_f32 = weighted_lane == MsaLane::F32;
+    // Every wide pipeline binds the acceptance table except weighted F32.
+    let accept_table = wide && !weighted_f32;
+    crate::capacity::check_ladders(
+        num_problems,
+        rungs,
+        accept_table,
+        staging_budget,
+        max_buffer,
+    )
+    .map_err(|e| SampleError::TooLarge(format!("{num_problems} ladders of {rungs} rungs: {e}")))?;
     let mut beta = Vec::with_capacity(num_problems * rungs);
     for (graph, &(_, own)) in graphs.iter().zip(problems) {
         let (ladder, _) = build_beta_schedule(
@@ -3548,20 +3576,6 @@ fn encode_batch_storage(
     let seeds: Vec<u32> = problems.iter().map(|(_, p)| kernel_seed(p.seed)).collect();
     let num_betas = i32::try_from(rungs)
         .map_err(|_| SampleError::TooLarge(format!("{rungs} rungs exceed the kernel's index")))?;
-    // Sparse weighted MSA only. The colouring and the requested read count
-    // fix the lane for the whole dispatch. A matrix batch stays on the
-    // integer table. An explicit override wins over the class-size rule.
-    let weighted_lane = if kernel == Kernel::Msa && wide && !matrix {
-        tuning.msa_weighted_lane.unwrap_or_else(|| {
-            let counts = SelfFeedingTopology::colors_only(first, msa_four_color())
-                .colors
-                .counts;
-            crate::capacity::msa_weighted_lane(&counts, params.num_reads.max(1))
-        })
-    } else {
-        MsaLane::I32
-    };
-    let weighted_f32 = weighted_lane == MsaLane::F32;
     // Float acceptance compares `exp(-beta * de)` with `de` in coefficient
     // steps, so the uploaded beta carries `scale_milli / 1000`. The physical
     // ladder still built the schedule above. Scale 1000 leaves it unchanged.
@@ -3571,7 +3585,7 @@ fn encode_batch_storage(
             *value = (f64::from(*value) * scale) as f32;
         }
     }
-    let wide_accept = if wide && !weighted_f32 {
+    let wide_accept = if accept_table {
         let (index, rule) = match kernel {
             Kernel::Sa => (22, crate::wide_tables::AcceptRule::Metropolis),
             Kernel::Gibbs => (25, crate::wide_tables::AcceptRule::HeatBath),
@@ -3781,7 +3795,6 @@ fn encode_batch_storage(
             )));
         }
     }
-    let four_color = kernel == Kernel::Msa && msa_four_color();
     let (cached, inputs) = if matrix {
         let cached = if kernel == Kernel::Sa {
             device.topology_cache.get_or_build_bare(device, first)?
@@ -3808,9 +3821,12 @@ fn encode_batch_storage(
         let inputs = upload_dense_inputs(device, graphs, n, kind)?;
         (cached, inputs)
     } else {
-        let cached = device
-            .topology_cache
-            .get_or_build(device, first, four_color)?;
+        let cached = match weighted_topology {
+            Some(cached) => cached,
+            None => device
+                .topology_cache
+                .get_or_build(device, first, four_color)?,
+        };
         let inputs = upload_inputs(device, &cached, graphs, kernel, rep, wide_unit, i8_scale)?;
         (cached, inputs)
     };

@@ -520,7 +520,10 @@ fn the_dense_path_matches_the_sparse_path() {
 /// lie within six standard deviations and the pooled count of seeds 0-7
 /// within four. Replicas that share a draw move as one once their states
 /// match, which pushes a seed's count toward 0 or all of its reads. Sparse
-/// SA and the direct Float32 MSA lane are the controls.
+/// SA and the direct Float32 MSA lane are the controls. The weighted rows
+/// force each acceptance lane and name the pipeline that must run: short
+/// rows on both lanes, then F32 with a non-unit kernel scale, a long row,
+/// and spilled spin words.
 #[test]
 fn dense_and_sparse_unit_agree_in_distribution() {
     let dev = MetalDevice::open(0).unwrap();
@@ -557,16 +560,61 @@ fn dense_and_sparse_unit_agree_in_distribution() {
         vec![1.0; 4],
         vec![(0, 1), (1, 2), (2, 3), (3, 0)],
     );
+    // Every coefficient times 0.25 at beta 2.0 keeps the distribution, so
+    // the weighted F32 lane must scale beta by the kernel unit (250 milli).
+    let scaled = IsingGraph::new(
+        ring.h.iter().map(|v| v * 0.25).collect(),
+        ring.j.iter().map(|v| v * 0.25).collect(),
+        ring.edges.to_vec(),
+    );
+    // The ring plus 20 free spins on zero couplers to node 0. Node 0's row of
+    // 22 passes one 20-neighbour chunk, so the weighted lane takes its
+    // long-row build. A zero coupler adds no energy, so the ring keeps its
+    // distribution.
+    let mut hub_edges = ring.edges.to_vec();
+    hub_edges.extend((4..24).map(|v| (0, v)));
+    let mut hub_h = ring.h.to_vec();
+    hub_h.resize(24, 0.0);
+    let mut hub_j = ring.j.to_vec();
+    hub_j.resize(24, 0.0);
+    let hub = IsingGraph::new(hub_h, hub_j, hub_edges);
     let float = Tuning {
         msa_float_lane: true,
         ..csr
     };
-    for (label, kernel, tuning, storage, reads, per_seed, pooled) in [
+    // The four-spin ring's colour classes would select integer acceptance.
+    // Each weighted override forces one lane and keeps integer coefficients.
+    let weighted = |lane| Tuning {
+        msa_weighted_lane: Some(lane),
+        ..csr
+    };
+    // A threadgroup cap of 2 keeps half the ring's words in the spill buffer.
+    let spilled = Tuning {
+        shared_spins_cap: Some(2),
+        ..weighted(MsaLane::F32)
+    };
+    for (
+        label,
+        kernel,
+        tuning,
+        graph,
+        beta,
+        ground_milli,
+        storage,
+        pipeline,
+        reads,
+        per_seed,
+        pooled,
+    ) in [
         (
             "sparse MSA",
             Kernel::Msa,
             csr,
+            &ring,
+            0.5,
+            -5_000,
             Storage::Threadgroup,
+            None,
             1_024,
             315..=503,
             3_095..=3_449,
@@ -575,7 +623,11 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             "matrix MSA",
             Kernel::Msa,
             dense(Tuning::default()),
+            &ring,
+            0.5,
+            -5_000,
             Storage::Dense,
+            None,
             256,
             56..=149,
             730..=906,
@@ -584,7 +636,11 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             "sparse SA",
             Kernel::Sa,
             csr,
+            &ring,
+            0.5,
+            -5_000,
             Storage::Threadgroup,
+            None,
             256,
             56..=149,
             730..=906,
@@ -593,7 +649,76 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             "Float32 MSA",
             Kernel::Msa,
             float,
+            &ring,
+            0.5,
+            -5_000,
             Storage::Threadgroup,
+            None,
+            256,
+            56..=149,
+            730..=906,
+        ),
+        (
+            "weighted I32",
+            Kernel::Msa,
+            weighted(MsaLane::I32),
+            &ring,
+            0.5,
+            -5_000,
+            Storage::Threadgroup,
+            Some("msa_weighted_i8"),
+            256,
+            56..=149,
+            730..=906,
+        ),
+        (
+            "weighted F32",
+            Kernel::Msa,
+            weighted(MsaLane::F32),
+            &ring,
+            0.5,
+            -5_000,
+            Storage::Threadgroup,
+            Some("msa_weighted_i8_f32"),
+            256,
+            56..=149,
+            730..=906,
+        ),
+        (
+            "weighted F32, coefficients x0.25",
+            Kernel::Msa,
+            weighted(MsaLane::F32),
+            &scaled,
+            2.0,
+            -1_250,
+            Storage::Threadgroup,
+            Some("msa_weighted_i8_f32"),
+            256,
+            56..=149,
+            730..=906,
+        ),
+        (
+            "weighted F32 long row",
+            Kernel::Msa,
+            weighted(MsaLane::F32),
+            &hub,
+            0.5,
+            -5_000,
+            Storage::Threadgroup,
+            Some("msa_weighted_i8_dense_f32"),
+            256,
+            56..=149,
+            730..=906,
+        ),
+        (
+            "weighted F32 spill",
+            Kernel::Msa,
+            spilled,
+            &ring,
+            0.5,
+            -5_000,
+            Storage::Spill,
+            Some("msa_weighted_i8_spill_f32"),
             256,
             56..=149,
             730..=906,
@@ -606,20 +731,23 @@ fn dense_and_sparse_unit_agree_in_distribution() {
                 num_reads: reads,
                 num_sweeps: 256,
                 sweeps_per_beta: 4,
-                beta_range: Some((0.5, 0.5)),
+                beta_range: Some((beta, beta)),
                 seed,
                 ..SampleParams::default()
             };
-            let out = sample_ising_tuned(&dev, &ring, &p, kernel, tuning).expect("ring samples");
+            let out = sample_ising_tuned(&dev, graph, &p, kernel, tuning).expect("ring samples");
             assert_eq!(out.storage, storage, "{label}");
+            if let Some(pipeline) = pipeline {
+                assert_eq!(out.pipeline, pipeline, "{label}");
+            }
             assert_eq!(out.reads.len(), reads, "{label}");
             let ground = out
                 .reads
                 .iter()
                 .filter(|read| {
-                    let host = energy_milli(&read.spins, &ring.h, &ring.j, &ring.edges);
+                    let host = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
                     assert_eq!(read.energy_milli, host, "{label} seed {seed}");
-                    host == -5_000
+                    host == ground_milli
                 })
                 .count();
             counts.push(ground);
@@ -632,64 +760,6 @@ fn dense_and_sparse_unit_agree_in_distribution() {
         assert!(
             pooled.contains(&total),
             "{label}: {total} pooled ground reads outside {pooled:?}"
-        );
-    }
-
-    // The four-spin ring's colour classes would select integer acceptance.
-    // Each override forces one weighted pipeline and keeps integer coefficients.
-    for (label, tuning, pipeline) in [
-        (
-            "weighted I32",
-            Tuning {
-                msa_weighted_lane: Some(MsaLane::I32),
-                ..csr
-            },
-            "msa_weighted_i8",
-        ),
-        (
-            "weighted F32",
-            Tuning {
-                msa_weighted_lane: Some(MsaLane::F32),
-                ..csr
-            },
-            "msa_weighted_i8_f32",
-        ),
-    ] {
-        let mut total = 0;
-        let mut counts = Vec::new();
-        for seed in 0..8 {
-            let p = SampleParams {
-                num_reads: 256,
-                num_sweeps: 256,
-                sweeps_per_beta: 4,
-                beta_range: Some((0.5, 0.5)),
-                seed,
-                ..SampleParams::default()
-            };
-            let out =
-                sample_ising_tuned(&dev, &ring, &p, Kernel::Msa, tuning).expect("ring samples");
-            assert_eq!(out.storage, Storage::Threadgroup, "{label}");
-            assert_eq!(out.pipeline, pipeline, "{label}");
-            assert_eq!(out.reads.len(), 256, "{label}");
-            let ground = out
-                .reads
-                .iter()
-                .filter(|read| {
-                    let host = energy_milli(&read.spins, &ring.h, &ring.j, &ring.edges);
-                    assert_eq!(read.energy_milli, host, "{label} seed {seed}");
-                    host == -5_000
-                })
-                .count();
-            counts.push(ground);
-            total += ground;
-        }
-        assert!(
-            counts.iter().all(|count| (56..=149).contains(count)),
-            "{label}: ground reads per seed {counts:?} outside 56..=149"
-        );
-        assert!(
-            (730..=906).contains(&total),
-            "{label}: {total} pooled ground reads outside 730..=906"
         );
     }
 }
