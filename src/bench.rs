@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 QUIP Protocol Contributors
 
-//! `quip-metal-bench run`: isolated single-model timing over a sweep grid.
+//! `quip-metal-bench run`: Metal timing over a sweep grid.
 //!
 //! A port of the `run` action of CUDA's `bench` subcommand. Each grid cell
-//! runs one model through [`sample_ising_tuned`] `warmup + repeats` times and
+//! runs `--nonces` copies of one model at once through [`sample_load_tuned`]
+//! `warmup + repeats` times, by default the device's stream width, and
 //! writes one JSON line per measured repeat to
 //! `<out>/<backend>_n<nodes>_s<sweeps>.jsonl`. The lines use CUDA's bench
 //! record schema, so one reader takes the output of both backends. The device
-//! `launch` part is the GPU time of every command buffer of the anneal, from
+//! `launch` part is the time the GPU ran any command buffer of the load, from
 //! the `GPUStartTime` and `GPUEndTime` timestamps.
 
 use crate::capacity::MsaLane;
 use crate::metal_device::MetalDevice;
-use crate::sampler::{kernel_max_reads, sample_ising_tuned, Kernel, Tuning};
+use crate::sampler::{kernel_max_reads, sample_load_tuned, Kernel, Tuning};
 use crate::{IsingGraph, SampleParams};
 use clap::{Args, Subcommand, ValueEnum};
 use quip_solver_core::ising_generators::rng::ChaCha8Rng;
@@ -143,6 +144,12 @@ pub struct RunArgs {
     /// msa only: hold at most this many spin words in threadgroup memory.
     #[arg(long)]
     pub msa_shared_spins: Option<usize>,
+    /// Models annealed at once, one per nonce, at most the device's stream
+    /// width. The default is the stream width: a full device, the load a
+    /// miner runs. One model measures latency, and it ranks kernel variants
+    /// differently from a full device.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub nonces: Option<u64>,
     /// Measured repeats per grid cell.
     #[arg(long, default_value_t = 5)]
     pub repeats: u64,
@@ -189,6 +196,8 @@ pub enum Scope {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Source {
+    /// A setting of the run, as CUDA records its host spans and settings.
+    Tracing,
     /// Derived from a count and another measurement.
     CounterDerived,
     /// Device timestamps around the work, CUDA's `cuda-event`. On Metal these
@@ -258,7 +267,7 @@ impl Metric {
     }
 }
 
-/// One measured repeat of one model at one grid cell (CUDA's `BenchRecord`).
+/// One measured repeat of one grid cell (CUDA's `BenchRecord`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BenchRecord {
     /// Backend name, such as `metal-msa`.
@@ -459,8 +468,8 @@ fn load_model(args: &RunArgs) -> Result<BenchModel, BenchError> {
 }
 
 /// Fold one measured repeat into a record. The GPU time seeds both the
-/// device `launch` part (one per command buffer) and the device `sweep` part
-/// (`count = S_total`).
+/// device `launch` part (one per command buffer of the load) and the device
+/// `sweep` part (`count = S_total`).
 fn assemble_record(
     backend: &str,
     device: &str,
@@ -535,23 +544,43 @@ fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
     std::fs::create_dir_all(&args.out).map_err(|e| BenchError::Io(e.to_string()))?;
     let device = MetalDevice::open(args.device).map_err(|e| BenchError::Device(e.to_string()))?;
     let device_name = device.device.name().to_owned();
-    let tuning = args
-        .msa_path
-        .unwrap_or(MsaPath::Auto)
-        .tuning(args.msa_shared_spins);
+    let width = crate::streaming::stream_width(&device, kernel);
+    let nonces = args
+        .nonces
+        .map_or(width, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    if nonces > width {
+        return Err(BenchError::Args(format!(
+            "--nonces {nonces} exceeds the device's stream width of {width}"
+        )));
+    }
+    let load = Load {
+        tuning: args
+            .msa_path
+            .unwrap_or(MsaPath::Auto)
+            .tuning(args.msa_shared_spins),
+        nonces,
+    };
     sweeps
         .iter()
-        .map(|&num_sweeps| run_cell(&device, &device_name, args, tuning, &model, num_sweeps))
+        .map(|&num_sweeps| run_cell(&device, &device_name, args, load, &model, num_sweeps))
         .collect()
 }
 
-/// Warm up, then measure `args.repeats` runs of `model` at `num_sweeps`,
+/// How a cell runs its model: the batch kernels' tuning and the copies
+/// annealed at once.
+#[derive(Clone, Copy)]
+struct Load {
+    tuning: Tuning,
+    nonces: usize,
+}
+
+/// Warm up, then measure `args.repeats` loads of `model` at `num_sweeps`,
 /// writing one JSON line per measured repeat.
 fn run_cell(
     device: &MetalDevice,
     device_name: &str,
     args: &RunArgs,
-    tuning: Tuning,
+    load: Load,
     model: &BenchModel,
     num_sweeps: u64,
 ) -> Result<PathBuf, BenchError> {
@@ -587,8 +616,15 @@ fn run_cell(
         .map_err(io)?;
     for i in 0..(args.warmup + args.repeats) {
         let start = Instant::now();
-        let run = sample_ising_tuned(device, graph, &params, args.kernel.kernel(), tuning)
-            .map_err(|e| BenchError::Device(e.to_string()))?;
+        let run = sample_load_tuned(
+            device,
+            graph,
+            &params,
+            args.kernel.kernel(),
+            load.tuning,
+            load.nonces,
+        )
+        .map_err(|e| BenchError::Device(e.to_string()))?;
         let model_total_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if i < args.warmup {
             continue;
@@ -598,7 +634,8 @@ fn run_cell(
             storage = ?run.storage,
             layout = ?run.weighted_layout,
             num_sweeps,
-            gpu_us = run.gpu_time_us,
+            nonces = load.nonces,
+            gpu_us = run.gpu_busy_us,
             "bench repeat"
         );
         let mut record = assemble_record(
@@ -606,8 +643,8 @@ fn run_cell(
             device_name,
             model,
             &cfg,
-            run.gpu_time_us.saturating_mul(1000),
-            u64::try_from(run.plan.len()).unwrap_or(u64::MAX),
+            run.gpu_busy_us.saturating_mul(1000),
+            u64::try_from(run.command_buffers).unwrap_or(u64::MAX),
             model_total_ns,
         );
         #[expect(
@@ -628,6 +665,12 @@ fn run_cell(
                 run.reads.len() as f64,
                 "count",
                 Source::CounterDerived,
+            ));
+            record.metrics.push(Metric::new(
+                "concurrent_models",
+                load.nonces as f64,
+                "count",
+                Source::Tracing,
             ));
         }
         let line = serde_json::to_string(&record).map_err(|e| BenchError::Io(e.to_string()))?;
@@ -748,28 +791,58 @@ mod tests {
         let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
         std::fs::create_dir_all(&parent).unwrap();
         let dir = tempfile::tempdir_in(parent).unwrap();
-        // The sweep counts of the cells and the samples of each record.
-        type Cells = (&'static [u64], f64);
+        let device = crate::metal_device::MetalDevice::open(0).unwrap();
+        let width = crate::streaming::stream_width(&device, crate::Kernel::Msa);
+        drop(device);
+        // A zero count fails to parse.
+        let zero = [
+            "bench",
+            "--out",
+            dir.path().to_str().unwrap(),
+            "--nonces",
+            "0",
+        ];
+        let err = RunCli::try_parse_from(zero).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        // The sweep counts of the cells, the samples of each record, and its
+        // concurrent models.
+        type Cells = (&'static [u64], f64, usize);
         // Arguments, then the cells, or the refusal message.
-        let rows: [(&str, Result<Cells, &str>); 3] = [
+        let one = "--repeats 1 --warmup 0";
+        let rows: [(String, Result<Cells, String>); 6] = [
             (
-                "--sweeps 64 --sweeps 128 --repeats 1 --warmup 0",
-                Ok((&[64, 128], 8.0)),
+                format!("--sweeps 64 --sweeps 128 {one}"),
+                Ok((&[64, 128], 8.0, width)),
             ),
             (
-                "--reads 200 --sweeps 64 --repeats 1 --warmup 0",
-                Ok((&[64], 200.0)),
+                format!("--reads 200 --sweeps 64 {one}"),
+                Ok((&[64], 200.0, width)),
             ),
-            ("--reads 2048", Err("outside 1..=1024")),
+            (format!("--nonces 1 --sweeps 64 {one}"), Ok((&[64], 8.0, 1))),
+            (
+                format!("--nonces {width} --sweeps 64 {one}"),
+                Ok((&[64], 8.0, width)),
+            ),
+            (
+                format!("--nonces {} --sweeps 64 {one}", width + 1),
+                Err(format!(
+                    "--nonces {} exceeds the device's stream width of {width}",
+                    width + 1
+                )),
+            ),
+            (
+                "--reads 2048".to_owned(),
+                Err("outside 1..=1024".to_owned()),
+            ),
         ];
         for (extra, expected) in rows {
-            let result = run_bench(&BenchAction::Run(parse(extra, dir.path())));
-            let (sweeps, samples) = match expected {
+            let result = run_bench(&BenchAction::Run(parse(&extra, dir.path())));
+            let (sweeps, samples, models) = match expected {
                 Ok(cells) => cells,
                 Err(message) => {
                     let err = result.unwrap_err();
                     assert!(
-                        matches!(&err, BenchError::Args(m) if m.contains(message)),
+                        matches!(&err, BenchError::Args(m) if m.contains(&message)),
                         "{extra}: {err}"
                     );
                     continue;
@@ -786,6 +859,20 @@ mod tests {
                 assert!(launch.total_ns > 0, "{extra}: no GPU time");
                 assert!(record.model_total_ns > 0);
                 assert!((metric(record, "samples") - samples).abs() < f64::EPSILON);
+                let concurrent = record
+                    .metrics
+                    .iter()
+                    .find(|m| m.name == "concurrent_models")
+                    .unwrap();
+                assert_eq!(
+                    (
+                        concurrent.value,
+                        concurrent.unit.as_str(),
+                        concurrent.source
+                    ),
+                    (models as f64, "count", super::Source::Tracing),
+                    "{extra}"
+                );
             }
         }
     }

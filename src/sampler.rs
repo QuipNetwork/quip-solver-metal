@@ -4549,7 +4549,23 @@ pub(crate) fn harvest_batch(
             batch.num_problems
         )));
     }
-    let count = batch.num_problems * batch.num_reads * batch.packed_size;
+    harvest_leading(batch, graphs)
+}
+
+/// [`harvest_batch`] for the leading `graphs.len()` problems of `batch`
+/// only, so a caller that scores one problem reads one problem's buffers.
+fn harvest_leading(
+    batch: &EncodedBatch,
+    graphs: &[&IsingGraph],
+) -> Result<Vec<Vec<SamplerResult>>, SampleError> {
+    if graphs.len() > batch.num_problems {
+        return Err(SampleError::Driver(format!(
+            "harvest of {} problems from a batch of {}",
+            graphs.len(),
+            batch.num_problems
+        )));
+    }
+    let count = graphs.len() * batch.num_reads * batch.packed_size;
     let packed = read_i8_buffer(&batch.d_samples, count)?;
     let (num_reads, packed_size, n) = (batch.num_reads, batch.packed_size, batch.n);
     // A kernel sums its energy in milli only at a scale of 1. A scaled
@@ -4558,7 +4574,7 @@ pub(crate) fn harvest_batch(
     let energies = if batch.device_energy && batch.wide_unit == 1 {
         Some(read_i32_buffer(
             &batch.out.energies,
-            batch.num_problems * num_reads,
+            graphs.len() * num_reads,
         )?)
     } else {
         None
@@ -4744,6 +4760,177 @@ pub fn sample_ising_tuned(
     run_planned(device, graph, params, kernel, None, true, tuning)
 }
 
+/// The read cap and the sweep limit. They apply to an empty model too, as
+/// the stream applies them (`resident::validate`).
+fn check_job_limits(params: &SampleParams, kernel: Kernel) -> Result<(), SampleError> {
+    if params.num_reads > kernel_max_reads(kernel) {
+        return Err(SampleError::TooLarge(format!(
+            "{} reads exceed the {} reads a {kernel:?} job gets",
+            params.num_reads,
+            kernel_max_reads(kernel)
+        )));
+    }
+    if params.num_sweeps > MAX_SWEEPS {
+        return Err(SampleError::TooLarge(format!(
+            "num_sweeps={} exceeds Metal sampler limit {MAX_SWEEPS}",
+            params.num_sweeps
+        )));
+    }
+    Ok(())
+}
+
+/// The reads of model zero of [`sample_load_tuned`] and how the load ran.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct LoadRun {
+    /// The reads of model zero, as [`sample_ising`] returns them.
+    pub reads: Vec<SamplerResult>,
+    /// The command buffers of every batch together.
+    pub command_buffers: usize,
+    /// Time the GPU ran any command buffer of the load, microseconds: the
+    /// union of their GPU spans, so batches that overlap count once.
+    pub gpu_busy_us: u64,
+    /// The storage tier of model zero's batch.
+    pub storage: crate::capacity::Storage,
+    /// Name of the pipeline of model zero's batch. Empty when the graph has
+    /// no nodes.
+    pub pipeline: &'static str,
+    /// How the sparse weighted integer-coefficient kernel split model zero's
+    /// batch. `None` on every other pipeline.
+    pub weighted_layout: Option<WeightedLayout>,
+}
+
+/// `models` copies of `graph` under load, as the stream runs a full queue:
+/// batches of at most `streaming::batch_size_for_reads` problems, fewer
+/// when one sweep beside a second batch would pass the chunk limit, and
+/// `streaming::STREAM_IN_FLIGHT` batches on the GPU at once,
+/// each with one committed chunk. A model the admission runs only alone,
+/// and every dense-matrix model, runs one per batch with no second batch.
+/// Copy `i` takes seed `params.seed + i`, so copy zero anneals as
+/// [`sample_ising_tuned`] does. Only copy zero's reads are scored.
+///
+/// # Errors
+///
+/// The same as [`sample_ising`].
+#[doc(hidden)]
+pub fn sample_load_tuned(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    tuning: Tuning,
+    models: usize,
+) -> Result<LoadRun, SampleError> {
+    check_job_limits(params, kernel)?;
+    if graph.num_nodes() == 0 {
+        let run = run_planned(device, graph, params, kernel, None, true, tuning)?;
+        return Ok(LoadRun {
+            reads: run.reads,
+            command_buffers: 0,
+            gpu_busy_us: 0,
+            storage: run.storage,
+            pipeline: run.pipeline,
+            weighted_layout: None,
+        });
+    }
+    let nominal = crate::streaming::batch_size_for_reads(kernel, params.num_reads);
+    let in_flight = crate::streaming::STREAM_IN_FLIGHT;
+    let (cap, in_flight) = match one_sweep_problem_cap(graph, params, kernel, in_flight, nominal) {
+        Some(cap) if !tuning.force_dense => (cap, in_flight),
+        _ => (1, 1),
+    };
+    let jobs: Vec<SampleParams> = (0..models.max(1) as u64)
+        .map(|i| SampleParams {
+            seed: params.seed.wrapping_add(i),
+            ..params.clone()
+        })
+        .collect();
+    let mut pending = jobs.chunks(cap).enumerate();
+    let mut live = std::collections::VecDeque::new();
+    let mut spans = Vec::new();
+    let mut command_buffers = 0;
+    let mut first = None;
+    loop {
+        while live.len() < in_flight {
+            let Some((index, chunk)) = pending.next() else {
+                break;
+            };
+            let problems: Vec<_> = chunk.iter().map(|p| (graph, p)).collect();
+            let mut batch = encode_batch_storage(
+                device,
+                &problems,
+                kernel,
+                in_flight,
+                None,
+                true,
+                tuning,
+                DenseMode::Auto,
+            )?;
+            batch.commit_next(|| false);
+            live.push_back((index, batch));
+        }
+        let Some((index, mut batch)) = live.pop_front() else {
+            break;
+        };
+        batch.wait_until_completed();
+        if batch.commit_next(|| false) {
+            live.push_back((index, batch));
+            continue;
+        }
+        if let Some(status) = batch.failed_status() {
+            return Err(SampleError::Driver(format!(
+                "metal command buffer did not complete: status {status:?}"
+            )));
+        }
+        if batch.cmds.len() != batch.plan.len() {
+            return Err(SampleError::Driver("cancelled before the last part".into()));
+        }
+        spans.extend(batch.cmds.iter().filter_map(|cmd| gpu_span(cmd)));
+        command_buffers += batch.cmds.len();
+        if index == 0 {
+            let mut reads = harvest_leading(&batch, &[graph])?.remove(0);
+            reads.truncate(params.num_reads.max(1));
+            first = Some((
+                reads,
+                batch.storage,
+                batch.pipeline_name,
+                batch.weighted_layout.clone(),
+            ));
+        }
+    }
+    let (reads, storage, pipeline, weighted_layout) =
+        first.ok_or_else(|| SampleError::Driver("the load ran no batch".into()))?;
+    Ok(LoadRun {
+        reads,
+        command_buffers,
+        gpu_busy_us: busy_us(spans),
+        storage,
+        pipeline,
+        weighted_layout,
+    })
+}
+
+/// Microseconds covered by the union of `spans` (start and end seconds).
+fn busy_us(mut spans: Vec<(f64, f64)>) -> u64 {
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut busy = 0.0;
+    let mut reach = f64::NEG_INFINITY;
+    for (start, end) in spans {
+        let from = start.max(reach);
+        if end > from {
+            busy += end - from;
+            reach = end;
+        }
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a sum of positive GPU spans, far below u64::MAX microseconds"
+    )]
+    let us = (busy * 1_000_000.0) as u64;
+    us
+}
+
 /// One problem through [`encode_batch_inner`], committed chunk by chunk and
 /// harvested. A zero-node graph returns empty reads without the GPU.
 fn sample_planned(
@@ -4776,21 +4963,7 @@ fn run_planned(
     wide_i8: bool,
     tuning: Tuning,
 ) -> Result<TunedRun, SampleError> {
-    // The read cap and the sweep limit apply to an empty model too, as the
-    // stream applies them (`resident::validate`).
-    if params.num_reads > kernel_max_reads(kernel) {
-        return Err(SampleError::TooLarge(format!(
-            "{} reads exceed the {} reads a {kernel:?} job gets",
-            params.num_reads,
-            kernel_max_reads(kernel)
-        )));
-    }
-    if params.num_sweeps > MAX_SWEEPS {
-        return Err(SampleError::TooLarge(format!(
-            "num_sweeps={} exceeds Metal sampler limit {MAX_SWEEPS}",
-            params.num_sweeps
-        )));
-    }
+    check_job_limits(params, kernel)?;
     if graph.num_nodes() == 0 {
         let reads = params.num_reads.max(1);
         return Ok(TunedRun {
