@@ -641,13 +641,13 @@ impl MetalDevice {
         if let Some(pipeline) = cell.get() {
             return Ok(pipeline);
         }
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pipeline) = cell.get() {
             return Ok(pipeline);
         }
-        let pipeline = compile(&self.device, id, cache.as_mut())?;
+        let pipeline = compile(&self.device, id, cache.as_ref())?;
         if self.save_on_compile {
-            if let Some(cache) = cache.as_mut() {
+            if let Some(cache) = cache.as_ref() {
                 cache.save();
             }
         }
@@ -677,7 +677,7 @@ impl MetalDevice {
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
+            .as_ref()
         {
             cache.save();
         }
@@ -774,7 +774,7 @@ pub(crate) fn check_threadgroup_width(
 fn compile(
     device: &Device,
     id: PipelineId,
-    cache: Option<&mut PipelineCache>,
+    cache: Option<&PipelineCache>,
 ) -> Result<ComputePipelineState, MetalError> {
     let Build {
         source,
@@ -1040,17 +1040,29 @@ mod tests {
             return;
         }
         let root = scratch_cache();
-        let first = MetalDevice::open_in(0, Some(root.path().to_path_buf())).unwrap();
+        let open = || MetalDevice::open_in(0, Some(root.path().to_path_buf())).unwrap();
+        // Two overlapping handles add different pipelines; neither save may
+        // drop the other's addition.
+        let (first, second) = (open(), open());
         first.pipeline(PipelineId::MsaScreen).unwrap();
+        second.pipeline(PipelineId::MsaSlots).unwrap();
+        drop(second);
         drop(first);
-        let second = MetalDevice::open_in(0, Some(root.path().to_path_buf())).unwrap();
-        assert_eq!(second.cache_dirty(), Some(false), "open missed the archive");
-        second.pipeline(PipelineId::MsaScreen).unwrap();
+        let reopened = open();
         assert_eq!(
-            second.cache_dirty(),
+            reopened.cache_dirty(),
             Some(false),
-            "msa_screen missed the archive"
+            "open missed the archive"
         );
+        for id in [PipelineId::MsaScreen, PipelineId::MsaSlots] {
+            reopened.pipeline(id).unwrap();
+            assert_eq!(
+                reopened.cache_dirty(),
+                Some(false),
+                "{} missed the archive",
+                id.name()
+            );
+        }
     }
 
     #[test]

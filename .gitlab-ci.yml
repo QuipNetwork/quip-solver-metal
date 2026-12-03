@@ -12,7 +12,7 @@ variables:
 
 cache:
   key: cargo-$CI_COMMIT_REF_SLUG
-  paths: [.cargo/, target/]
+  paths: [.cargo/registry/, .cargo/git/, .cargo/bin/, target/]
 
 # Shared macOS runner setup. This crate depends on Metal and IOKit and does not
 # build on any other platform (`compile_error!` in `src/lib.rs`), so there is no

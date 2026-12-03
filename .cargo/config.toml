@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025 QUIP Protocol Contributors
+
 # Cargo-run tests and binaries keep the Metal pipeline cache in the build tree,
 # away from the user cache at ~/Library/Caches/network.quip.miner-metal.
 [env]

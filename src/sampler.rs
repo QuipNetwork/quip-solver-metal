@@ -3380,7 +3380,7 @@ fn encode_batch_storage(
     // model with a long row takes the weighted dense build, and one past `K`
     // takes the weighted spill build, on `int8_t` storage when `i8_scale` fits
     // and `int` otherwise. The default build keeps the one-chunk code alone.
-    let sparse_pipeline = device.pipeline(match kernel {
+    let sparse_id = match kernel {
         Kernel::Msa if past_k && i8_scale.is_some() => PipelineId::MsaWeightedI8Spill,
         Kernel::Msa if wide && past_k => PipelineId::MsaWeightedSpill,
         Kernel::Msa if float && past_k => PipelineId::MsaFloatSpill,
@@ -3413,7 +3413,7 @@ fn encode_batch_storage(
         Kernel::Gibbs if wide => PipelineId::GibbsWide,
         Kernel::Gibbs if float => PipelineId::GibbsFloat,
         Kernel::Gibbs => PipelineId::Gibbs,
-    })?;
+    };
     // A dense-matrix multi-spin batch keeps the RNG streams of the sparse
     // pipeline the model would take, so it emulates that pipeline's dispatch
     // width. A dense-matrix multi-spin batch holds a bit matrix for a unit
@@ -3439,7 +3439,17 @@ fn encode_batch_storage(
         })?;
         (pipeline, dense_i8)
     } else {
-        (sparse_pipeline, i8_scale)
+        (device.pipeline(sparse_id)?, i8_scale)
+    };
+    // The sparse pipeline's thread limit. The dense-matrix multi-spin and
+    // Gibbs kernels keep its RNG streams, so they take its width. A
+    // dense-matrix SA batch never reads it and does not compile it.
+    let sparse_threads = if matrix && kernel == Kernel::Sa {
+        0
+    } else {
+        device
+            .pipeline(sparse_id)?
+            .max_total_threads_per_threadgroup() as usize
     };
 
     // Dispatch geometry is constant across a batch's chunks, and must be: the
@@ -3461,9 +3471,7 @@ fn encode_batch_storage(
     let words = num_reads.div_ceil(MSA_LANES);
     let max_threads = pipeline.max_total_threads_per_threadgroup() as usize;
     // The sparse multi-spin width: the dense-matrix kernel's RNG streams.
-    let msa_width = MSA_THREADS
-        .min(sparse_pipeline.max_total_threads_per_threadgroup() as usize)
-        .max(1);
+    let msa_width = MSA_THREADS.min(sparse_threads).max(1);
     if matrix
         && kernel == Kernel::Msa
         && (max_threads < MSA_LANES || pipeline.thread_execution_width() as usize != MSA_LANES)
@@ -3489,9 +3497,7 @@ fn encode_batch_storage(
         Kernel::Gibbs if node_parallel && matrix => {
             // The dense kernel keeps the RNG streams of the sparse chromatic
             // kernel, so it takes that kernel's group width.
-            let width = 256
-                .min(sparse_pipeline.max_total_threads_per_threadgroup() as usize)
-                .max(1);
+            let width = 256.min(sparse_threads).max(1);
             if max_threads < width {
                 return Err(SampleError::TooLarge(format!(
                     "the dense-matrix Gibbs kernel needs {width} threads per group; this device admits {max_threads}"

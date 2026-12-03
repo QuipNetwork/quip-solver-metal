@@ -17,6 +17,7 @@ use metal::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// Overrides the cache root, for tests and timing runs.
 const CACHE_DIR_ENV: &str = "QUIP_METAL_CACHE_DIR";
@@ -35,30 +36,118 @@ pub(crate) fn default_root() -> Option<PathBuf> {
     )
 }
 
-/// The binary archive of one device and whether it holds pipelines the file
-/// does not.
-pub(crate) struct PipelineCache {
+/// One destination's archive and whether it holds pipelines the file does
+/// not.
+struct Archive {
     path: PathBuf,
     archive: BinaryArchive,
     dirty: bool,
 }
 
+/// A handle to the archive of one device. Every handle to the same file in
+/// this process shares one archive, so a save from any handle writes the
+/// additions of all of them. Another process that writes the same file
+/// concurrently can still replace them; its next run adds them again.
+pub(crate) struct PipelineCache {
+    shared: Arc<Mutex<Archive>>,
+}
+
 impl std::fmt::Debug for PipelineCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let archive = self.lock();
         f.debug_struct("PipelineCache")
-            .field("path", &self.path)
-            .field("dirty", &self.dirty)
+            .field("path", &archive.path)
+            .field("dirty", &archive.dirty)
             .finish_non_exhaustive()
     }
 }
 
+/// The archives open in this process, by destination. An entry outlives
+/// its last handle only as a dead weak reference, so a later open reloads
+/// the file.
+static OPEN: Mutex<Vec<(PathBuf, Weak<Mutex<Archive>>)>> = Mutex::new(Vec::new());
+
 impl PipelineCache {
-    /// The archive of `device` under `root`, loaded from disk when present.
-    /// `None` when no archive can be created.
+    /// The archive of `device` under `root`: the one already open in this
+    /// process, else loaded from disk when present, else empty. `None` when
+    /// no archive can be created.
     pub(crate) fn open(device: &Device, root: &Path) -> Option<Self> {
         let path = root
             .join(env!("CARGO_PKG_VERSION"))
             .join(format!("{}.metallib", device.registry_id()));
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|(_, archive)| archive.strong_count() > 0);
+        if let Some(shared) = open
+            .iter()
+            .find(|(open_path, _)| *open_path == path)
+            .and_then(|(_, archive)| archive.upgrade())
+        {
+            return Some(Self { shared });
+        }
+        let shared = Arc::new(Mutex::new(Archive::load(device, path.clone())?));
+        open.push((path, Arc::downgrade(&shared)));
+        Some(Self { shared })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Archive> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the archive holds pipelines its file does not.
+    #[cfg(test)]
+    pub(crate) fn dirty(&self) -> bool {
+        self.lock().dirty
+    }
+
+    /// The pipeline of `function`, from the archive when it holds one, else
+    /// compiled and added to the archive.
+    ///
+    /// # Errors
+    /// The driver's message when it refuses the pipeline.
+    pub(crate) fn pipeline(
+        &self,
+        device: &Device,
+        function: &FunctionRef,
+    ) -> Result<ComputePipelineState, String> {
+        let mut archive = self.lock();
+        let descriptor = ComputePipelineDescriptor::new();
+        descriptor.set_compute_function(Some(function));
+        descriptor.set_binary_archives(&[&archive.archive]);
+        if let Some(pipeline) = archived(device, &descriptor) {
+            return Ok(pipeline);
+        }
+        let pipeline = device.new_compute_pipeline_state(&descriptor)?;
+        match archive
+            .archive
+            .add_compute_pipeline_functions_with_descriptor(&descriptor)
+        {
+            Ok(true) => archive.dirty = true,
+            Ok(false) => tracing::warn!("pipeline cache add refused"),
+            Err(e) => tracing::warn!(error = %e, "pipeline cache add failed"),
+        }
+        Ok(pipeline)
+    }
+
+    /// Write the archive when it holds pipelines its file does not. The
+    /// archive goes to a temporary file renamed over the old one, so a
+    /// concurrent reader sees a whole archive. A failed save keeps the
+    /// archive dirty for the next save.
+    pub(crate) fn save(&self) {
+        let mut archive = self.lock();
+        if !archive.dirty {
+            return;
+        }
+        if let Err(e) = archive.write() {
+            tracing::warn!(path = %archive.path.display(), error = %e, "pipeline cache save failed");
+            return;
+        }
+        archive.dirty = false;
+    }
+}
+
+impl Archive {
+    /// The archive at `path` when it loads, else an empty one.
+    fn load(device: &Device, path: PathBuf) -> Option<Self> {
         let loaded = if path.is_file() {
             file_url(&path).and_then(|url| {
                 let descriptor = BinaryArchiveDescriptor::new();
@@ -87,54 +176,6 @@ impl PipelineCache {
         })
     }
 
-    /// Whether the archive holds pipelines its file does not.
-    #[cfg(test)]
-    pub(crate) fn dirty(&self) -> bool {
-        self.dirty
-    }
-
-    /// The pipeline of `function`, from the archive when it holds one, else
-    /// compiled and added to the archive.
-    ///
-    /// # Errors
-    /// The driver's message when it refuses the pipeline.
-    pub(crate) fn pipeline(
-        &mut self,
-        device: &Device,
-        function: &FunctionRef,
-    ) -> Result<ComputePipelineState, String> {
-        let descriptor = ComputePipelineDescriptor::new();
-        descriptor.set_compute_function(Some(function));
-        descriptor.set_binary_archives(&[&self.archive]);
-        if let Some(pipeline) = archived(device, &descriptor) {
-            return Ok(pipeline);
-        }
-        let pipeline = device.new_compute_pipeline_state(&descriptor)?;
-        match self
-            .archive
-            .add_compute_pipeline_functions_with_descriptor(&descriptor)
-        {
-            Ok(true) => self.dirty = true,
-            Ok(false) => tracing::warn!("pipeline cache add refused"),
-            Err(e) => tracing::warn!(error = %e, "pipeline cache add failed"),
-        }
-        Ok(pipeline)
-    }
-
-    /// Write the archive when it holds pipelines its file does not. The
-    /// archive goes to a temporary file renamed over the old one, so a
-    /// concurrent reader sees a whole archive.
-    pub(crate) fn save(&mut self) {
-        if !self.dirty {
-            return;
-        }
-        if let Err(e) = self.write() {
-            tracing::warn!(path = %self.path.display(), error = %e, "pipeline cache save failed");
-            return;
-        }
-        self.dirty = false;
-    }
-
     fn write(&self) -> Result<(), String> {
         let dir = self.path.parent().ok_or("no cache directory")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -145,11 +186,15 @@ impl PipelineCache {
             .path
             .with_extension(format!("metallib.{}.{save}", std::process::id()));
         let url = file_url(&partial).ok_or("cache path is not UTF-8")?;
-        self.archive.serialize_to_url(&url)?;
-        std::fs::rename(&partial, &self.path).map_err(|e| {
+        let published = match self.archive.serialize_to_url(&url) {
+            Ok(true) => std::fs::rename(&partial, &self.path).map_err(|e| e.to_string()),
+            Ok(false) => Err("serialize refused".to_owned()),
+            Err(e) => Err(e),
+        };
+        if published.is_err() {
             let _ = std::fs::remove_file(&partial);
-            e.to_string()
-        })
+        }
+        published
     }
 }
 
