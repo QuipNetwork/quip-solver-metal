@@ -787,6 +787,7 @@ fn stream_runs_each_job_on_its_own_ladder() {
             let StreamOutcome::Completed(Ok(reads)) = result.outcome else {
                 panic!("{kernel:?}: job {id} did not complete");
             };
+            assert_eq!(reads.len(), 64, "{kernel:?}: job {id}");
             for read in reads {
                 assert_eq!(
                     read.energy_milli,

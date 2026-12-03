@@ -367,11 +367,12 @@ impl Pool {
     ) -> Result<u64, SampleError> {
         self.slots.wait();
         let checkpoints = self.slots.take_checkpoints()?;
-        let mut busy_us = 0u64;
+        // The device was busy for the command's interval once, however many
+        // units shared it.
+        let busy_us = self.slots.take_command_us();
         for (slot, entry) in self.live.iter_mut().enumerate() {
             let Some(live) = entry else { continue };
             let us = self.slots.device_us(slot);
-            busy_us = busy_us.saturating_add(us.saturating_sub(live.accounted_us));
             live.accounted_us = us;
             if abandoned(cancel, &live.job, &live.origin) {
                 self.slots.release(slot)?;
@@ -1405,20 +1406,22 @@ fn reject_preparation(
     reject_tail(pending, jobs, salts, out, error, cancel);
 }
 
-/// The most problems of `job`'s shape, at most `max` and at least 1, whose
-/// buffers fit `usable_bytes` together with the `reserved_bytes` the slot
-/// pools, screen banks, and free buffers hold. The buffers come from the
-/// capacity footprint for all concurrent jobs, as `capacity::footprint`
-/// counts them, and for the batch's problems when it holds more. Refuses a
-/// job whose one problem does not fit.
+/// The most problems of the shape of `graphs`, at least `graphs.len()` and
+/// at most `max`, whose buffers fit `usable_bytes` together with the
+/// `reserved_bytes` the slot pools, screen banks, and free buffers hold. The
+/// buffers come from the footprint of `graphs` as one batch, which sets the
+/// coefficient storage they share, for all concurrent jobs, as
+/// `capacity::footprint` counts them, and for the batch's problems when it
+/// holds more. Refuses `graphs` when they do not fit together.
 fn admit_batch(
-    job: &StreamJob,
+    graphs: &[&IsingGraph],
+    params: &SampleParams,
     max: usize,
     reserved_bytes: usize,
     usable_bytes: usize,
 ) -> Result<usize, SampleError> {
-    let footprint = sampler::model_footprint(&job.graph, &job.params, Kernel::Msa)?;
-    let concurrent = crate::capacity::instances(Kernel::Msa, job.params.num_reads);
+    let footprint = sampler::batch_footprint(graphs, params, Kernel::Msa)?;
+    let concurrent = crate::capacity::instances(Kernel::Msa, params.num_reads);
     let needed = |problems: usize| {
         footprint
             .total(
@@ -1427,18 +1430,19 @@ fn admit_batch(
             )
             .saturating_add(reserved_bytes)
     };
-    if needed(1) > usable_bytes {
+    let problems = graphs.len();
+    if needed(problems) > usable_bytes {
         let error = crate::capacity::CapacityError::Memory {
-            needed: needed(1),
+            needed: needed(problems),
             usable: usable_bytes,
         };
         return Err(SampleError::TooLarge(format!(
-            "Msa batch job of {} nodes beside the slot pools: {error}",
-            job.graph.num_nodes()
+            "Msa batch of {problems} jobs of {} nodes beside the slot pools: {error}",
+            graphs.first().map_or(0, |graph| graph.num_nodes())
         )));
     }
-    // The bytes grow with the problems, and one problem fits.
-    let (mut lo, mut hi) = (1, max.max(1));
+    // The bytes grow with the problems, and `graphs` fit.
+    let (mut lo, mut hi) = (problems, max.max(problems));
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if needed(mid) <= usable_bytes {
@@ -1506,17 +1510,71 @@ impl FallbackLane {
     }
 }
 
+/// The ready items the runner holds, in order, where a fallback batch finds
+/// its companions.
+trait ReadyQueue {
+    /// The first item when it is ready now. An unfinished item stays first.
+    fn try_next(&mut self) -> Option<Ready>;
+    /// Return `item` to the front, to be taken next.
+    fn put_back(&mut self, item: Ready);
+}
+
+impl ReadyQueue for Preparation {
+    fn try_next(&mut self) -> Option<Ready> {
+        let ready = self.ready.front()?.try_recv().ok()?;
+        self.ready.pop_front();
+        Some(ready)
+    }
+
+    fn put_back(&mut self, item: Ready) {
+        let (reply, result) = mpsc::sync_channel(1);
+        // The receiver is alive and the channel is empty.
+        let _ = reply.send(item);
+        self.ready.push_front(result);
+    }
+}
+
+/// The slot units parked while the screen runs.
+impl ReadyQueue for VecDeque<Prepared> {
+    fn try_next(&mut self) -> Option<Ready> {
+        self.pop_front().map(Ready::Unit)
+    }
+
+    fn put_back(&mut self, item: Ready) {
+        match item {
+            Ready::Unit(prepared) => self.push_front(prepared),
+            Ready::Screen(candidate) => {
+                debug_assert!(false, "parked units hold no screen candidate");
+                refuse_salt(
+                    candidate.salt,
+                    &SampleError::Driver("a screen candidate reached the parked units".into()),
+                );
+            }
+        }
+    }
+}
+
+/// Return the companions of a fallback group to the front of `ready`, in
+/// their order.
+fn put_back_group(ready: &mut dyn ReadyQueue, companions: FallbackGroup) {
+    for (job, origin) in companions.into_iter().rev() {
+        ready.put_back(Ready::Unit(Prepared {
+            job,
+            origin,
+            data: Ok(None),
+        }));
+    }
+}
+
 /// The fallback jobs that may share `seed`'s batch, up to `cap` problems in
-/// all, taken in order from `following`: the ready items the runner already
-/// holds. A job joins when it takes the batch path and matches the seed's
-/// batch key ([`BatchKey`]). The first item that does not join goes to
-/// `held`, so the runner admits it next. An abandoned job is answered as
-/// cancelled.
+/// all, taken in order from the items of `ready` that are ready now. A job
+/// joins when it takes the batch path and matches the seed's batch key
+/// ([`BatchKey`]). The first item that does not join goes back to `ready`,
+/// so the runner admits it next. An abandoned job is answered as cancelled.
 fn gather_fallback(
     seed: &StreamJob,
     cap: usize,
-    following: &mut dyn FnMut() -> Option<Ready>,
-    held: &mut Option<Ready>,
+    ready: &mut dyn ReadyQueue,
     out: &Sender<StreamResult>,
     cancel: &CancelToken,
 ) -> FallbackGroup {
@@ -1524,10 +1582,10 @@ fn gather_fallback(
     let mut wide = key.wide;
     let mut companions = Vec::new();
     while companions.len() + 1 < cap {
-        let Some(ready) = following() else {
+        let Some(item) = ready.try_next() else {
             break;
         };
-        let prepared = match ready {
+        let prepared = match item {
             Ready::Unit(prepared)
                 if matches!(prepared.data, Ok(None))
                     && prepared.job.graph.num_nodes() > 0
@@ -1536,7 +1594,7 @@ fn gather_fallback(
                 prepared
             }
             other => {
-                *held = Some(other);
+                ready.put_back(other);
                 break;
             }
         };
@@ -1545,7 +1603,7 @@ fn gather_fallback(
             continue;
         }
         if !joins(&mut wide, &prepared.job) {
-            *held = Some(Ready::Unit(prepared));
+            ready.put_back(Ready::Unit(prepared));
             break;
         }
         companions.push((prepared.job, prepared.origin));
@@ -1554,11 +1612,14 @@ fn gather_fallback(
 }
 
 /// Run `job` on the batch path, in one batch with the compatible fallback
-/// jobs [`gather_fallback`] takes from `following`. The batch holds as many
+/// jobs [`gather_fallback`] takes from `ready`. The batch holds as many
 /// problems as one sweep within the chunk limit, the governor's budget, and
-/// the memory beside `reserved_bytes` allow. A dense-matrix job, or one that
-/// fits only alone, runs alone. `reserved_bytes` covers the slot pools and
-/// screen banks. Add the free-list bytes before admission.
+/// the memory beside `reserved_bytes` allow, priced at the coefficient
+/// storage the group takes together. A dense-matrix job, or one that fits
+/// only alone, runs alone. When the group does not fit or does not encode,
+/// its companions go back to `ready` and the job runs alone, so a valid job
+/// is never refused because of its companions. `reserved_bytes` covers the
+/// slot pools and screen banks. Add the free-list bytes before admission.
 #[expect(
     clippy::too_many_arguments,
     reason = "the runner's device services, its ready items, and the fallback lane"
@@ -1568,13 +1629,14 @@ fn run_fallback(
     job: StreamJob,
     origin: Origin,
     reserved_bytes: usize,
-    following: &mut dyn FnMut() -> Option<Ready>,
-    held: &mut Option<Ready>,
+    ready: &mut dyn ReadyQueue,
     out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
     lane: &mut FallbackLane,
 ) -> Result<(), SampleError> {
+    let reserved_bytes = reserved_bytes.saturating_add(device.buffer_pool.allocated_bytes());
+    let usable_bytes = sampler::host_device_limits().usable_bytes();
     let budget = scale_budget(
         batch_size_for_reads(
             Kernel::Msa,
@@ -1585,16 +1647,42 @@ fn run_fallback(
     let sweep_cap = sampler::one_sweep_problem_cap(&job.graph, &job.params, Kernel::Msa, 1, budget)
         .unwrap_or(1);
     let cap = admit_batch(
-        &job,
+        &[&job.graph],
+        &job.params,
         sweep_cap,
-        reserved_bytes.saturating_add(device.buffer_pool.allocated_bytes()),
-        sampler::host_device_limits().usable_bytes(),
+        reserved_bytes,
+        usable_bytes,
     );
     let mut group = vec![(job, origin)];
     let batch = cap.and_then(|cap| {
-        let companions = gather_fallback(&group[0].0, cap, following, held, out, cancel);
-        group.extend(companions);
-        let batch = lane.encode(device, &group)?;
+        let companions = gather_fallback(&group[0].0, cap, ready, out, cancel);
+        if !companions.is_empty() {
+            let seed = &group[0].0;
+            let graphs: Vec<&IsingGraph> = std::iter::once(&seed.graph)
+                .chain(companions.iter().map(|(job, _)| &job.graph))
+                .collect();
+            let fits = admit_batch(
+                &graphs,
+                &seed.params,
+                graphs.len(),
+                reserved_bytes,
+                usable_bytes,
+            )
+            .is_ok();
+            if fits {
+                group.extend(companions);
+            } else {
+                put_back_group(ready, companions);
+            }
+        }
+        let batch = match lane.encode(device, &group) {
+            Err(error) if group.len() > 1 => {
+                tracing::debug!(%error, jobs = group.len(), "fallback group refused; running its seed alone");
+                put_back_group(ready, group.split_off(1));
+                lane.encode(device, &group)
+            }
+            encoded => encoded,
+        }?;
         tracing::debug!(
             batch = group.len(),
             ladders = distinct_ladders(group.iter().map(|(job, _)| job)),
@@ -1610,9 +1698,11 @@ fn run_fallback(
 /// Run an encoded fallback batch chunk by chunk and answer each job of
 /// `group`, the batch's problems in order. The batch stops once no job wants
 /// its answer. A chunk that does not retire within the stall watchdog's
-/// cutoff refuses every job as `DeviceBusy` and leaves the batch on the GPU.
-/// The lane then moves to a new queue, so later fallback batches do not wait
-/// behind it. Each job is charged its share of the batch's device time.
+/// cutoff refuses every job as `DeviceBusy`, even one abandoned during the
+/// wait, and leaves the batch on the GPU. The lane then moves to a new
+/// queue, so later fallback batches do not wait behind it. Each job reports
+/// the batch's whole device interval, which it was active for; the governor
+/// is charged that interval once.
 fn finish_fallback<B: FallbackBatch>(
     batch: Result<B, SampleError>,
     group: FallbackGroup,
@@ -1678,17 +1768,17 @@ fn finish_fallback<B: FallbackBatch>(
             "fallback Metal batch did not complete; refusing its jobs"
         );
     }
-    let jobs = group.len();
     let (mut per_problem, error) = match result {
         Ok(per_problem) => (per_problem.into_iter(), None),
         Err(error) => (Vec::new().into_iter(), Some(error.to_sample_error())),
     };
-    for (index, (job, origin)) in group.into_iter().enumerate() {
+    for (job, origin) in group {
         let reads = per_problem.next();
-        let outcome = if out.is_closed() || abandoned(cancel, &job, &origin) {
-            Answer::Cancelled
-        } else if stalled.is_some() {
+        // A confirmed stall answers every job, cancelled or not.
+        let outcome = if stalled.is_some() {
             Answer::Failed(quip_solver_core::SampleError::DeviceBusy)
+        } else if out.is_closed() || abandoned(cancel, &job, &origin) {
+            Answer::Cancelled
         } else if let Some(error) = &error {
             Answer::Failed(error.clone())
         } else if let Some(mut reads) = reads {
@@ -1698,8 +1788,7 @@ fn finish_fallback<B: FallbackBatch>(
             // The batch stopped once no job wanted its answer.
             Answer::Cancelled
         };
-        let share = crate::slots::device_time_share(device_access_time_us, jobs, index);
-        let _ = answer(out, origin, job, outcome, share);
+        let _ = answer(out, origin, job, outcome, device_access_time_us);
     }
     match fault {
         Some(error) => Err(error),
@@ -1797,8 +1886,8 @@ enum UnitAdmission {
 }
 
 /// Admit one prepared slot unit to `pools[turn]`, which must be idle and
-/// have room. A fallback job takes compatible fallback jobs from
-/// `following` into its batch and leaves the first other item in `held`.
+/// have room. A fallback job takes compatible fallback jobs that are ready
+/// in `ready` into its batch.
 #[expect(
     clippy::too_many_arguments,
     reason = "the runner's device services and per-turn state"
@@ -1815,8 +1904,7 @@ fn admit_unit(
     cancel: &CancelToken,
     window: &mut Instant,
     lane: &mut FallbackLane,
-    following: &mut dyn FnMut() -> Option<Ready>,
-    held: &mut Option<Ready>,
+    ready: &mut dyn ReadyQueue,
 ) -> UnitAdmission {
     let empty = pools
         .as_ref()
@@ -1859,9 +1947,7 @@ fn admit_unit(
                     .fold(screen_bytes, usize::saturating_add)
             });
             let started = Instant::now();
-            let result = run_fallback(
-                device, job, origin, reserved, following, held, out, gov, cancel, lane,
-            );
+            let result = run_fallback(device, job, origin, reserved, ready, out, gov, cancel, lane);
             // Fallback time belongs to the governor, not cascade load.
             *window += started.elapsed();
             if let Err(error) = result {
@@ -2145,7 +2231,6 @@ pub(crate) fn run(
                     parked.push_front(prepared);
                     break;
                 }
-                let mut held = None;
                 let admission = admit_unit(
                     prepared,
                     &mut pools,
@@ -2158,13 +2243,8 @@ pub(crate) fn run(
                     cancel,
                     &mut window,
                     &mut lane,
-                    &mut || parked.pop_front().map(Ready::Unit),
-                    &mut held,
+                    &mut parked,
                 );
-                // Only slot units wait in `parked`.
-                if let Some(Ready::Unit(prepared)) = held {
-                    parked.push_front(prepared);
-                }
                 match admission {
                     UnitAdmission::Done => {}
                     UnitAdmission::Held(prepared) => {
@@ -2355,8 +2435,6 @@ pub(crate) fn run(
                     prepared
                 }
             };
-            // `pending` is empty here, so it can hold the item after a
-            // fallback batch.
             match admit_unit(
                 prepared,
                 &mut pools,
@@ -2369,11 +2447,7 @@ pub(crate) fn run(
                 cancel,
                 &mut window,
                 &mut lane,
-                &mut || {
-                    preparation.fill(&mut jobs, salts, config, &mut eof, &mut prefer_salt);
-                    preparation.next()
-                },
-                &mut pending,
+                &mut preparation,
             ) {
                 UnitAdmission::Done => {}
                 UnitAdmission::Held(prepared) => {
@@ -4792,24 +4866,30 @@ mod tests {
         let footprint = sampler::model_footprint(&job.graph, &job.params, Kernel::Msa).unwrap();
         let concurrent = crate::capacity::instances(Kernel::Msa, 32);
         let needed = footprint.total(concurrent, 1);
-        assert_eq!(admit_batch(&job, 1, 0, needed).unwrap(), 1);
-        assert_eq!(admit_batch(&job, 1, 1_000, needed + 1_000).unwrap(), 1);
+        assert_eq!(
+            admit_batch(&[&job.graph], &job.params, 1, 0, needed).unwrap(),
+            1
+        );
+        assert_eq!(
+            admit_batch(&[&job.graph], &job.params, 1, 1_000, needed + 1_000).unwrap(),
+            1
+        );
         // A batch holds the problems the memory for all concurrent jobs
         // holds, and more only when the memory has room for them.
         assert_eq!(
-            admit_batch(&job, usize::MAX, 0, needed).unwrap(),
+            admit_batch(&[&job.graph], &job.params, usize::MAX, 0, needed).unwrap(),
             concurrent
         );
         let more = footprint.total(concurrent + 2, 1);
         assert_eq!(
-            admit_batch(&job, usize::MAX, 0, more).unwrap(),
+            admit_batch(&[&job.graph], &job.params, usize::MAX, 0, more).unwrap(),
             concurrent + 2
         );
         assert_eq!(
-            admit_batch(&job, concurrent + 1, 0, more).unwrap(),
+            admit_batch(&[&job.graph], &job.params, concurrent + 1, 0, more).unwrap(),
             concurrent + 1
         );
-        let refused = admit_batch(&job, 1, 1_000, needed + 999).unwrap_err();
+        let refused = admit_batch(&[&job.graph], &job.params, 1, 1_000, needed + 999).unwrap_err();
         assert!(
             matches!(&refused, SampleError::TooLarge(message) if message.contains("bytes usable")),
             "{refused:?}"
@@ -4819,9 +4899,37 @@ mod tests {
             quip_solver_core::SampleError::Capacity
         );
         assert!(matches!(
-            admit_batch(&job, 1, usize::MAX, usize::MAX - 1),
+            admit_batch(&[&job.graph], &job.params, 1, usize::MAX, usize::MAX - 1),
             Err(SampleError::TooLarge(_))
         ));
+        // Couplings of 250 and 251 milli each take `int8` storage alone, but
+        // their common divisor is 1, so together they take `int`. Memory for
+        // the seed's `int8` batch holds a pair of its own shape, not the pair.
+        let ring = |coupling: f64| {
+            let mut job = unit_ring(20_000);
+            job.graph.h = vec![0.0; 20_000];
+            job.graph.j = vec![coupling; 20_000];
+            job
+        };
+        let (quarter, near) = (ring(-0.25), ring(-0.251));
+        let narrow = sampler::model_footprint(&quarter.graph, &quarter.params, Kernel::Msa)
+            .unwrap()
+            .total(concurrent, 1);
+        for alone in [&quarter, &near] {
+            assert_eq!(
+                admit_batch(&[&alone.graph], &alone.params, 2, 0, narrow).unwrap(),
+                2
+            );
+        }
+        let pair = [&quarter.graph, &near.graph];
+        assert!(matches!(
+            admit_batch(&pair, &quarter.params, 2, 0, narrow),
+            Err(SampleError::TooLarge(_))
+        ));
+        let wide = sampler::batch_footprint(&pair, &quarter.params, Kernel::Msa)
+            .unwrap()
+            .total(concurrent, 1);
+        assert_eq!(admit_batch(&pair, &quarter.params, 2, 0, wide).unwrap(), 2);
     }
 
     /// A one-chunk fallback batch that retires after `retire_after` status
@@ -4829,6 +4937,8 @@ mod tests {
     struct FakeFallback {
         polls: std::cell::Cell<usize>,
         retire_after: Option<usize>,
+        /// Cancelled through watermark 1 at each status check.
+        cancel_on_poll: Option<CancelToken>,
     }
 
     impl FakeFallback {
@@ -4836,12 +4946,16 @@ mod tests {
             Self {
                 polls: std::cell::Cell::new(0),
                 retire_after,
+                cancel_on_poll: None,
             }
         }
     }
 
     impl Pending for FakeFallback {
         fn retired(&self) -> bool {
+            if let Some(cancel) = &self.cancel_on_poll {
+                cancel.cancel_through(1);
+            }
             self.polls.set(self.polls.get() + 1);
             self.retire_after
                 .is_some_and(|after| self.polls.get() > after)
@@ -4893,8 +5007,9 @@ mod tests {
     }
 
     /// A fallback batch whose chunk never retires refuses each of its jobs as
-    /// `DeviceBusy` once the stall watchdog's cutoff passes, and the next
-    /// fallback batch runs on a new queue, apart from the slot queue.
+    /// `DeviceBusy` once the stall watchdog's cutoff passes, even when their
+    /// watermark is cancelled during the wait, and the next fallback batch
+    /// runs on a new queue, apart from the slot queue.
     #[test]
     fn fallback_rejects_a_wedged_batch_as_busy() {
         if MetalDevice::device_count() == 0 {
@@ -4907,15 +5022,27 @@ mod tests {
         assert!(!std::ptr::eq(&*wedged_queue, &*device.queue));
         let (out, mut replies) = tokio::sync::mpsc::channel(2);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let group = vec![(job(0, 1), Origin::Stream), (job(1, 1), Origin::Stream)];
+        let watermarked = |id| StreamJob {
+            watermark: Some(1),
+            ..job(id, 1)
+        };
+        let group = vec![
+            (watermarked(0), Origin::Stream),
+            (watermarked(1), Origin::Stream),
+        ];
+        let cancel = CancelToken::default();
+        let wedged = FakeFallback {
+            cancel_on_poll: Some(cancel.clone()),
+            ..FakeFallback::new(None)
+        };
         std::thread::spawn(move || {
             let mut lane = lane;
             let result = finish_fallback(
-                Ok(FakeFallback::new(None)),
+                Ok(wedged),
                 group,
                 &out,
                 &FallbackGovernor { throttled: false },
-                &CancelToken::default(),
+                &cancel,
                 &mut lane,
             );
             let _ = done_tx.send((result.is_ok(), lane));
@@ -4986,8 +5113,7 @@ mod tests {
             input,
             Origin::Stream,
             usize::MAX,
-            &mut || None,
-            &mut None,
+            &mut VecDeque::new(),
             &out,
             &Governor,
             &CancelToken::default(),

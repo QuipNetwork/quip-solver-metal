@@ -2641,12 +2641,28 @@ pub fn model_footprint(
     params: &SampleParams,
     kernel: Kernel,
 ) -> Result<crate::capacity::Footprint, SampleError> {
+    batch_footprint(&[graph], params, kernel)
+}
+
+/// [`model_footprint`] of one batch of `graphs`, which share a topology and
+/// `params`' reads and sweeps: the coefficient storage the batch takes
+/// together, and the one-sweep limit for its problems.
+///
+/// # Errors
+///
+/// A capacity refusal, as [`encode_batch`] reports it.
+pub(crate) fn batch_footprint(
+    graphs: &[&IsingGraph],
+    params: &SampleParams,
+    kernel: Kernel,
+) -> Result<crate::capacity::Footprint, SampleError> {
+    let nodes = graphs.first().map_or(0, |graph| graph.num_nodes());
     validate_batch_within(
-        &[graph],
+        graphs,
         params,
         kernel,
         host_device_limits(),
-        I8Storage::batch_path(kernel, graph.num_nodes()),
+        I8Storage::batch_path(kernel, nodes),
         None,
         DenseMode::Auto,
         1,

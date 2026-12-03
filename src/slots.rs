@@ -166,10 +166,6 @@ impl PreparedInputs {
 
 pub(crate) type SlotId = usize;
 
-pub(crate) fn device_time_share(total: u64, count: usize, index: usize) -> u64 {
-    total / count as u64 + u64::from((index as u64) < total % count as u64)
-}
-
 fn checked_read_pointer<T>(
     contents: *mut std::ffi::c_void,
     length: u64,
@@ -282,6 +278,9 @@ pub(crate) struct SlotPool {
     command: Option<metal::CommandBuffer>,
     /// The span of the last command `take_checkpoints` retired.
     span: Option<StepSpan>,
+    /// GPU time of the commands `take_checkpoints` retired, since
+    /// [`Self::take_command_us`].
+    command_us: u64,
     /// Host time of the last commit, for [`StepSpan::committed`].
     committed: f64,
     faulted: bool,
@@ -392,6 +391,7 @@ impl SlotPool {
             steps: Vec::with_capacity(capacity),
             command: None,
             span: None,
+            command_us: 0,
             committed: 0.0,
             faulted: false,
             progress: (0, 0, 0.0, 0),
@@ -443,6 +443,11 @@ impl SlotPool {
     /// The span of the last retired step command, once.
     pub(crate) fn take_span(&mut self) -> Option<StepSpan> {
         self.span.take()
+    }
+
+    /// GPU time of the step commands retired since the last call, once.
+    pub(crate) fn take_command_us(&mut self) -> u64 {
+        std::mem::take(&mut self.command_us)
     }
     pub(crate) fn live(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
@@ -776,6 +781,7 @@ impl SlotPool {
             ));
         }
         let device_us = sampler::gpu_time_us(command);
+        self.command_us = self.command_us.saturating_add(device_us);
         self.span = sampler::gpu_span(command).map(|(start, end)| StepSpan {
             committed: self.committed,
             start,
@@ -790,19 +796,18 @@ impl SlotPool {
             .filter(|step| step.flags & SLOT_WRITE_OUTPUT != 0)
             .count();
         let mut checkpoints = Vec::with_capacity(output_count);
-        for (step_index, step) in self.steps.iter().enumerate() {
+        // Each slot active in the command was on the device for its whole
+        // interval, so each counts that interval once, beside the others.
+        let mut charged = vec![false; self.capacity()];
+        for step in &self.steps {
             let slot = step.slot as usize;
             let Some(r) = self.slots[slot].as_mut() else {
                 continue;
             };
             r.position += step.beta_count as usize;
-            // Attribute equal shares, distributing the integer remainder so
-            // per-job totals reconcile exactly with command-buffer time.
-            r.device_us = r.device_us.saturating_add(device_time_share(
-                device_us,
-                self.steps.len(),
-                step_index,
-            ));
+            if !std::mem::replace(&mut charged[slot], true) {
+                r.device_us = r.device_us.saturating_add(device_us);
+            }
             if step.flags & SLOT_WRITE_OUTPUT != 0 {
                 // SAFETY: the completed output step initialized this live
                 // slot's region. read_pointer checked the mapping and byte
@@ -1056,19 +1061,6 @@ mod tests {
     }
 
     #[test]
-    fn device_time_shares_conserve_command_time() {
-        for count in [1, 2, 20, 40] {
-            for total in [0, 1, 19, 20, 21, 1250243] {
-                let shares: Vec<_> = (0..count)
-                    .map(|index| device_time_share(total, count, index))
-                    .collect();
-                assert_eq!(shares.iter().sum::<u64>(), total);
-                assert!(shares.iter().max().unwrap() - shares.iter().min().unwrap() <= 1);
-            }
-        }
-    }
-
-    #[test]
     fn prepared_coefficients_match_slot_quantization() {
         let graph = advantage2_system1(7);
         let topology = SelfFeedingTopology::build_with_advantage2_coloring(&graph);
@@ -1180,8 +1172,8 @@ mod tests {
             assert!(pool.commit_step(32, 32).unwrap());
             pool.wait();
             let command_us = sampler::gpu_time_us(pool.command.as_ref().unwrap());
-            for (slot, us) in expected_us.iter_mut().enumerate() {
-                *us += device_time_share(command_us, 3, slot);
+            for us in &mut expected_us {
+                *us += command_us;
             }
             assert_eq!(
                 pool.take_checkpoints().unwrap().len(),
