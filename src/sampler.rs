@@ -692,7 +692,7 @@ pub(crate) fn time_one_sweep(
             batch.pipeline_name
         )));
     }
-    let total_us: u64 = batch.chunk_us().iter().sum();
+    let total_us = batch.gpu_time_us();
     Ok(SweepTiming {
         nodes,
         storage: batch.storage,
@@ -1381,15 +1381,154 @@ pub struct Tuning {
     pub msa_exact_neglog: bool,
 }
 
-/// Split a beta schedule into chunks whose dispatches each land near
-/// [`TARGET_DISPATCH_MS`].
+/// Compact chunk schedule: O(1) host memory for rung and sweep-window plans
+/// and O(pieces per sweep) for colour/block-part plans, so long schedules
+/// never materialize a per-sweep `Vec<Chunk>`.
+#[derive(Clone, Debug)]
+enum ChunkPlan {
+    /// Each sweep splits into `pieces` of `(part_start, part_count)`,
+    /// repeated for every `(beta_idx, sweep)`.
+    Parts {
+        num_betas: i32,
+        sweeps_per: i32,
+        pieces: Vec<(i32, i32)>,
+    },
+    /// Each rung splits into sweep windows of up to `window` sweeps.
+    Windows {
+        num_betas: i32,
+        sweeps_per: i32,
+        window: i32,
+        parts: i32,
+    },
+    /// Whole rungs grouped in chunks of up to `betas_per_chunk` rungs.
+    Rungs {
+        num_betas: i32,
+        sweeps_per: i32,
+        betas_per_chunk: i32,
+        parts: i32,
+    },
+    /// Explicit chunk list from a test `plan_override`.
+    Explicit(Vec<Chunk>),
+}
+
+impl ChunkPlan {
+    fn len(&self) -> usize {
+        match self {
+            Self::Parts {
+                num_betas,
+                sweeps_per,
+                pieces,
+            } => usize::try_from(*num_betas)
+                .unwrap_or(0)
+                .saturating_mul(usize::try_from(*sweeps_per).unwrap_or(0))
+                .saturating_mul(pieces.len()),
+            Self::Windows {
+                num_betas,
+                sweeps_per,
+                window,
+                ..
+            } => {
+                let per_rung = usize::try_from(*sweeps_per)
+                    .unwrap_or(0)
+                    .div_ceil(usize::try_from(*window).unwrap_or(1).max(1));
+                usize::try_from(*num_betas)
+                    .unwrap_or(0)
+                    .saturating_mul(per_rung)
+            }
+            Self::Rungs {
+                num_betas,
+                betas_per_chunk,
+                ..
+            } => usize::try_from(*num_betas)
+                .unwrap_or(0)
+                .div_ceil(usize::try_from(*betas_per_chunk).unwrap_or(1).max(1)),
+            Self::Explicit(chunks) => chunks.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<Chunk> {
+        if index >= self.len() {
+            return None;
+        }
+        Some(match self {
+            Self::Parts {
+                sweeps_per, pieces, ..
+            } => {
+                let p = pieces.len();
+                let s = usize::try_from(*sweeps_per).unwrap_or(1).max(1);
+                let per_beta = s * p;
+                let beta_start = i32::try_from(index / per_beta).unwrap_or(i32::MAX);
+                let rem = index % per_beta;
+                let sweep_start = i32::try_from(rem / p).unwrap_or(i32::MAX);
+                let (part_start, part_count) = pieces[rem % p];
+                Chunk {
+                    beta_start,
+                    beta_count: 1,
+                    sweep_start,
+                    sweep_count: 1,
+                    part_start,
+                    part_count,
+                }
+            }
+            Self::Windows {
+                sweeps_per,
+                window,
+                parts,
+                ..
+            } => {
+                let win = usize::try_from(*window).unwrap_or(1).max(1);
+                let per_rung = usize::try_from(*sweeps_per).unwrap_or(1).div_ceil(win);
+                let beta_start = i32::try_from(index / per_rung).unwrap_or(i32::MAX);
+                let slot = index % per_rung;
+                let sweep_start = i32::try_from(slot * win).unwrap_or(i32::MAX);
+                let sweep_count = (*window).min(*sweeps_per - sweep_start);
+                Chunk {
+                    beta_start,
+                    beta_count: 1,
+                    sweep_start,
+                    sweep_count,
+                    part_start: 0,
+                    part_count: *parts,
+                }
+            }
+            Self::Rungs {
+                num_betas,
+                sweeps_per,
+                betas_per_chunk,
+                parts,
+            } => {
+                let step = usize::try_from(*betas_per_chunk).unwrap_or(1).max(1);
+                let beta_start = i32::try_from(index * step).unwrap_or(i32::MAX);
+                let beta_count = (*betas_per_chunk).min(*num_betas - beta_start);
+                let mut chunk = Chunk::rungs(
+                    beta_start,
+                    beta_count,
+                    usize::try_from(*sweeps_per).unwrap_or(1),
+                );
+                chunk.part_count = *parts;
+                chunk
+            }
+            Self::Explicit(chunks) => chunks[index],
+        })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Chunk> + '_ {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+
+    fn to_vec(&self) -> Vec<Chunk> {
+        self.iter().collect()
+    }
+}
+
+/// Split a beta schedule into a compact [`ChunkPlan`] whose dispatches each
+/// land near [`TARGET_DISPATCH_MS`].
 ///
-/// Returns chunks covering every sweep of `0..num_betas` in order. One sweep
-/// touches every spin of every sample, so a rung's cost is
-/// `threads * sweeps_per_beta * N` spin updates. When `windows` is set and
-/// one rung costs more than a dispatch's budget, each rung splits into
-/// windows of whole sweeps instead. `forced_rate` replaces the measured
-/// update rate, for tests.
+/// Covers every sweep of `0..num_betas` in order. One sweep touches every spin
+/// of every sample, so a rung's cost is `threads * sweeps_per_beta * N` spin
+/// updates. When `windows` is set and one rung costs more than a dispatch's
+/// budget, each rung splits into windows of whole sweeps instead. `forced_rate`
+/// replaces the measured update rate, for tests.
 ///
 /// All kernels can resume mid-schedule: the first chunk initializes, any
 /// other restores the carry-over state the previous chunk wrote.
@@ -1406,7 +1545,7 @@ pub struct Tuning {
     clippy::too_many_arguments,
     reason = "part_nodes is the sweep split beside the existing plan inputs"
 )]
-fn chunk_plan(
+fn build_chunk_plan(
     kernel: Kernel,
     dims: &BatchDims,
     groups: usize,
@@ -1415,18 +1554,17 @@ fn chunk_plan(
     windows: bool,
     forced_rate: Option<f64>,
     part_nodes: &[usize],
-) -> Vec<Chunk> {
+) -> ChunkPlan {
     let num_betas = dims.num_betas.max(1);
     let sweeps_per = dims.sweeps_per.max(1);
+    let sweeps_i = i32::try_from(sweeps_per).unwrap_or(i32::MAX);
     let per_sweep = (dims.num_threads as f64) * (dims.n.max(1) as f64) * cost;
     let per_beta = per_sweep * sweeps_per as f64;
     let budget = dispatch_budget(kernel, groups, in_flight, forced_rate);
     let parts = part_nodes.len().max(1);
     let parts_i = i32::try_from(parts).unwrap_or(i32::MAX);
 
-    let mut plan = Vec::new();
     if parts > 1 && per_sweep > budget {
-        let sweeps = i32::try_from(sweeps_per).unwrap_or(i32::MAX);
         let total = part_nodes.iter().sum::<usize>().max(1) as f64;
         let part_cost = |part: usize| per_sweep * part_nodes[part] as f64 / total;
         // `(first part, parts)` of each chunk of one sweep.
@@ -1445,52 +1583,54 @@ fn chunk_plan(
             ));
             start = end;
         }
-        for beta_start in 0..num_betas {
-            for sweep_start in 0..sweeps {
-                for &(part_start, part_count) in &pieces {
-                    plan.push(Chunk {
-                        beta_start,
-                        beta_count: 1,
-                        sweep_start,
-                        sweep_count: 1,
-                        part_start,
-                        part_count,
-                    });
-                }
-            }
-        }
-        return plan;
+        return ChunkPlan::Parts {
+            num_betas,
+            sweeps_per: sweeps_i,
+            pieces,
+        };
     }
     if windows && sweeps_per > 1 && budget < per_beta.max(1.0) {
-        let sweeps = i32::try_from(sweeps_per).unwrap_or(i32::MAX);
-        let window = units_per_dispatch(budget, per_sweep, sweeps);
-        for beta_start in 0..num_betas {
-            let mut start = 0;
-            while start < sweeps {
-                let count = window.min(sweeps - start);
-                plan.push(Chunk {
-                    beta_start,
-                    beta_count: 1,
-                    sweep_start: start,
-                    sweep_count: count,
-                    part_start: 0,
-                    part_count: parts_i,
-                });
-                start += count;
-            }
-        }
-        return plan;
+        let window = units_per_dispatch(budget, per_sweep, sweeps_i);
+        return ChunkPlan::Windows {
+            num_betas,
+            sweeps_per: sweeps_i,
+            window,
+            parts: parts_i,
+        };
     }
     let betas_per_chunk = units_per_dispatch(budget, per_beta, num_betas);
-    let mut start = 0;
-    while start < num_betas {
-        let count = betas_per_chunk.min(num_betas - start);
-        let mut chunk = Chunk::rungs(start, count, sweeps_per);
-        chunk.part_count = parts_i;
-        plan.push(chunk);
-        start += count;
+    ChunkPlan::Rungs {
+        num_betas,
+        sweeps_per: sweeps_i,
+        betas_per_chunk,
+        parts: parts_i,
     }
-    plan
+}
+
+/// Materialize [`build_chunk_plan`] into a `Vec<Chunk>` for callers that need
+/// an explicit slice (cluster window list and tests).
+#[expect(clippy::too_many_arguments, reason = "forwards to build_chunk_plan")]
+fn chunk_plan(
+    kernel: Kernel,
+    dims: &BatchDims,
+    groups: usize,
+    in_flight: usize,
+    cost: f64,
+    windows: bool,
+    forced_rate: Option<f64>,
+    part_nodes: &[usize],
+) -> Vec<Chunk> {
+    build_chunk_plan(
+        kernel,
+        dims,
+        groups,
+        in_flight,
+        cost,
+        windows,
+        forced_rate,
+        part_nodes,
+    )
+    .to_vec()
 }
 
 /// The command buffers of one Otsuka cluster anneal.
@@ -1683,6 +1823,41 @@ static ENERGY_AUDIT_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// One device-energy job in this many is rescored on the host.
 const ENERGY_AUDIT_EVERY: u64 = 1000;
 
+/// The executed schedule shape Metal runs for `params`: effective
+/// `sweeps_per_beta`, rung count (`(num_sweeps / sweeps_per_beta).max(1)`),
+/// and total executed sweeps (`rungs * sweeps_per_beta`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScheduleDims {
+    pub(crate) sweeps_per_beta: usize,
+    pub(crate) rungs: usize,
+    pub(crate) executed_sweeps: usize,
+}
+
+/// Derive the schedule dimensions Metal executes, refusing overflow or
+/// requested / executed sweeps past [`MAX_SWEEPS`].
+pub(crate) fn schedule_dims(params: &SampleParams) -> Result<ScheduleDims, SampleError> {
+    let sweeps_per_beta = params.sweeps_per_beta.max(1);
+    let rungs = (params.num_sweeps / sweeps_per_beta).max(1);
+    let executed_sweeps = rungs.checked_mul(sweeps_per_beta).ok_or_else(|| {
+        SampleError::TooLarge(format!(
+            "num_sweeps={} with sweeps_per_beta={sweeps_per_beta} overflows Metal sampler limit {MAX_SWEEPS}",
+            params.num_sweeps
+        ))
+    })?;
+    if params.num_sweeps > MAX_SWEEPS || executed_sweeps > MAX_SWEEPS {
+        return Err(SampleError::TooLarge(format!(
+            "num_sweeps={} (executed_sweeps={executed_sweeps}, sweeps_per_beta={sweeps_per_beta}) \
+             exceeds Metal sampler limit {MAX_SWEEPS}",
+            params.num_sweeps
+        )));
+    }
+    Ok(ScheduleDims {
+        sweeps_per_beta,
+        rungs,
+        executed_sweeps,
+    })
+}
+
 /// The physical graph a kernel executes: `graph` with constant self-loops
 /// `(u, u)` stripped, or borrowed directly when none are present.
 pub(crate) fn physical_graph(graph: &IsingGraph) -> std::borrow::Cow<'_, IsingGraph> {
@@ -1794,8 +1969,8 @@ impl CachedTopology {
 /// Bytes [`TopologyCache::get_or_build`] allocates for the CSR topology of
 /// `graph` with `four_color`: `row_ptr`, `col_ind`, and the colour starts,
 /// counts, and nodes, each at least one `int`. The colouring is the one
-/// `host_topology` builds, so the colour arrays hold one entry per
-/// class.
+/// `host_topology` builds, so `starts` and `counts` hold one entry per class
+/// and `nodes` holds one entry per node.
 pub(crate) fn csr_topology_bytes(graph: &IsingGraph, four_color: bool) -> [usize; 5] {
     let colors = SelfFeedingTopology::colors_only(graph, four_color).colors;
     let int = |entries: usize| entries.max(1).saturating_mul(4);
@@ -2087,10 +2262,22 @@ fn pooled_from_slice<T: Copy>(
 pub(crate) struct EncodedBatch {
     /// Energies come from the kernel's `final_energies` buffer instead of the host rescore.
     device_energy: bool,
-    /// Command buffers in submission order. A long anneal is split across
-    /// several so no single one trips the macOS GPU watchdog; the last carries
-    /// the final state. See [`TARGET_DISPATCH_MS`].
-    pub(crate) cmds: Vec<metal::CommandBuffer>,
+    /// The single active (in-flight or most recently completed) command buffer.
+    /// Completed command buffers are retired into the running timing/status
+    /// aggregates before the next chunk commits, keeping host memory bounded
+    /// by the in-flight window regardless of total sweep count.
+    active_cmd: Option<metal::CommandBuffer>,
+    /// Number of chunks committed so far.
+    committed_chunks: usize,
+    /// Accumulated GPU microseconds across already-retired command buffers.
+    retired_gpu_us: u64,
+    /// Longest already-retired chunk in microseconds.
+    retired_max_chunk_us: u64,
+    /// First non-`Completed` status observed on an already-retired chunk.
+    retired_failed: Option<metal::MTLCommandBufferStatus>,
+    /// Per-chunk GPU microseconds, recorded only when a caller opts in via
+    /// [`Self::enable_chunk_timings`] (tests and measurement harnesses).
+    chunk_timings: Option<Vec<u64>>,
     d_samples: metal::Buffer,
     n: usize,
     num_reads: usize,
@@ -2117,7 +2304,7 @@ pub(crate) struct EncodedBatch {
     num_colors: i32,
     groups: usize,
     threads_per_group: usize,
-    plan: Vec<Chunk>,
+    plan: ChunkPlan,
     /// Colour classes or node blocks in one sweep. A part chunk's
     /// `part_count` is 1, so the kernel reads the total from here.
     num_parts: i32,
@@ -2135,21 +2322,48 @@ pub(crate) struct EncodedBatch {
 }
 
 impl EncodedBatch {
+    /// Record per-chunk GPU timings for [`Self::chunk_us`] (opt-in for tests
+    /// and measurement harnesses; left off in production so memory stays O(1)).
+    fn enable_chunk_timings(&mut self) {
+        if self.chunk_timings.is_none() {
+            self.chunk_timings = Some(Vec::new());
+        }
+    }
+
+    /// Fold a finished `active_cmd` into the running aggregates and release
+    /// its Metal handle, returning its `(start, end)` GPU span if present.
+    fn retire_active(&mut self) -> Option<(f64, f64)> {
+        let cmd = self.active_cmd.take()?;
+        let status = cmd.status();
+        if status != metal::MTLCommandBufferStatus::Completed && self.retired_failed.is_none() {
+            self.retired_failed = Some(status);
+        }
+        let span = gpu_span(&cmd);
+        let us = gpu_time_us(&cmd);
+        self.retired_gpu_us = self.retired_gpu_us.saturating_add(us);
+        self.retired_max_chunk_us = self.retired_max_chunk_us.max(us);
+        if let Some(timings) = &mut self.chunk_timings {
+            timings.push(us);
+        }
+        span
+    }
+
     /// Submit one chunk after its predecessor retires, checking cancellation
     /// immediately before commit. Preparing all command buffers up front can
     /// deadlock at Metal's queue limit of 64 outstanding command buffers.
     pub(crate) fn commit_next(&mut self, mut cancelled: impl FnMut() -> bool) -> bool {
         if cancelled()
             || self
-                .cmds
-                .last()
+                .active_cmd
+                .as_ref()
                 .is_some_and(|cmd| cmd.status() != metal::MTLCommandBufferStatus::Completed)
         {
             return false;
         }
-        let Some(&chunk) = self.plan.get(self.cmds.len()) else {
+        let Some(chunk) = self.plan.get(self.committed_chunks) else {
             return false;
         };
+        let _ = self.retire_active();
         let cmd = self.queue.new_command_buffer().to_owned();
         let encoder = cmd.new_compute_command_encoder();
         self.encode_chunk(encoder, chunk);
@@ -2158,7 +2372,8 @@ impl EncodedBatch {
             return false;
         }
         cmd.commit();
-        self.cmds.push(cmd);
+        self.active_cmd = Some(cmd);
+        self.committed_chunks += 1;
         true
     }
 
@@ -2258,7 +2473,7 @@ impl EncodedBatch {
     /// True once the last committed chunk has retired, completed or failed,
     /// or when nothing is committed yet.
     pub(crate) fn retired(&self) -> bool {
-        self.cmds.last().is_none_or(|cmd| {
+        self.active_cmd.as_ref().is_none_or(|cmd| {
             matches!(
                 cmd.status(),
                 metal::MTLCommandBufferStatus::Completed | metal::MTLCommandBufferStatus::Error
@@ -2278,10 +2493,10 @@ impl EncodedBatch {
         &self.queue
     }
 
-    /// Block until the last chunk retires. Earlier chunks are ordered ahead of
-    /// it on the same queue, so waiting on the tail waits for all of them.
+    /// Block until the last chunk retires. Earlier chunks already retired
+    /// before this one committed.
     pub(crate) fn wait_until_completed(&self) {
-        if let Some(last) = self.cmds.last() {
+        if let Some(last) = &self.active_cmd {
             last.wait_until_completed();
         }
     }
@@ -2291,41 +2506,54 @@ impl EncodedBatch {
     /// through leaves the persistent state garbage, so the whole batch's
     /// samples are suspect.
     pub(crate) fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus> {
-        self.cmds
-            .iter()
-            .map(|c| c.status())
-            .find(|s| *s != metal::MTLCommandBufferStatus::Completed)
+        self.retired_failed.or_else(|| {
+            self.active_cmd
+                .as_ref()
+                .map(|c| c.status())
+                .filter(|s| *s != metal::MTLCommandBufferStatus::Completed)
+        })
     }
 
     /// Total GPU execution time across chunks, microseconds.
     pub(crate) fn gpu_time_us(&self) -> u64 {
-        self.cmds.iter().map(|c| gpu_time_us(c)).sum()
+        self.retired_gpu_us
+            .saturating_add(self.active_cmd.as_ref().map_or(0, |c| gpu_time_us(c)))
     }
 
     /// Longest single chunk, microseconds — the quantity the macOS GPU watchdog
     /// actually judges. The sum above says how much work ran; this says whether
     /// any one command buffer got close to the abort threshold.
     pub(crate) fn max_chunk_us(&self) -> u64 {
-        self.cmds.iter().map(|c| gpu_time_us(c)).max().unwrap_or(0)
+        self.retired_max_chunk_us
+            .max(self.active_cmd.as_ref().map_or(0, |c| gpu_time_us(c)))
     }
 
-    /// GPU time of each command buffer, in order, microseconds.
+    /// GPU time of each command buffer, in order, microseconds (populated when
+    /// [`Self::enable_chunk_timings`] was called before committing).
     pub(crate) fn chunk_us(&self) -> Vec<u64> {
-        self.cmds.iter().map(|c| gpu_time_us(c)).collect()
+        let mut out = self.chunk_timings.clone().unwrap_or_default();
+        if let Some(cmd) = &self.active_cmd {
+            out.push(gpu_time_us(cmd));
+        }
+        out
     }
 
     /// Number of command buffers this batch was split into.
     pub(crate) fn chunk_count(&self) -> usize {
         self.plan.len()
     }
+
+    /// Number of chunks committed so far.
+    pub(crate) fn committed_chunks(&self) -> usize {
+        self.committed_chunks
+    }
 }
 
 impl Drop for EncodedBatch {
     fn drop(&mut self) {
-        // Give every pooled buffer back when `cmds` is empty or every command
-        // buffer has status `Completed` or `Error`. Otherwise drop them: the
-        // GPU may still be using them.
-        let retired = self.cmds.iter().all(|cmd| {
+        // Earlier chunks already retired before being released; give every
+        // pooled buffer back when no active command buffer is still running.
+        let retired = self.active_cmd.as_ref().is_none_or(|cmd| {
             matches!(
                 cmd.status(),
                 metal::MTLCommandBufferStatus::Completed | metal::MTLCommandBufferStatus::Error
@@ -2708,6 +2936,8 @@ struct ValidBatch<'a> {
     /// The acceptance arithmetic of a sparse weighted multi-spin batch,
     /// which the admission priced. [`MsaLane::I32`] on every other batch.
     weighted_lane: MsaLane,
+    /// Executed schedule dimensions derived once from `params`.
+    schedule: ScheduleDims,
 }
 
 /// Whether a batch may take dense-matrix storage ([`Storage::Dense`]).
@@ -2836,15 +3066,10 @@ fn validate_batch_inner<'a>(
             "graph N={n} exceeds {kernel:?} kernel limit {cap}"
         )));
     }
-    if params.num_sweeps > MAX_SWEEPS {
-        // No defense in depth here: nothing upstream bounds `num_sweeps` at
-        // all (see `MAX_SWEEPS`), so this is the only gate between a hostile
-        // coordinator and an unbounded beta-schedule allocation.
-        return Err(SampleError::TooLarge(format!(
-            "num_sweeps={} exceeds Metal sampler limit {MAX_SWEEPS}",
-            params.num_sweeps
-        )));
-    }
+    // Guard both requested and executed sweeps (rungs * sweeps_per_beta)
+    // against `MAX_SWEEPS`; `check_job_limits`, `combined::eligibility`, and
+    // `capacity::check_ladders` enforce the same derived schedule dimensions.
+    let schedule = schedule_dims(params)?;
     let mut rep = batch_representation(graphs, kernel)?;
     if kernel == Kernel::Msa {
         if msa_weighted_lane.is_some() {
@@ -2911,6 +3136,7 @@ fn validate_batch_inner<'a>(
     let shape = model_shape(
         first,
         params,
+        schedule.rungs,
         rep,
         unit,
         i8_scale.is_some(),
@@ -2929,6 +3155,7 @@ fn validate_batch_inner<'a>(
             ));
         }
     }
+    let four_color = kernel == Kernel::Msa && msa_four_color();
     let footprint = admit_shape(
         kernel,
         &shape,
@@ -2939,6 +3166,7 @@ fn validate_batch_inner<'a>(
         over_budget,
         graphs.len(),
         in_flight,
+        Some((first, four_color)),
     )?;
     Ok(ValidBatch {
         first,
@@ -2956,6 +3184,7 @@ fn validate_batch_inner<'a>(
         } else {
             csr_lane
         },
+        schedule,
     })
 }
 
@@ -2974,7 +3203,7 @@ fn validate_batch_inner<'a>(
 /// rule.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the shape, its limits, the storage switch, and the batch geometry"
+    reason = "the shape, its limits, the storage switch, batch geometry, and concrete graph"
 )]
 fn admit_shape(
     kernel: Kernel,
@@ -2986,6 +3215,7 @@ fn admit_shape(
     over_budget: Option<String>,
     problems: usize,
     in_flight: usize,
+    concrete_graph: Option<(&IsingGraph, bool)>,
 ) -> Result<crate::capacity::Footprint, SampleError> {
     let too_large = |e: crate::capacity::CapacityError| {
         SampleError::TooLarge(format!("{kernel:?} model of {} nodes: {e}", shape.nodes))
@@ -3020,10 +3250,11 @@ fn admit_shape(
     // `problems`.
     crate::capacity::check_indices(kernel, footprint.storage, shape, problems)
         .map_err(too_large)?;
-    // One part must fit one chunk. The four pipelines that split a sweep are
-    // judged on that part; every other tier is judged on the whole sweep. A
-    // model that fails the tier the footprint chose has no other tier.
-    check_one_sweep(&SweepShape {
+    // One part must fit one chunk. Shape-only admission stays conservative on
+    // incomplete dense colourings; for a concrete dense MSA/Gibbs job whose
+    // whole-sweep estimate fails (within the dense Gibbs threadgroup cap),
+    // price the largest actual colour class before rejecting.
+    let sweep = SweepShape {
         kernel,
         storage: footprint.storage,
         nodes: shape.nodes,
@@ -3033,7 +3264,32 @@ fn admit_shape(
         reads: simd_rounded_reads(shape.reads),
         in_flight,
         cores: host_gpu_cores(),
-    })?;
+    };
+    if let Err(err) = check_one_sweep(&sweep) {
+        let can_split_classes = matches!(
+            (kernel, footprint.storage),
+            (Kernel::Msa | Kernel::Gibbs, Storage::Dense)
+        ) && !(kernel == Kernel::Gibbs && shape.nodes > GIBBS_MAX_NODES);
+        if can_split_classes {
+            if let Some((graph, four_color)) = concrete_graph {
+                let sweep_ms = one_sweep_ms(&sweep);
+                let colors = SelfFeedingTopology::colors_only(graph, four_color).colors;
+                let max_class = usize::try_from(colors.counts.iter().copied().max().unwrap_or(0))
+                    .unwrap_or(shape.nodes);
+                let part_ms = sweep_ms * (max_class as f64) / (shape.nodes.max(1) as f64);
+                if part_ms <= ONE_PART_MAX_MS {
+                    return Ok(footprint);
+                }
+                return Err(SampleError::TooLarge(format!(
+                    "{kernel:?} model of {} nodes: largest colour class ({max_class} nodes) of one \
+                     dense-matrix sweep is estimated at {part_ms:.3} ms for {problems} problems of \
+                     {} reads, past the {ONE_PART_MAX_MS:.0} ms limit of one chunk",
+                    shape.nodes, sweep.reads
+                )));
+            }
+        }
+        return Err(err);
+    }
     Ok(footprint)
 }
 
@@ -3086,6 +3342,7 @@ pub(crate) fn session_admits_shape(
         None,
         1,
         1,
+        None,
     ) else {
         return false;
     };
@@ -3121,6 +3378,7 @@ fn batch_i8_scale(graphs: &[&IsingGraph], rep: Representation, allow: bool) -> O
 fn model_shape(
     graph: &IsingGraph,
     params: &SampleParams,
+    rungs: usize,
     rep: Representation,
     unit: bool,
     i8_csr: bool,
@@ -3139,8 +3397,8 @@ fn model_shape(
         } else {
             rep.precision()
         },
-        // `num_sweeps` bounds the beta schedule length from above.
-        betas: params.num_sweeps,
+        // Priced by actual executed rungs rather than raw `num_sweeps`.
+        betas: rungs,
         reads: params.num_reads,
     }
 }
@@ -3807,9 +4065,9 @@ fn encode_batch_storage(
     } else {
         graphs
     };
-    // `K`, the spin words the weighted multi-spin kernel keeps in threadgroup
-    // memory. A model past it runs the spill build (`int8_t` when its
-    // coefficients fit, otherwise `int`).
+    // `K`, the spin words the multi-spin kernels keep in threadgroup memory. A
+    // model past `K` runs a spill build (unit, `int8_t` weighted, `int`
+    // weighted, or `float`).
     let tg_limit = device.device.max_threadgroup_memory_length() as usize;
     let k = msa_shared_spins(tg_limit, tuning.shared_spins_cap);
     let past_k = kernel == Kernel::Msa && graphs.first().is_some_and(|g| g.num_nodes() > k);
@@ -3835,6 +4093,7 @@ fn encode_batch_storage(
         footprint: _,
         unit,
         weighted_lane,
+        schedule,
     } = validate_batch_inner(
         graphs,
         params,
@@ -3886,8 +4145,8 @@ fn encode_batch_storage(
 
     // Each problem runs its own ladder of `rungs` rungs: problem `p`'s rung
     // `r` is entry `p * rungs + r` of the beta buffer and of the wide rungs.
-    let sweeps_per = params.sweeps_per_beta.max(1);
-    let rungs = (params.num_sweeps / sweeps_per).max(1);
+    let sweeps_per = schedule.sweeps_per_beta;
+    let rungs = schedule.rungs;
     let staging_budget =
         usize::try_from(device.device.recommended_max_working_set_size()).unwrap_or(usize::MAX);
     let max_buffer = usize::try_from(device.device.max_buffer_length()).unwrap_or(usize::MAX);
@@ -4335,15 +4594,16 @@ fn encode_batch_storage(
     };
     debug_assert!(part_nodes.is_empty() || part_nodes.len() == parts);
     let plan = match plan_override {
-        Some(p) => p
-            .iter()
-            .map(|&(start, count)| {
-                let mut chunk = Chunk::rungs(start, count, sweeps_per);
-                chunk.part_count = parts_i;
-                chunk
-            })
-            .collect(),
-        None => chunk_plan(
+        Some(p) => ChunkPlan::Explicit(
+            p.iter()
+                .map(|&(start, count)| {
+                    let mut chunk = Chunk::rungs(start, count, sweeps_per);
+                    chunk.part_count = parts_i;
+                    chunk
+                })
+                .collect(),
+        ),
+        None => build_chunk_plan(
             kernel,
             &dims,
             groups,
@@ -4480,7 +4740,12 @@ fn encode_batch_storage(
             && !wide
             && !float
             && graphs.iter().all(|g| device_energy_exact(g)),
-        cmds: Vec::with_capacity(plan.len()),
+        active_cmd: None,
+        committed_chunks: 0,
+        retired_gpu_us: 0,
+        retired_max_chunk_us: 0,
+        retired_failed: None,
+        chunk_timings: None,
         d_samples: out.samples.clone(),
         n,
         num_reads,
@@ -4525,14 +4790,16 @@ fn pad_i32(v: &[i32]) -> Vec<i32> {
     }
 }
 
-/// Harvest a batch that committed every planned chunk. A cancel between
-/// parts leaves the plan unfinished, and the samples of that prefix are not
-/// a result.
+/// Harvest a batch that committed every planned chunk.
+///
+/// Production callers drive `commit_next` synchronously and stop on cancel
+/// without calling this function; returning `SampleError::Driver` here guards
+/// against harvesting partial output if a caller skips the completion check.
 fn harvest_if_complete(
     batch: &EncodedBatch,
     graphs: &[&IsingGraph],
 ) -> Result<Vec<Vec<SamplerResult>>, SampleError> {
-    if batch.cmds.len() != batch.plan.len() {
+    if batch.committed_chunks != batch.plan.len() {
         return Err(SampleError::Driver("cancelled before the last part".into()));
     }
     harvest_batch(batch, graphs)
@@ -4781,12 +5048,7 @@ fn check_job_limits(params: &SampleParams, kernel: Kernel) -> Result<(), SampleE
             kernel_max_reads(kernel)
         )));
     }
-    if params.num_sweeps > MAX_SWEEPS {
-        return Err(SampleError::TooLarge(format!(
-            "num_sweeps={} exceeds Metal sampler limit {MAX_SWEEPS}",
-            params.num_sweeps
-        )));
-    }
+    let _ = schedule_dims(params)?;
     Ok(())
 }
 
@@ -4887,6 +5149,9 @@ pub fn sample_load_tuned(
             break;
         };
         batch.wait_until_completed();
+        if let Some(span) = batch.retire_active() {
+            spans.push(span);
+        }
         if batch.commit_next(|| false) {
             live.push_back((index, batch));
             continue;
@@ -4896,11 +5161,10 @@ pub fn sample_load_tuned(
                 "metal command buffer did not complete: status {status:?}"
             )));
         }
-        if batch.cmds.len() != batch.plan.len() {
+        if batch.committed_chunks != batch.plan.len() {
             return Err(SampleError::Driver("cancelled before the last part".into()));
         }
-        spans.extend(batch.cmds.iter().filter_map(|cmd| gpu_span(cmd)));
-        command_buffers += batch.cmds.len();
+        command_buffers += batch.committed_chunks;
         if index == 0 {
             let mut reads = harvest_leading(&batch, &[graph])?.remove(0);
             reads.truncate(params.num_reads.max(1));
@@ -5007,6 +5271,7 @@ fn run_planned(
         tuning,
         DenseMode::Auto,
     )?;
+    batch.enable_chunk_timings();
     while batch.commit_next(|| false) {
         batch.wait_until_completed();
     }
@@ -5029,7 +5294,7 @@ fn run_planned(
     samples.truncate(params.num_reads.max(1));
     Ok(TunedRun {
         reads: samples,
-        plan: batch.plan.clone(),
+        plan: batch.plan.to_vec(),
         max_chunk_us: batch.max_chunk_us(),
         chunk_us: batch.chunk_us(),
         gpu_time_us: batch.gpu_time_us(),
@@ -5266,10 +5531,10 @@ mod tests {
     }
 
     /// Largest command buffer of milli MSA batches past one row chunk: a
-    /// weighted circulant of degree 62 on MSA_MAX_NODES nodes, which takes the
-    /// dense weighted pipeline on `int` storage, a unit circulant of the same
-    /// shape on `msa_unit_dense`, and a Float32 circulant for reference. At 128
-    /// sweeps per
+    /// weighted circulant of degree 62 on MSA_MAX_NODES nodes (using `int8_t`
+    /// storage when scaled coefficients fit, otherwise `int`), a unit
+    /// circulant of the same shape on `msa_unit_dense`, and a Float32
+    /// circulant for reference. At 128 sweeps per
     /// beta the plan is one rung per chunk, its floor, so the kernel sets the
     /// chunk time; at one sweep per beta the plan groups rungs, so
     /// [`WEIGHTED_MSA_DENSE_COST_FACTOR`] sets it. Run:
@@ -5439,6 +5704,7 @@ mod tests {
             DenseMode::Off,
         )
         .unwrap();
+        batch.enable_chunk_timings();
         while batch.commit_next(|| false) {
             batch.wait_until_completed();
         }
@@ -5869,13 +6135,34 @@ mod tests {
         .unwrap();
         assert_eq!(admitted_above.storage, Storage::Dense);
         check_one_sweep(&dense_shape(Kernel::Msa, 4_899)).unwrap();
-        // A colouring that is not one node per class stays one part. One
-        // missing edge is enough: the whole sweep is still past 400 ms.
+        // Shape-only admission has no colouring, so an incomplete dense shape
+        // stays whole-sweep (conservative advertised capacity). Concrete batch
+        // admission prices the largest actual colour class before rejecting:
+        // dropping one edge from K_4899 leaves max colour class 2, so it fits
+        // dense; a bipartite graph with a class of 2,450+ rows past 400 ms is
+        // still refused.
         let mut incomplete = dense_shape(Kernel::Msa, 4_899);
         incomplete.degree = 4_897.0;
         let err = check_one_sweep(&incomplete).unwrap_err();
         let msg = too_large_msg(err);
         assert!(msg.contains("one dense-matrix sweep"), "{msg}");
+        let minus_one = IsingGraph::new(
+            above.h.clone(),
+            above.j[..above.j.len() - 1].to_vec(),
+            above.edges[..above.edges.len() - 1].to_vec(),
+        );
+        let admitted_minus_one = validate_batch_within(
+            &[&minus_one],
+            &p,
+            Kernel::Msa,
+            host_device_limits(),
+            I8Storage::ALL,
+            None,
+            DenseMode::Auto,
+            1,
+        )
+        .expect("K_4899 minus one edge has max colour class 2 and fits dense");
+        assert_eq!(admitted_minus_one.storage, Storage::Dense);
     }
 
     /// A complete graph has one node per colour class, so one part of an
@@ -6953,6 +7240,18 @@ mod tests {
         let err = validate_batch(&[&g], &params(MAX_SWEEPS + 1), Kernel::Sa).unwrap_err();
         let msg = too_large_msg(err);
         assert!(msg.contains("num_sweeps"), "{msg}");
+        // One sweep requested with sweeps_per_beta > MAX_SWEEPS executes
+        // 1 * sweeps_per_beta sweeps on the single rung and must be refused.
+        let wide_rung = SampleParams {
+            num_reads: 32,
+            num_sweeps: 1,
+            sweeps_per_beta: MAX_SWEEPS + 1,
+            ..Default::default()
+        };
+        assert!(
+            validate_batch(&[&g], &wide_rung, Kernel::Sa).is_err(),
+            "executed sweeps past MAX_SWEEPS must be refused"
+        );
     }
 
     #[test]
@@ -6985,6 +7284,32 @@ mod tests {
     fn validate_batch_accepts_the_cap_exactly() {
         let g = ring();
         validate_batch(&[&g], &params(MAX_SWEEPS), Kernel::Sa).unwrap();
+        // A coarse schedule (16,000,000 sweeps at 1,000,000 sweeps per beta =
+        // 16 rungs) prices 16 ladder entries, not 16,000,000, so it fits a
+        // 64 MiB memory budget that cannot hold 16M ladder entries.
+        let coarse = SampleParams {
+            num_reads: 32,
+            num_sweeps: 16_000_000,
+            sweeps_per_beta: 1_000_000,
+            ..Default::default()
+        };
+        let tight = crate::capacity::DeviceLimits {
+            memory_bytes: 64 * 1024 * 1024,
+            max_buffer_bytes: 64 * 1024 * 1024,
+            ..*host_device_limits()
+        };
+        let batch = validate_batch_within(
+            &[&g],
+            &coarse,
+            Kernel::Sa,
+            &tight,
+            I8Storage::ALL,
+            None,
+            DenseMode::Auto,
+            1,
+        )
+        .expect("16-rung coarse schedule must fit a 64 MiB budget");
+        assert_eq!(batch.shape.betas, 16);
     }
 
     #[test]
@@ -7036,7 +7361,8 @@ mod tests {
         let graph = IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges);
         let msg = too_large_msg(admit_one(&graph, &params(32), Kernel::Msa).unwrap_err());
         assert!(
-            msg.contains("one dense-matrix sweep is estimated at 416.667 ms")
+            msg.contains("largest colour class (4937 nodes)")
+                && msg.contains("estimated at 411.417 ms")
                 && msg.contains("past the 400 ms limit"),
             "{msg}"
         );
@@ -8038,8 +8364,9 @@ mod tests {
             )
             .unwrap();
             batch.wait_until_completed();
-            assert!(
-                batch.cmds.is_empty(),
+            assert_eq!(
+                batch.committed_chunks(),
+                0,
                 "{kernel:?} submitted work before a cancellation checkpoint"
             );
         }
@@ -8067,7 +8394,11 @@ mod tests {
             cancel.cancel_through(1);
             batch.wait_until_completed();
             assert!(!batch.commit_next(|| cancel.is_cancelled(Some(1))));
-            assert_eq!(batch.cmds.len(), 1, "{kernel:?} ran cancelled chunks");
+            assert_eq!(
+                batch.committed_chunks(),
+                1,
+                "{kernel:?} ran cancelled chunks"
+            );
             assert!(batch.failed_status().is_none());
         }
     }
@@ -8107,7 +8438,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(batch.plan.len(), 8, "one colour class per part");
-        for (i, chunk) in batch.plan.iter().enumerate() {
+        for (i, chunk) in batch.plan.to_vec().iter().enumerate() {
             assert_eq!(chunk.beta_count, 1);
             assert_eq!(chunk.sweep_count, 1);
             assert_eq!(chunk.part_start, i as i32);
@@ -8124,7 +8455,7 @@ mod tests {
             batch.wait_until_completed();
         }
         assert!(!batch.commit_next(|| true));
-        assert_eq!(batch.cmds.len(), 3);
+        assert_eq!(batch.committed_chunks(), 3);
         let err = harvest_if_complete(&batch, &[&graph]).unwrap_err();
         assert!(
             driver_msg(err).contains("cancelled before the last part"),
@@ -8139,10 +8470,16 @@ mod tests {
                 .all(|&byte| byte == 0x5A)
         };
         assert!(unchanged, "a part wrote final samples before the last part");
+        let pooled_bytes: usize = batch
+            .pooled
+            .iter()
+            .map(|buf| usize::try_from(buf.length()).unwrap_or(0))
+            .sum();
         drop(batch);
-        assert!(
-            device.buffer_pool.allocated_bytes() > before,
-            "cancelled batch leaked its pooled buffers"
+        assert_eq!(
+            device.buffer_pool.allocated_bytes(),
+            before + pooled_bytes,
+            "cancelled batch did not return its exact pooled bytes"
         );
     }
 
@@ -8165,7 +8502,7 @@ mod tests {
             checks += 1;
             checks > 1
         }));
-        assert!(batch.cmds.is_empty());
+        assert_eq!(batch.committed_chunks(), 0);
     }
 
     /// The chunk plan of one problem of [`MAX_READS`] reads of a complete
@@ -8503,7 +8840,9 @@ mod tests {
                     let limit = msa_step_limit(n, groups, slice);
                     assert_eq!(
                         limit,
-                        chunk_plan(Kernel::Msa, &dims, groups, 2, 1.0, false, None, &[])[0]
+                        build_chunk_plan(Kernel::Msa, &dims, groups, 2, 1.0, false, None, &[])
+                            .get(0)
+                            .unwrap()
                             .beta_count as usize
                     );
                     assert!((1..=slice.min(MAX_SWEEPS)).contains(&limit));
@@ -8516,6 +8855,29 @@ mod tests {
             }
         }
         assert!(msa_step_limit(4577, 80, MAX_SWEEPS) < MAX_SWEEPS);
+        // A 16,777,216-sweep parted plan stays O(pieces per sweep) on the host
+        // without materializing a per-sweep Vec<Chunk>.
+        let big = BatchDims {
+            n: 1_000,
+            num_betas: MAX_SWEEPS as i32,
+            sweeps_per: 1,
+            num_threads: 32,
+            num_problems: 1,
+            num_reads: 32,
+            packed_size: 125,
+        };
+        let compact = build_chunk_plan(Kernel::Msa, &big, 1, 1, 1.0, true, Some(1.0), &[500, 500]);
+        assert_eq!(compact.len(), MAX_SWEEPS * 2);
+        let first = compact.get(0).unwrap();
+        assert_eq!(
+            (first.beta_start, first.part_start, first.part_count),
+            (0, 0, 1)
+        );
+        let last = compact.get(compact.len() - 1).unwrap();
+        assert_eq!(
+            (last.beta_start, last.part_start, last.part_count),
+            (MAX_SWEEPS as i32 - 1, 1, 1)
+        );
     }
 
     /// Chunk boundaries fall on rung boundaries, and every carry-over (the
@@ -8575,7 +8937,7 @@ mod tests {
                     );
                     let half = 64 * batch.packed_size;
                     let samples = read_i8_buffer(&batch.d_samples, problems.len() * half).unwrap();
-                    (samples, half, batch.cmds.len())
+                    (samples, half, batch.committed_chunks())
                 };
                 let mixed = [(graph, &params), (graph, &hot)];
                 let (whole, half, _) = run(&mixed, &[(0, 128)]);

@@ -1128,7 +1128,7 @@ fn finish_batch(inflight: InFlight, out: &Sender<StreamResult>, cancel: &CancelT
     // The watchdog judges a single command buffer, not the batch, so the max is
     // the number that matters for staying alive.
     tracing::debug!(
-        chunks = encoded.cmds.len(),
+        chunks = encoded.committed_chunks(),
         max_chunk_ms = encoded.max_chunk_us() / 1000,
         total_ms = device_access_time_us / 1000,
         "batch complete"
@@ -1397,7 +1397,7 @@ mod tests {
                 cancel.cancel_through(1);
                 inflight.encoded.wait_until_completed();
                 assert!(!inflight.commit_next(&cancel));
-                assert_eq!(inflight.encoded.cmds.len(), usize::from(committed));
+                assert_eq!(inflight.encoded.committed_chunks(), usize::from(committed));
                 let expected_time = inflight.encoded.gpu_time_us();
                 assert_eq!(expected_time > 0, committed);
                 let (out, mut results) = tokio::sync::mpsc::channel(4);

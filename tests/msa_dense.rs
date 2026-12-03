@@ -1011,7 +1011,7 @@ fn parted_dense_msa_matches_whole_sweeps() {
     let dev = MetalDevice::open(0).unwrap();
     let n = 256;
     let (graph, _) = planted_complete(n, Precision::Int32);
-    let p = params(32, 2, 1, 7);
+    let p = params(32, 4, 2, 7);
     let whole = run(
         &dev,
         &graph,
@@ -1040,11 +1040,11 @@ fn parted_dense_msa_matches_whole_sweeps() {
         "unparted plan {:#?}",
         plan_view(&whole.plan)
     );
-    assert_eq!(parted.plan.len(), n * 2, "one part per colour per sweep");
+    assert_eq!(parted.plan.len(), n * 4, "one part per colour per sweep");
     for (i, chunk) in parted.plan.iter().enumerate() {
-        assert_eq!(chunk.beta_start, i32::try_from(i / n).unwrap());
+        assert_eq!(chunk.beta_start, i32::try_from(i / (2 * n)).unwrap());
         assert_eq!(chunk.beta_count, 1);
-        assert_eq!(chunk.sweep_start, 0);
+        assert_eq!(chunk.sweep_start, i32::try_from((i / n) % 2).unwrap());
         assert_eq!(chunk.sweep_count, 1);
         assert_eq!(chunk.part_start, i32::try_from(i % n).unwrap());
         assert_eq!(chunk.part_count, 1);

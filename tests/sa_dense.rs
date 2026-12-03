@@ -200,7 +200,7 @@ fn the_largest_admitted_dense_sweep_runs() {
 fn a_complete_model_past_the_old_sweep_cap_runs_dense() {
     let dev = MetalDevice::open(0).unwrap();
     let (graph, _) = planted_complete(LIMIT_NODES + 1, Precision::Int32);
-    let p = params(32, 2, 1, 5);
+    let p = params(32, 4, 2, 5);
     // The local CSR build runs each sweep whole. The dense and global builds
     // resume each later block of a sweep from the carry-over, with the
     // node the sweep leaves out drawn once on block 0.

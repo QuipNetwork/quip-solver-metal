@@ -412,19 +412,35 @@ fn eligibility(
     let spill = past_msa_frame(kernel, n);
     // Every kernel runs a model past its frame on a spill build that the
     // capacity footprint bounds.
+    let schedule = crate::sampler::schedule_dims(params).ok();
     let mut metal = cfg.enable_metal
         && n <= crate::capacity::MAX_NODES
         && graph.edges.len() <= crate::advertised_edges(kernel)
-        && params.num_sweeps <= crate::sampler::MAX_SWEEPS;
+        && schedule.is_some();
     metal &= crate::sampler::kernel_representation(graph, kernel).is_ok_and(|rep| {
         if !metal || rep != crate::representation::Representation::Float32 {
             return true;
+        }
+        let Some(sched) = schedule else {
+            return false;
+        };
+        let limits = crate::sampler::host_device_limits();
+        if crate::capacity::check_ladders(
+            1,
+            sched.rungs,
+            false,
+            limits.usable_bytes(),
+            limits.max_buffer_bytes,
+        )
+        .is_err()
+        {
+            return false;
         }
         let physical = crate::sampler::physical_graph(graph);
         let (beta, _) = crate::sampler::build_beta_schedule(
             &physical,
             params.num_sweeps,
-            params.sweeps_per_beta,
+            sched.sweeps_per_beta,
             params.beta_range,
             params.schedule,
         );

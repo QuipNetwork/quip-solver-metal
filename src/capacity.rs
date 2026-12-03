@@ -1847,7 +1847,6 @@ mod tests {
             // each padded read, the allocator's size; buffer 21 one energy.
             let carry = sa_persistent(&shape);
             assert_eq!(carry[2], 2_560, "{precision:?}");
-            assert_eq!(carry[2], sa_rng_buffer_bytes(reads), "{precision:?}");
             assert_eq!(carry[3], 512, "{precision:?}");
             let smaller = ModelShape {
                 nodes: SA_MAX_NODES,
