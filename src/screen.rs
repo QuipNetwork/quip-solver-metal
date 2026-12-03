@@ -687,6 +687,79 @@ mod tests {
         assert_eq!(command.status(), metal::MTLCommandBufferStatus::Completed);
     }
 
+    /// Lease screens of the zero-field ring 0-1-2-3-0 at fixed beta 0.3:
+    /// every model slot of each word holds the same nonce, so a word is 32
+    /// reads of one model. Returns the ground reads of each word and the
+    /// exact Boltzmann ground probability.
+    fn ring_ground_counts(device: &MetalDevice) -> (Vec<usize>, f64) {
+        const BETA: f32 = 0.3;
+        const SEEDS: u32 = 8;
+        const WORDS: u32 = 48;
+        let nonce = [0x5a; 32];
+        let ring = IsingGraph::new(
+            vec![0.0; 4],
+            vec![1.0; 4],
+            vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+        );
+        let draw = Draw {
+            first_word: 4,
+            allowed_j: vec![-1, 1],
+        };
+        let (_, j) = crate::draw::draw_units(nonce, 4, 4, &[0], &draw.allowed_j).unwrap();
+        let j: Vec<f64> = j.iter().map(|&v| f64::from(v)).collect();
+        let energies: Vec<i64> = (0..16u32)
+            .map(|b| {
+                let spins: Vec<i8> = (0..4)
+                    .map(|i| if b >> i & 1 == 1 { 1 } else { -1 })
+                    .collect();
+                energy_milli(&spins, &ring.h, &j, &ring.edges)
+            })
+            .collect();
+        let ground = *energies.iter().min().unwrap();
+        assert_eq!(ground, -4_000, "the ring's lease draw is unfrustrated");
+        // Weights in whole energy units, relative to the ground state.
+        let weight = |e: i64| (-f64::from(BETA) * (e - ground) as f64 / 1000.0).exp();
+        let z: f64 = energies.iter().map(|&e| weight(e)).sum();
+        let p = energies.iter().filter(|&&e| e == ground).count() as f64 / z;
+
+        let cached = device
+            .topology_cache
+            .get_or_build(device, &ring, true)
+            .unwrap();
+        let key = key_words(nonce);
+        let rows = vec![key.as_slice(); GROUPS];
+        let schedule = [BETA; 256];
+        let mut bank =
+            ScreenBank::new(device, &ring, WORDS as usize, &[&schedule], Some(&draw)).unwrap();
+        let mut counts = Vec::new();
+        for s in 0..SEEDS {
+            // `push` stores `seed.max(1)`: distinct word seeds start at 1.
+            bank.clear();
+            for w in 0..WORDS {
+                bank.push(0, 1 + WORDS * s + w, &rows).unwrap();
+            }
+            run(device, &bank);
+            for w in 0..WORDS as usize {
+                let masks = bank.masks(w).unwrap();
+                for (e, &(ij, ji)) in cached.topo.edge_pos.iter().enumerate() {
+                    let expected = if j[e] < 0.0 { 0xff } else { 0 };
+                    for slot in [ij, ji] {
+                        assert_eq!(masks[slot as usize], expected, "seed {s} word {w} edge {e}");
+                    }
+                }
+                counts.push(
+                    (0..GROUPS)
+                        .map(|g| {
+                            let lanes = bank.energies(w, g).unwrap();
+                            lanes.iter().filter(|&&e| e == ground).count()
+                        })
+                        .sum(),
+                );
+            }
+        }
+        (counts, p)
+    }
+
     #[test]
     fn sign_bits_mark_negative_couplings() {
         let bits = sign_bits(&[
@@ -697,7 +770,9 @@ mod tests {
     }
 
     /// Every lane's device energy is its decoded spins' energy under its own
-    /// model, for a full word and for a partial one.
+    /// model, for a full word and for a partial one. At a fixed beta, the
+    /// 32 reads of one lease model in a word scatter as independent
+    /// Boltzmann samples.
     #[test]
     fn lane_energies_match_each_lanes_model() {
         if MetalDevice::device_count() == 0 {
@@ -840,6 +915,38 @@ mod tests {
                 assert_eq!(got, expected, "{n} nodes, gate {gate}");
             }
         }
+
+        // Reads with a shared draw move together once their states match,
+        // so whole words agree even where the pooled ground share is right. The per-word statistic has mean 1 and standard deviation
+        // sqrt(2 / words), about 0.07 at 384 words: 1.5 is seven of them.
+        let (counts, p) = ring_ground_counts(&device);
+        assert!((0.05..0.95).contains(&p), "ground share {p}");
+        let lanes = sampler::MSA_LANES as f64;
+        let total = counts.len() as f64 * lanes;
+        let share = counts.iter().sum::<usize>() as f64 / total;
+        let tolerance = 4.0 * (p * (1.0 - p) / total).sqrt();
+        let variance = lanes * p * (1.0 - p);
+        let dispersion = counts
+            .iter()
+            .map(|&k| (k as f64 - lanes * p).powi(2) / variance)
+            .sum::<f64>()
+            / counts.len() as f64;
+        #[expect(clippy::print_stderr, reason = "records the screen statistics")]
+        {
+            eprintln!(
+                "ring screen: share {share:.4} (tolerance {tolerance:.4}), Boltzmann {p:.4}, \
+                 dispersion {dispersion:.3} over {} words",
+                counts.len()
+            );
+        }
+        assert!(
+            (share - p).abs() < tolerance,
+            "screen ground share {share:.4}, Boltzmann {p:.4}"
+        );
+        assert!(
+            dispersion < 1.5,
+            "screen reads of a nonce merge: dispersion {dispersion:.3}"
+        );
     }
 
     /// In draw mode the device builds, from each lease nonce, the same

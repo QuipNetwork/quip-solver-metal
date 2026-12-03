@@ -76,6 +76,9 @@ one state make different moves:
 - `dense_unit_lanes_draw_independently` and
   `dense_and_sparse_unit_agree_in_distribution` in `tests/msa_dense.rs`.
 - `dense_reads_stay_distinct` in `tests/msa_spill.rs`.
+- `lane_energies_match_each_lanes_model` in `src/screen.rs`, for the lease
+  screen (`msa_screen`). One nonce fills every model slot of a word, and the
+  ground-state reads of each 32-lane word must scatter as independent samples.
 
 Do not delete, ignore, or loosen these tests. Add a fixed-beta case for each
 new kernel path before it merges.
