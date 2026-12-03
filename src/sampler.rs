@@ -448,10 +448,16 @@ const GIBBS_SPILL_SWEEP_NS: [(f64, f64); 11] = [
 /// at most [`MSA_SPARSE_MAX_DEG`] neighbours.
 const MSA_SHARED_SWEEP_NS: [(f64, f64); 3] = [(4.0, 0.399), (20.0, 0.399), (62.0, 7.859)];
 /// [`MSA_SHARED_SWEEP_NS`] for the multi-spin spill build. Source: the
-/// `spill` rows. Points: degree 4 (8,000 nodes `int8`), 20 (40,000 nodes
-/// `float`), and 62 (400,000 nodes `int32`, the largest of three repeats,
-/// which ran one sweep per chunk).
-const MSA_SPILL_SWEEP_NS: [(f64, f64); 3] = [(4.0, 0.099), (20.0, 0.196), (62.0, 0.948)];
+/// `spill` rows. Points: degree 4 (0.12 ns, the worst one-sweep chunk of
+/// `batch_sweep_probe` runs of 16 sweeps of one 1,024-read problem at low
+/// degree: 122.4 ms at 4,000,000 nodes and degree 2 `binary`, 0.1196 ns,
+/// and 152.9 ms at 5,000,000 nodes and degree 4 `int32`, 0.1194 ns; the
+/// grid's 0.099 ns at 8,000 nodes `int8` let a 1,024-read sweep at 5,000,000
+/// nodes run past its estimate), 20 (40,000 nodes `float`), and 62 (400,000
+/// nodes `int32`, the largest of three repeats, which ran one sweep per
+/// chunk). A job of 1,024 reads costs one unit on 40 cores, as one of 256
+/// does, so the degree 4 point carries the 1,024-read time.
+const MSA_SPILL_SWEEP_NS: [(f64, f64); 3] = [(4.0, 0.12), (20.0, 0.196), (62.0, 0.948)];
 
 /// Reads per GPU core that run side by side at the time of one problem of
 /// [`MAX_READS`] reads. Measured with `batch_sweep_probe` on the M4 Max (40
@@ -566,17 +572,38 @@ const fn sparse_sweep_ns(kernel: Kernel, storage: Storage) -> Option<&'static [(
     })
 }
 
-/// The planned nanoseconds of one spin update of one read at mean degree
-/// `degree` on `storage`: the cost [`one_sweep_ms`] plans one problem of
-/// [`MAX_READS`] reads with. A CSR update costs its build's table value
-/// times [`SPARSE_SWEEP_MARGIN`]. A dense-matrix update walks a row of
-/// `degree + 1` columns, the row of a complete model, and the
-/// [`MAX_READS`] reads of the problem share that walk.
-pub(crate) fn update_ns(kernel: Kernel, storage: Storage, degree: f64) -> f64 {
+/// The planned nanoseconds of one spin update of one read of a model of
+/// `nodes` nodes and mean degree `degree` on `storage`: the cost
+/// [`one_sweep_ms`] plans one problem of [`MAX_READS`] reads with. A CSR
+/// update costs its build's table value times [`SPARSE_SWEEP_MARGIN`],
+/// whatever the node count. A dense-matrix update walks a row of `nodes`
+/// columns, whatever the degree, and the [`MAX_READS`] reads of the problem
+/// share that walk.
+pub(crate) fn update_ns(kernel: Kernel, storage: Storage, degree: f64, nodes: usize) -> f64 {
     match sparse_sweep_ns(kernel, storage) {
         Some(table) => piecewise_linear(table, degree) * SPARSE_SWEEP_MARGIN,
-        None => (degree + 1.0) / matrix_columns_per_sec(kernel) * 1e9 / MAX_READS as f64,
+        None => nodes as f64 / matrix_columns_per_sec(kernel) * 1e9 / MAX_READS as f64,
     }
+}
+
+/// [`one_sweep_ms`] of one problem of [`MAX_READS`] reads of `nodes` nodes
+/// and mean degree `degree` on `storage`, alone on this host's GPU.
+pub(crate) fn one_problem_sweep_ms(
+    kernel: Kernel,
+    storage: Storage,
+    nodes: usize,
+    degree: f64,
+) -> f64 {
+    one_sweep_ms(&SweepShape {
+        kernel,
+        storage,
+        nodes,
+        degree,
+        problems: 1,
+        reads: MAX_READS,
+        in_flight: 1,
+        cores: host_gpu_cores(),
+    })
 }
 
 /// One timed sweep of [`time_one_sweep`]: the measured GPU time beside the
@@ -671,16 +698,7 @@ pub(crate) fn time_one_sweep(
         storage: batch.storage,
         pipeline: batch.pipeline_name,
         measured_ms: total_us as f64 / 1000.0 / TIMED_SWEEPS as f64,
-        modelled_ms: one_sweep_ms(&SweepShape {
-            kernel,
-            storage: batch.storage,
-            nodes,
-            degree: mean_degree(&graph),
-            problems: 1,
-            reads: MAX_READS,
-            in_flight: 1,
-            cores: host_gpu_cores(),
-        }),
+        modelled_ms: one_problem_sweep_ms(kernel, batch.storage, nodes, mean_degree(&graph)),
     })
 }
 
@@ -6063,7 +6081,9 @@ mod tests {
             (Kernel::Gibbs, Storage::Spill, Some(20.0), 978_887),
             (Kernel::Gibbs, Storage::Spill, Some(62.0), 358_494),
             (Kernel::Gibbs, Storage::Spill, Some(200.0), 91_959),
-            (Kernel::Msa, Storage::Spill, Some(4.0), 13_724_198),
+            // The 1,024-read spill measurements of `MSA_SPILL_SWEEP_NS`
+            // lowered this limit from 13,724,198.
+            (Kernel::Msa, Storage::Spill, Some(4.0), 11_322_463),
             (Kernel::Msa, Storage::Spill, Some(20.0), 6_932_120),
             (Kernel::Msa, Storage::Spill, Some(62.0), 1_433_223),
             // One node of dense SA passes 400 ms at 2,000,001 nodes.

@@ -16,8 +16,8 @@ use crate::capacity::{
     DeviceLimits, Footprint, ModelShape, Precision, Storage,
 };
 use crate::sampler::{
-    kernel_max_nodes, max_storage_reads, time_one_sweep, update_ns, Kernel, MSA_SPARSE_MAX_DEG,
-    ONE_PART_MAX_MS,
+    kernel_max_nodes, max_storage_reads, time_one_sweep, update_ns, Kernel, MAX_READS,
+    MSA_SPARSE_MAX_DEG, ONE_PART_MAX_MS,
 };
 use quip_solver_core::quip_protocol::session::ExitCode as SessionExit;
 use quip_solver_core::BackendIdentity;
@@ -57,6 +57,11 @@ pub struct ProbeCell {
 pub struct CurvePoint {
     /// Mean degree of the model.
     pub degree: usize,
+    /// Nodes of the model the point prices: the complete model of
+    /// `degree + 1` nodes. A CSR update costs the same at any node count; a
+    /// dense-matrix update walks a row of every node, so a dense model of
+    /// more nodes at the same degree costs more.
+    pub nodes: usize,
     /// Planned time of one spin update at that degree, against the
     /// threadgroup tier at degree 20.
     pub slowdown: f64,
@@ -166,11 +171,17 @@ fn tier_runs(kernel: Kernel, storage: Storage, degree: usize) -> bool {
     }
 }
 
-/// Planned time of one spin update on `storage` at mean degree `degree`,
-/// against the threadgroup tier of `kernel` at [`BASELINE_DEGREE`].
-fn slowdown(kernel: Kernel, storage: Storage, degree: f64) -> f64 {
-    update_ns(kernel, storage, degree)
-        / update_ns(kernel, Storage::Threadgroup, BASELINE_DEGREE as f64)
+/// Planned time of one spin update of a model of `nodes` nodes and mean
+/// degree `degree` on `storage`, against the threadgroup tier of `kernel`
+/// at [`BASELINE_DEGREE`], where the cost does not depend on the nodes.
+fn slowdown(kernel: Kernel, storage: Storage, degree: f64, nodes: usize) -> f64 {
+    update_ns(kernel, storage, degree, nodes)
+        / update_ns(
+            kernel,
+            Storage::Threadgroup,
+            BASELINE_DEGREE as f64,
+            BASELINE_DEGREE + 1,
+        )
 }
 
 /// The slowdown curve of each tier `kernel` runs, in the order threadgroup,
@@ -187,7 +198,8 @@ pub fn slowdown_curves(kernel: Kernel) -> Vec<TierCurve> {
                 .filter(|&degree| tier_runs(kernel, storage, degree))
                 .map(|degree| CurvePoint {
                     degree,
-                    slowdown: slowdown(kernel, storage, degree as f64),
+                    nodes: degree + 1,
+                    slowdown: slowdown(kernel, storage, degree as f64, degree + 1),
                 })
                 .collect(),
         })
@@ -267,6 +279,7 @@ pub fn probe(kernel: Kernel, limits: &DeviceLimits) -> Vec<ProbeCell> {
                         kernel,
                         footprint.storage,
                         2.0 * shape.edges as f64 / shape.nodes as f64,
+                        shape.nodes,
                     )),
                     ..cell
                 },
@@ -297,7 +310,7 @@ fn measure(kernel: Kernel, device: usize) -> Result<Vec<MeasuredSweep>, String> 
                 tier: timing.storage.name(kernel),
                 nodes: timing.nodes,
                 degree: BASELINE_DEGREE,
-                reads: crate::sampler::MAX_READS,
+                reads: MAX_READS,
                 pipeline: timing.pipeline,
                 measured_ms: timing.measured_ms,
                 modelled_ms: timing.modelled_ms,
@@ -339,7 +352,14 @@ pub fn print_probe(
     };
     let text = render_probe(kernel, &host_limits(), &limits, json, measured.as_deref());
     if let Err(error) = std::io::stdout().write_all(text.as_bytes()) {
-        tracing::warn!(%error, "could not write the capacity probe to stdout");
+        #[expect(
+            clippy::print_stderr,
+            reason = "the probe exits before any subscriber is installed"
+        )]
+        {
+            eprintln!("--probe-capacity: could not write to stdout: {error}");
+        }
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
@@ -448,6 +468,7 @@ fn render_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sampler::one_problem_sweep_ms;
 
     #[test]
     fn probe_reports_a_slowdown_curve() {
@@ -472,6 +493,17 @@ mod tests {
             for cell in probe(kernel, &limits) {
                 assert!(cell.slowdown.is_some_and(|value| value > 0.0), "{cell:?}");
             }
+            // A dense row spans every node, not the degree: a degree-20
+            // model of 1,000 nodes walks 1,000 columns per update, as the
+            // planner charges it.
+            let (nodes, degree) = (1_000, BASELINE_DEGREE as f64);
+            let per_update = update_ns(kernel, Storage::Dense, degree, nodes);
+            let planned = one_problem_sweep_ms(kernel, Storage::Dense, nodes, degree);
+            let updates = (nodes * MAX_READS) as f64;
+            assert!(
+                (per_update * updates / 1e6 - planned).abs() <= 1e-9 * planned,
+                "{kernel:?}: {per_update} ns per update, {planned} ms per sweep"
+            );
         }
     }
 }
