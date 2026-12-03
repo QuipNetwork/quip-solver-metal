@@ -23,8 +23,9 @@
 //!   slice of its carry-over spin buffer, which holds one byte per spin.
 //! - [`Storage::Dense`]: an `N * N` coupling matrix instead of CSR. It
 //!   admits any degree, so a multi-spin model past the sparse degree routes
-//!   here. [`routed_runnable_footprint`] keeps a graph with a repeated coupler or a
-//!   self-loop off this tier. Every kernel runs it (see
+//!   here. [`routed_runnable_footprint`] keeps a graph with a repeated
+//!   coupler off this tier, and keeps a multi-spin model of degree
+//!   [`MSA_SPARSE_MAX_DEG`] or less on CSR. Every kernel runs it (see
 //!   [`runnable_storages`]).
 //!
 //! Every formula sits in one small function per kernel, so a later task can
@@ -728,8 +729,9 @@ pub fn footprint(
 }
 
 /// [`footprint`] for a graph: the tier choice of [`footprint`], except that a
-/// graph that is not a dense candidate (a repeated coupler or a self-loop,
-/// see `topology::dense_candidate`) never takes [`Storage::Dense`].
+/// graph that is not a dense candidate (a repeated coupler, see
+/// `topology::dense_candidate`) never takes [`Storage::Dense`], and a
+/// multi-spin model takes it only past [`MSA_SPARSE_MAX_DEG`] neighbours.
 ///
 /// The pair scan runs only when [`footprint`] picks dense storage, so a
 /// sparse model pays nothing for it. `shape` must describe `graph`.
@@ -758,8 +760,9 @@ pub fn routed_footprint(
 /// [`footprint`] for a graph, over only the tiers in [`runnable_storages`]:
 /// the tier and bytes the sampler's batch path allocates, which its admission
 /// checks before any buffer exists. A graph that is not a dense candidate
-/// (a repeated coupler or a self-loop, see `topology::dense_candidate`) never
-/// takes [`Storage::Dense`].
+/// (a repeated coupler, see `topology::dense_candidate`) never takes
+/// [`Storage::Dense`], and a multi-spin model takes it only past
+/// [`MSA_SPARSE_MAX_DEG`] neighbours.
 ///
 /// # Errors
 ///
@@ -794,6 +797,10 @@ fn routed_on(
 /// `dense_candidate` is false takes the cheapest of the other tiers. The
 /// check runs only when the cheapest tier is [`Storage::Dense`].
 ///
+/// A multi-spin model keeps CSR rows up to [`MSA_SPARSE_MAX_DEG`] neighbours
+/// and takes dense storage only past it, as CUDA's `MSA_MAX_DEGREE` rules.
+/// SA and Gibbs take the smallest footprint.
+///
 /// # Errors
 ///
 /// The errors of [`footprint`].
@@ -804,6 +811,17 @@ pub(crate) fn route(
     tiers: &[Storage],
     dense_candidate: impl FnOnce() -> bool,
 ) -> Result<Footprint, CapacityError> {
+    let sparse_only: Vec<Storage>;
+    let tiers = if kernel == Kernel::Msa && shape.max_degree <= MSA_SPARSE_MAX_DEG {
+        sparse_only = tiers
+            .iter()
+            .copied()
+            .filter(|&tier| tier != Storage::Dense)
+            .collect();
+        &sparse_only[..]
+    } else {
+        tiers
+    };
     let chosen = footprint_in(kernel, shape, limits, tiers)?;
     if chosen.storage == Storage::Dense && !dense_candidate() {
         let sparse: Vec<Storage> = tiers
@@ -1499,12 +1517,40 @@ mod tests {
     }
 
     #[test]
-    fn a_self_loop_stays_sparse() {
+    fn a_self_loop_does_not_keep_a_model_off_dense() {
+        // The sampler drops self-loops before upload, so no matrix holds one.
         let graph = with_edge(&complete_graph(64), (5, 5));
         let shape = shape_of(&graph);
         let fp = routed_footprint(Kernel::Sa, &graph, &shape, &ROOMY).unwrap();
-        assert_ne!(fp.storage, Storage::Dense);
-        assert!(!crate::topology::dense_candidate(&graph));
+        assert_eq!(fp.storage, Storage::Dense);
+        assert!(crate::topology::dense_candidate(&graph));
+    }
+
+    #[test]
+    fn msa_stays_sparse_to_degree_62() {
+        let graph = complete_graph(61);
+        let shape = ModelShape {
+            precision: Precision::Binary,
+            dense_precision: Precision::Binary,
+            ..shape_of(&graph)
+        };
+        assert_eq!(shape.max_degree, 60);
+        // The bit matrix is the smallest multi-spin footprint.
+        let smallest = footprint(Kernel::Msa, &shape, &ROOMY).unwrap();
+        assert_eq!(smallest.storage, Storage::Dense);
+        let fp = routed_runnable_footprint(Kernel::Msa, &graph, &shape, &ROOMY).unwrap();
+        assert!(
+            matches!(fp.storage, Storage::Threadgroup | Storage::Spill),
+            "{fp:?}"
+        );
+        // SA and Gibbs keep the smallest footprint.
+        for kernel in [Kernel::Sa, Kernel::Gibbs] {
+            assert_eq!(
+                routed_runnable_footprint(kernel, &graph, &shape, &ROOMY),
+                footprint(kernel, &shape, &ROOMY),
+                "{kernel:?}"
+            );
+        }
     }
 
     #[test]

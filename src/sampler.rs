@@ -42,7 +42,9 @@ pub enum Kernel {
 }
 
 use crate::capacity::{host_limits, DeviceLimits, ModelShape, Storage};
-use crate::representation::{batch_wide_i8_scale, classify, classify_msa, Representation};
+use crate::representation::{
+    batch_wide_i8_scale, batch_wide_unit, classify, classify_msa, Representation,
+};
 use crate::topology::{fill_h_j, fill_h_j_float, fill_h_j_wide, SelfFeedingTopology};
 use quip_solver_core::beta::default_ising_beta_range;
 pub(crate) use quip_solver_core::quip_protocol::scoring::energy_milli;
@@ -2056,20 +2058,18 @@ struct DispatchBuffers {
     energies: metal::Buffer,
 }
 
-/// Largest CSR row length `SelfFeedingTopology::build` would produce for
-/// `graph`: an out-of-range endpoint skips the edge and a self-loop counts
-/// once, the same rules the builder applies.
+/// Largest CSR row length `SelfFeedingTopology::build` produces for the
+/// graph the kernels see: an out-of-range endpoint skips the edge, and a
+/// self-loop, which [`encode_batch`] drops before upload, adds nothing.
 pub(crate) fn max_csr_degree(graph: &IsingGraph) -> usize {
     let n = graph.num_nodes();
     let mut degree = vec![0usize; n];
     for &(u, v) in graph.edges.iter() {
-        if u >= n || v >= n {
+        if u >= n || v >= n || u == v {
             continue;
         }
         degree[u] += 1;
-        if u != v {
-            degree[v] += 1;
-        }
+        degree[v] += 1;
     }
     degree.into_iter().max().unwrap_or(0)
 }
@@ -2176,6 +2176,8 @@ pub(crate) fn check_float_schedule(graph: &IsingGraph, beta: &[f32]) -> Result<(
 
 /// The one representation every graph in a batch shares, or a capacity
 /// refusal. `BatchKey` keeps representations apart, so a mix is a driver bug.
+/// A wide batch whose shared scale leaves a local field past the wide bound
+/// runs on Float32 ([`batch_wide_unit`]).
 fn batch_representation(
     graphs: &[&IsingGraph],
     kernel: Kernel,
@@ -2190,7 +2192,15 @@ fn batch_representation(
         }
         shared = Some(rep);
     }
-    shared.ok_or_else(|| SampleError::Driver("encode_batch needs at least one graph".into()))
+    match shared {
+        Some(Representation::Wide) if batch_wide_unit(graphs).is_none() => {
+            Ok(Representation::Float32)
+        }
+        Some(rep) => Ok(rep),
+        None => Err(SampleError::Driver(
+            "encode_batch needs at least one graph".into(),
+        )),
+    }
 }
 
 /// Validate a batch's shared inputs, returning the establishing graph, `N`,
@@ -2699,6 +2709,7 @@ fn upload_inputs(
     graphs: &[&IsingGraph],
     kernel: Kernel,
     rep: Representation,
+    wide_unit: i32,
     i8_scale: Option<i32>,
 ) -> Result<InputBuffers, SampleError> {
     let topo = &cached.topo;
@@ -2745,14 +2756,15 @@ fn upload_inputs(
             let mut all_j = vec![0_i32; num_problems * nnz_alloc];
             let mut all_h = vec![0_i32; num_problems * n];
             for (p, graph) in graphs.iter().enumerate() {
-                let (j_csr, h_milli) = fill_h_j_wide(topo, graph);
+                let (j_csr, h_units) = fill_h_j_wide(topo, graph, wide_unit);
                 all_j[p * nnz_alloc..p * nnz_alloc + j_csr.len()].copy_from_slice(&j_csr);
-                all_h[p * n..p * n + h_milli.len()].copy_from_slice(&h_milli);
+                all_h[p * n..p * n + h_units.len()].copy_from_slice(&h_units);
             }
             if let Some(scale) = i8_scale {
                 // `batch_wide_i8_scale` checked every quotient against `i8`.
-                let to_i8 = |milli: &[i32]| -> Vec<i8> {
-                    milli.iter().map(|&m| (m / scale) as i8).collect()
+                let stored = scale / wide_unit;
+                let to_i8 = |units: &[i32]| -> Vec<i8> {
+                    units.iter().map(|&m| (m / stored) as i8).collect()
                 };
                 let (all_j, all_h) = (to_i8(&all_j), to_i8(&all_h));
                 if kernel == Kernel::Msa {
@@ -2838,8 +2850,8 @@ enum MatrixKind {
     Bits,
     /// `int8_t` milli coefficients divided by this scale.
     Int8(i32),
-    /// Milli `int` coefficients.
-    Int32,
+    /// `int` coefficients in units of this many milli.
+    Int32(i32),
     /// `float` coefficients.
     Float32,
 }
@@ -2937,7 +2949,7 @@ fn upload_dense_inputs(
                 pooled_from_slice(pool, &device.device, &fields)?,
             )
         }
-        MatrixKind::Int32 => {
+        MatrixKind::Int32(unit) => {
             let mut matrix = vec![0_i32; graphs.len() * cells];
             let mut fields = vec![0_i32; graphs.len() * n];
             for (p, graph) in graphs.iter().enumerate() {
@@ -2946,7 +2958,7 @@ fn upload_dense_inputs(
                     n,
                     &mut matrix[p * cells..(p + 1) * cells],
                     &mut fields[p * n..(p + 1) * n],
-                    |v| to_milli(v).unwrap_or(0),
+                    |v| to_milli(v).unwrap_or(0) / unit,
                 );
             }
             (
@@ -3229,6 +3241,20 @@ fn encode_batch_storage(
     tuning: Tuning,
     dense: DenseMode,
 ) -> Result<EncodedBatch, SampleError> {
+    // No kernel sees a self-loop. It adds its coupling to every energy,
+    // which `harvest_batch` restores from the caller's graphs.
+    let stripped: Vec<IsingGraph>;
+    let kept: Vec<&IsingGraph>;
+    let graphs = if graphs.iter().any(|g| g.edges.iter().any(|(u, v)| u == v)) {
+        stripped = graphs
+            .iter()
+            .map(|&g| crate::representation::without_self_loops(g).unwrap_or_else(|| g.clone()))
+            .collect();
+        kept = stripped.iter().collect();
+        &kept[..]
+    } else {
+        graphs
+    };
     // `K`, the spin words the weighted multi-spin kernel keeps in threadgroup
     // memory. A model past it runs the spill build (`int8_t` when its
     // coefficients fit, otherwise `int`).
@@ -3285,6 +3311,15 @@ fn encode_batch_storage(
     let gibbs_spill = kernel == Kernel::Gibbs && !matrix && n > gibbs_prefix;
     let wide = rep == Representation::Wide;
     let float = rep == Representation::Float32;
+    // Milli per wide kernel unit. The wide kernels hold coefficients and
+    // fields in these units, and the acceptance table folds the unit into
+    // `beta_fixed`.
+    let wide_unit = if wide {
+        batch_wide_unit(graphs)
+            .ok_or_else(|| SampleError::Driver("a wide batch has no shared kernel unit".into()))?
+    } else {
+        1
+    };
     // Wide and float SA and Gibbs hold 4-byte deltas and share a dispatch
     // geometry.
     let four_byte = wide || float;
@@ -3329,7 +3364,7 @@ fn encode_batch_storage(
             Kernel::Gibbs => (25, crate::wide_tables::AcceptRule::HeatBath),
             Kernel::Msa => (25, crate::wide_tables::AcceptRule::Metropolis),
         };
-        let table = crate::wide_tables::wide_accept_buffer(&beta, 1, rule);
+        let table = crate::wide_tables::wide_accept_buffer(&beta, wide_unit, rule);
         Some((index, checked_buffer(device.new_buffer_from_slice(&table))?))
     } else {
         None
@@ -3537,7 +3572,7 @@ fn encode_batch_storage(
             // Whole units: the milli value divided by 1,000.
             MatrixKind::Int8(1_000)
         } else if wide {
-            MatrixKind::Int32
+            MatrixKind::Int32(wide_unit)
         } else {
             MatrixKind::Float32
         };
@@ -3547,7 +3582,7 @@ fn encode_batch_storage(
         let cached = device
             .topology_cache
             .get_or_build(device, first, four_color)?;
-        let inputs = upload_inputs(device, &cached, graphs, kernel, rep, i8_scale)?;
+        let inputs = upload_inputs(device, &cached, graphs, kernel, rep, wide_unit, i8_scale)?;
         (cached, inputs)
     };
 
@@ -3800,7 +3835,9 @@ fn encode_batch_storage(
         dims,
         kstate,
         wide_accept,
-        coef_scale: i8_scale.map(|scale| (coef_scale_slot(kernel), scale)),
+        // Kernel units per stored `int8_t` unit. Both scales are the batch
+        // gcd, so this is 1.
+        coef_scale: i8_scale.map(|scale| (coef_scale_slot(kernel), scale / wide_unit)),
         colors,
         num_colors,
         groups,
@@ -3900,6 +3937,13 @@ pub(crate) fn decode_packed_reads(
         .par_iter()
         .enumerate()
         .map(|(p, graph)| {
+            // The kernels never see a self-loop, so a device energy lacks its
+            // constant.
+            let offset = if energies.is_some() {
+                crate::representation::self_loop_offset_milli(graph)
+            } else {
+                0
+            };
             (0..num_reads)
                 .map(|r| {
                     let start = (p * num_reads + r) * packed_size;
@@ -3907,7 +3951,7 @@ pub(crate) fn decode_packed_reads(
                     match energies {
                         Some(e) => SamplerResult {
                             spins,
-                            energy_milli: i64::from(e[p * num_reads + r]),
+                            energy_milli: i64::from(e[p * num_reads + r]) + offset,
                         },
                         None => score_spins(&spins, graph),
                     }
@@ -4692,6 +4736,82 @@ mod tests {
         };
         let batch = encode_batch(&dev, &[&graph], &params, Kernel::Sa, 1).unwrap();
         assert_eq!(batch.dims.num_betas, 8193);
+    }
+
+    /// A self-loop adds its coupling to every energy and changes no spin:
+    /// the kernels see the model without it.
+    #[test]
+    fn self_loops_fold_into_the_energy_offset() {
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let params = SampleParams {
+            num_reads: 32,
+            num_sweeps: 64,
+            seed: 7,
+            ..Default::default()
+        };
+        let with_loop = |graph: &IsingGraph, j: f64| {
+            let mut edges = graph.edges.to_vec();
+            edges.push((0, 0));
+            let mut couplings = graph.j.to_vec();
+            couplings.push(j);
+            IsingGraph::new(graph.h.to_vec(), couplings, edges)
+        };
+        // A weighted model, and a unit model whose MSA energies come from
+        // the device.
+        let weighted = IsingGraph::new(vec![0.5, -1.0], vec![1.0], vec![(0, 1)]);
+        let unit = IsingGraph::new(vec![1.0, -1.0], vec![1.0], vec![(0, 1)]);
+        for (plain, j, offset) in [(&weighted, 2.5, 2_500), (&unit, -1.0, -1_000)] {
+            let looped = with_loop(plain, j);
+            for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+                let want = sample_ising(&dev, plain, &params, kernel).unwrap();
+                let got = sample_ising(&dev, &looped, &params, kernel).unwrap();
+                assert_eq!(got.len(), want.len(), "{kernel:?}");
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(g.spins, w.spins, "{kernel:?}");
+                    assert_eq!(g.energy_milli, w.energy_milli + offset, "{kernel:?}");
+                }
+            }
+        }
+    }
+
+    /// A model whose fields pass the milli bound runs on the integer tier in
+    /// units of its gcd, and its energies are those of the original model.
+    #[test]
+    fn a_scaled_wide_model_returns_reference_energies() {
+        let graph = IsingGraph::new(
+            vec![0.0; 3],
+            vec![300_000.0, -300_000.0, 300_001.0],
+            vec![(0, 1), (1, 2), (0, 2)],
+        );
+        let params = SampleParams {
+            num_reads: 32,
+            num_sweeps: 64,
+            seed: 11,
+            ..Default::default()
+        };
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let (_, _, rep) = validate_batch(&[&graph], &params, kernel).unwrap();
+            assert_eq!(rep, Representation::Wide, "{kernel:?}");
+        }
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let reads = sample_ising(&dev, &graph, &params, kernel).unwrap();
+            assert_eq!(reads.len(), 32, "{kernel:?}");
+            for read in &reads {
+                let want = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
+                assert_eq!(read.energy_milli, want, "{kernel:?}");
+            }
+            // The triangle is unfrustrated: its ground state satisfies all
+            // three bonds.
+            let best = reads.iter().map(|r| r.energy_milli).min().unwrap();
+            assert_eq!(best, -900_001_000, "{kernel:?}");
+        }
     }
 
     #[test]
@@ -5504,7 +5624,7 @@ mod tests {
             num_sweeps: 8,
             ..Default::default()
         };
-        let off_grid = IsingGraph::new(vec![0.1 + 0.2, 0.0], vec![1.0], vec![(0, 1)]);
+        let off_grid = IsingGraph::new(vec![0.3001, 0.0], vec![1.0], vec![(0, 1)]);
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
             let (_, _, rep) = validate_batch(&[&off_grid], &params, kernel).unwrap();
             assert_eq!(rep, Representation::Float32, "{kernel:?}");
@@ -6347,7 +6467,8 @@ mod tests {
             msa_pipeline_name(&dev, &plain.pipeline),
             "msa_weighted_spill"
         );
-        assert_eq!(narrow.coef_scale, Some((26, 1_000)));
+        // The stored unit is one kernel unit: both are the batch gcd.
+        assert_eq!(narrow.coef_scale, Some((26, 1)));
         assert!(plain.coef_scale.is_none());
         assert_eq!(narrow.storage, crate::capacity::Storage::Spill);
         assert_eq!(plain.storage, crate::capacity::Storage::Spill);
@@ -6419,7 +6540,8 @@ mod tests {
             msa_pipeline_name(&dev, &plain.pipeline),
             "msa_weighted_dense"
         );
-        assert_eq!(narrow.coef_scale, Some((26, 1_000)));
+        // The stored unit is one kernel unit: both are the batch gcd.
+        assert_eq!(narrow.coef_scale, Some((26, 1)));
         assert!(plain.coef_scale.is_none());
         assert_eq!(narrow.storage, crate::capacity::Storage::Threadgroup);
         assert_eq!(plain.storage, crate::capacity::Storage::Threadgroup);
@@ -6587,13 +6709,15 @@ mod tests {
 
     #[test]
     fn max_csr_degree_follows_the_topology_builder_rules() {
-        // A self-loop counts once; an out-of-range endpoint skips the edge.
+        // An out-of-range endpoint skips the edge, and a self-loop, which
+        // the batch path drops before the builder sees it, adds nothing.
         let g = IsingGraph::new(
             vec![0.0; 3],
             vec![1.0, 1.0, 1.0, 1.0],
             vec![(0, 1), (1, 1), (1, 2), (2, 9)],
         );
-        assert_eq!(max_csr_degree(&g), 3);
+        assert_eq!(max_csr_degree(&g), 2);
+        let g = crate::representation::without_self_loops(&g).unwrap();
         let t = SelfFeedingTopology::build(&g);
         let builder_max = t
             .row_ptr
@@ -6706,9 +6830,10 @@ mod tests {
                 DenseMode::Auto,
             )
             .unwrap();
+            // The stored unit is one kernel unit of 250 milli.
             assert_eq!(
                 narrow.coef_scale.map(|(_, scale)| scale),
-                Some(250),
+                Some(1),
                 "{kernel:?}"
             );
             assert!(plain.coef_scale.is_none(), "{kernel:?}");
@@ -6759,7 +6884,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(
                     batch.coef_scale.map(|(_, scale)| scale),
-                    wide_i8.then_some(250),
+                    wide_i8.then_some(1),
                     "{kernel:?}"
                 );
                 while batch.commit_next(|| false) {

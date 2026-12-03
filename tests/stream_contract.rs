@@ -411,8 +411,8 @@ fn a_cancelled_watermark_returns_cancelled() {
 /// job after it completes. Multi-spin uses the 5,000-node degree-63 hub,
 /// whose one dense sweep is past 400 ms and is not a complete colouring.
 /// Gibbs uses a complete model past the 4,800-spin threadgroup array.
-/// SA uses a self-loop: a complete model past the old cap splits into node
-/// blocks and is admitted.
+/// SA uses a coupling to a node outside the model: a complete model past the
+/// old cap splits into node blocks and is admitted.
 #[test]
 fn an_oversized_job_fails_without_a_panic() {
     each_kernel(|kernel| {
@@ -424,7 +424,7 @@ fn an_oversized_job_fails_without_a_panic() {
                 IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges)
             }
             Kernel::Gibbs => complete_int32(4_801),
-            Kernel::Sa => IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 0)]),
+            Kernel::Sa => IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 5)]),
         };
         let jobs = vec![
             job("oversized", oversized, params(8, 64, 1), None),

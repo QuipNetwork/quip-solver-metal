@@ -332,9 +332,10 @@ fn cancelling_float_model(gadgets: usize) -> IsingGraph {
 
 /// A repeated coupler has no single matrix cell, so such a model keeps
 /// sparse storage: the automatic route takes CSR for it, and a forced dense
-/// run refuses it before any buffer. A self-loop is refused at every storage.
+/// run refuses it before any buffer. A self-loop never reaches the matrix:
+/// the model runs dense and every energy holds its coupling.
 #[test]
-fn a_repeated_coupler_or_a_self_loop_stays_sparse() {
+fn a_repeated_coupler_stays_sparse_and_a_self_loop_runs_dense() {
     let dev = MetalDevice::open(0).unwrap();
     let p = params(32, 16, 4, 3);
     let clean = complete(80, -1.0);
@@ -351,8 +352,13 @@ fn a_repeated_coupler_or_a_self_loop_stays_sparse() {
     assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
     let looped = with_edge(&clean, (5, 5));
     for tuning in [Tuning::default(), dense(Tuning::default())] {
-        let err = sample_ising_tuned(&dev, &looped, &p, Kernel::Sa, tuning).unwrap_err();
-        assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
+        let want = run(&dev, &clean, &p, tuning);
+        let got = run(&dev, &looped, &p, tuning);
+        assert_eq!(got.storage, Storage::Dense);
+        assert_eq!(spins(&got.reads), spins(&want.reads));
+        for (g, w) in got.reads.iter().zip(&want.reads) {
+            assert_eq!(g.energy_milli, w.energy_milli + 1_000);
+        }
     }
 }
 

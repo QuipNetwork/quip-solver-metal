@@ -238,15 +238,15 @@ fn a_non_representable_model_is_refused_as_capacity() {
 }
 
 #[test]
-fn every_kernel_refuses_self_loops_for_unit_and_milli_models() {
+fn every_kernel_adds_a_self_loop_to_every_energy() {
     let Some(dev) = device() else { return };
-    for j in [1.0, 0.5] {
+    for (j, energy) in [(1.0, 1_000), (0.5, 500)] {
         let graph = IsingGraph::new(vec![0.0], vec![j], vec![(0, 0)]);
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let err = sample_ising(&dev, &graph, &params(16), kernel).unwrap_err();
+            let reads = sample_ising(&dev, &graph, &params(16), kernel).unwrap();
             assert!(
-                matches!(&err, SampleError::TooLarge(message) if message.contains("self-loop")),
-                "{kernel:?}, J={j}: {err:?}"
+                reads.iter().all(|r| r.energy_milli == energy),
+                "{kernel:?}, J={j}: {reads:?}"
             );
         }
     }

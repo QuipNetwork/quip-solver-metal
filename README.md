@@ -255,7 +255,8 @@ Unit models, with couplings and fields in `{-1, 0, 1}`, run on the unit MSA
 kernel. It computes on-device energies, and the host rescores 1 job in 1,000
 with `energy_milli` to check them. Other models whose coefficients are whole
 milli values run on the weighted MSA kernel, and the host scores every read.
-The weighted kernel holds a local field of at most 268,435,000 milli. The CSR
+The weighted kernel holds coefficients in units of their greatest common
+divisor and a local field of at most 268,435,000 of those units. The CSR
 degree must be at most 20. The miner rejects any other model as over capacity
 so the coordinator routes it elsewhere.
 

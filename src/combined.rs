@@ -1662,12 +1662,13 @@ mod tests {
             [true, false]
         );
         j.graph.j.pop();
-        // Every Metal kernel refuses self-loops, like the ANE.
+        // The Metal kernels drop a self-loop and add its coupling to every
+        // energy. The ANE refuses it.
         j.graph.edges = [&original[..], &[(u, u)]].concat().into();
         j.graph.j.push(0.0);
         assert_eq!(
             eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [false, false]
+            [true, false]
         );
         j.graph.edges = original;
         j.graph.j.pop();

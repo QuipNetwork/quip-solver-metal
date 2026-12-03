@@ -485,11 +485,12 @@ fn cancelling_float_model(gadgets: usize) -> IsingGraph {
     IsingGraph::new(h, j, edges)
 }
 
-/// A repeated coupler or a self-loop has no single matrix cell, so such a
-/// model keeps sparse storage: the automatic route refuses it past the
-/// sparse degree, and a forced dense run refuses it before any buffer.
+/// A repeated coupler has no single matrix cell, so such a model keeps
+/// sparse storage: the automatic route refuses it past the sparse degree,
+/// and a forced dense run refuses it before any buffer. A self-loop never
+/// reaches the matrix, so that model runs dense.
 #[test]
-fn a_repeated_coupler_or_a_self_loop_stays_sparse() {
+fn a_repeated_coupler_stays_sparse_and_a_self_loop_runs_dense() {
     let dev = MetalDevice::open(0).unwrap();
     let p = params(32, 16, 4, 3);
     let clean = complete(80, -1.0);
@@ -497,10 +498,12 @@ fn a_repeated_coupler_or_a_self_loop_stays_sparse() {
         run(&dev, &clean, &p, Tuning::default()).storage,
         Storage::Dense
     );
-    for graph in [with_edge(&clean, (1, 0)), with_edge(&clean, (5, 5))] {
-        let err = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, Tuning::default()).unwrap_err();
-        assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
-    }
+    let repeated = with_edge(&clean, (1, 0));
+    let err = sample_ising_tuned(&dev, &repeated, &p, Kernel::Msa, Tuning::default()).unwrap_err();
+    assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
+    let looped = run(&dev, &with_edge(&clean, (5, 5)), &p, Tuning::default());
+    assert_eq!(looped.storage, Storage::Dense);
+    assert_eq!(looped.reads.len(), 32);
     // Below the sparse degree the model runs sparse, and forcing it dense is
     // refused.
     let small = with_edge(&complete(40, -1.0), (1, 0));

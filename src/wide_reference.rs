@@ -72,9 +72,14 @@ struct Csr {
     h: Vec<i32>,
 }
 
+/// Milli per kernel unit, as the sampler picks it for a one-graph batch.
+fn unit(graph: &IsingGraph) -> i32 {
+    crate::representation::batch_wide_unit(&[graph]).expect("a wide model")
+}
+
 fn csr(graph: &IsingGraph) -> (SelfFeedingTopology, Csr) {
     let topo = SelfFeedingTopology::build(graph);
-    let (j, h) = fill_h_j_wide(&topo, graph);
+    let (j, h) = fill_h_j_wide(&topo, graph, unit(graph));
     let csr = Csr {
         row: topo.row_ptr.clone(),
         col: topo.col_ind.clone(),
@@ -126,7 +131,7 @@ pub(crate) fn reference_sa(graph: &IsingGraph, params: &SampleParams) -> Vec<Vec
         params.beta_range,
         params.schedule,
     );
-    let accept = wide_accept_buffer(&betas, 1, AcceptRule::Metropolis);
+    let accept = wide_accept_buffer(&betas, unit(graph), AcceptRule::Metropolis);
     let (table, rungs) = accept.split_at(NEGLOG_LEN);
     let base = crate::sampler::kernel_seed(params.seed);
     (0..params.num_reads as u32)
@@ -195,7 +200,7 @@ pub(crate) fn reference_gibbs_parallel(
         params.beta_range,
         params.schedule,
     );
-    let accept = wide_accept_buffer(&betas, 1, AcceptRule::HeatBath);
+    let accept = wide_accept_buffer(&betas, unit(graph), AcceptRule::HeatBath);
     let (table, rungs) = accept.split_at(NEGLOG_LEN);
     let base = crate::sampler::kernel_seed(params.seed);
     let base = if base == 0 { 1 } else { base };
@@ -246,7 +251,7 @@ fn reference_gibbs_sequential(graph: &IsingGraph, params: &SampleParams) -> Vec<
         params.beta_range,
         params.schedule,
     );
-    let accept = wide_accept_buffer(&betas, 1, AcceptRule::HeatBath);
+    let accept = wide_accept_buffer(&betas, unit(graph), AcceptRule::HeatBath);
     let (table, rungs) = accept.split_at(NEGLOG_LEN);
     let base = crate::sampler::kernel_seed(params.seed);
     let base = if base == 0 { 1 } else { base };
@@ -289,7 +294,7 @@ pub(crate) fn reference_msa(
         params.beta_range,
         params.schedule,
     );
-    let accept = wide_accept_buffer(&betas, 1, AcceptRule::Metropolis);
+    let accept = wide_accept_buffer(&betas, unit(graph), AcceptRule::Metropolis);
     let (table, rungs) = accept.split_at(NEGLOG_LEN);
     let base = crate::sampler::kernel_seed(params.seed);
     let base = if base == 0 { 1 } else { base };

@@ -763,9 +763,11 @@ impl Preparer {
         }
         validate(job)?;
         // Slots run the unit kernel only. Weighted models, models past the
-        // unit kernel's nodes, and refusals take the batch path, which
+        // unit kernel's nodes, models with a self-loop (which the batch path
+        // drops before upload), and refusals take the batch path, which
         // classifies them again.
         let unit = job.graph.num_nodes() <= sampler::kernel_max_nodes(Kernel::Msa)
+            && job.graph.edges.iter().all(|(u, v)| u != v)
             && crate::representation::classify_msa(&job.graph)
                 == Ok(crate::representation::Representation::Binary);
         if job.params.num_sweeps == 0 || !unit || !sampler::device_energy_exact(&job.graph) {

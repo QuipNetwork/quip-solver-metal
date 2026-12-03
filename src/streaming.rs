@@ -1969,17 +1969,17 @@ mod tests {
     }
 
     /// The stream refuses a model the capacity model refuses, and the next
-    /// job still completes. A self-loop has no dense cell and no CSR row the
-    /// kernels accept. A complete SA model past the old whole-sweep cap is
+    /// job still completes. No tier holds a coupling to a node outside the
+    /// model. A complete SA model past the old whole-sweep cap is
     /// admitted: its sweep splits into node blocks.
     #[test]
     fn run_stream_rejects_a_model_the_capacity_model_refuses() {
         let device = MetalDevice::open(0).unwrap();
-        let looped = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 0)]);
+        let outside = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 5)]);
         let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
         job_tx
-            .blocking_send(job(b"huge", looped, 64, 32, 1))
+            .blocking_send(job(b"huge", outside, 64, 32, 1))
             .unwrap();
         job_tx
             .blocking_send(job(b"ring", ring4(), 64, 32, 1))
