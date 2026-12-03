@@ -120,7 +120,7 @@ kernel void block_gibbs_matrix(
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * group_size * 4]
 
 #ifdef QUIP_WIDE
-    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] logit(u) table and (beta_fixed, cut) per rung
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] logit(u) table and (beta_fixed, cut) per problem and rung
 #endif
 
     constant int& sweep_start [[buffer(26)]],
@@ -139,6 +139,9 @@ kernel void block_gibbs_matrix(
         return;
     }
     uint problem_id = sample_id / num_reads;
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // The matrix of one problem can pass 2^32 elements across a batch, so
     // its base is computed once in 64 bits; rows inside it index in 32.
@@ -184,11 +187,11 @@ kernel void block_gibbs_matrix(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
         long beta_fixed = wide_accept[rung_off];
         int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
 #endif
 
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {

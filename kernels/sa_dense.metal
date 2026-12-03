@@ -159,7 +159,7 @@ kernel void sa_matrix_anneal(
     device int* persistent_energy [[buffer(21)]],          // [num_threads], always 0
 
 #ifdef QUIP_WIDE
-    device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_betas] -ln(u) table and (beta_fixed, cut) per rung
+    device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] -ln(u) table and (beta_fixed, cut) per problem and rung
 #endif
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
@@ -171,6 +171,9 @@ kernel void sa_matrix_anneal(
         return;
     }
     uint problem_id = thread_id / num_reads;
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // The matrix of one problem can pass 2^32 elements across a batch, so
     // its base is computed once in 64 bits; rows inside it index in 32.
@@ -214,11 +217,11 @@ kernel void sa_matrix_anneal(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
         long beta_fixed = wide_accept[rung_off];
         int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
         // log(1/2^32) is about -22.18, so a delta past 22.18/beta accepts
         // with probability below 2^-32.
         float threshold = 22.18f / beta;

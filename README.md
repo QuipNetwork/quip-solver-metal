@@ -53,9 +53,18 @@ takes each value from the first source that has it:
 
 A range is valid when both ends are finite and `0 < hot <= cold`. The session
 rejects a job with a range or schedule that is not valid as `MALFORMED`. A
-`Configure` with one ends the session with `Fatal` and exit 64. Two jobs of the
-SA, Gibbs and MSA binaries can share a launch when their resolved ranges and
-schedule kinds are equal. Jobs that differ run in separate launches.
+`Configure` with one ends the session with `Fatal` and exit 64.
+
+Each job runs its own ladder. Two jobs of the SA and Gibbs binaries, or two
+jobs on the MSA batch path, can share a launch when these values are equal:
+
+- The edge list.
+- The sweeps, the sweeps for each beta, and the reads.
+- The coefficient path and step.
+
+Models with different weights derive different ranges, and one launch serves
+them. A job with a linear schedule and a job with a geometric schedule also
+share a launch.
 
 The miners accept `ISING_GENERATE` salt leases. The session draws each salt's
 problem from the lease and runs it through the same stream as a plain job.

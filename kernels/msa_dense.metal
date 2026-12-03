@@ -132,7 +132,7 @@ kernel void msa_matrix_anneal(
     device uint* persistent_state [[buffer(23)]],          // [num_threadgroups * N] spin words
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * V * 4]
 #if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_UNIT)
-    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] -ln(u) table and (beta_fixed, cut) per rung
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] -ln(u) table and (beta_fixed, cut) per problem and rung
 #endif
     constant int& shared_spins [[buffer(26)]],
     constant int& sweep_start [[buffer(27)]],
@@ -149,6 +149,9 @@ kernel void msa_matrix_anneal(
     }
     int n = N;
     uint problem_id = tg / uint(words);
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
     uint w = tg - problem_id * uint(words);
     int vthreads = window.virtual_threads;
     int part_start = window.part_start;
@@ -201,10 +204,10 @@ kernel void msa_matrix_anneal(
     spins.barrier();
 
     for (int beta_idx = beta_start; beta_idx < beta_end; beta_idx++) {
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
         float two_beta = 2.0f * beta;
 #if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_UNIT)
-        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
         long beta_fixed = wide_accept[rung_off];
         int cut = int(wide_accept[rung_off + 1ul]);
 #endif

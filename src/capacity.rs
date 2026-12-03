@@ -167,6 +167,12 @@ impl Precision {
         }
     }
 
+    /// Whether a model of this precision runs the wide kernels, which bind
+    /// the fixed-point acceptance table and a `(beta_fixed, cut)` per rung.
+    const fn wide(self) -> bool {
+        matches!(self, Self::Int32 | Self::Int8Scaled)
+    }
+
     /// Bytes per `delta_energy` entry (`new_sa_persistent`): one for the
     /// narrow representation, four for every other.
     const fn delta_bytes(self) -> usize {
@@ -447,7 +453,7 @@ pub fn instances(kernel: Kernel, reads: usize) -> usize {
 }
 
 /// Batches whose shared buffers exist at once: `STREAM_IN_FLIGHT` for the
-/// SA and Gibbs streams, each with its own beta schedule and colour list,
+/// SA and Gibbs streams, each with its own colour list and wide table,
 /// and 1 for the multi-spin batch path, which runs one batch at a time
 /// beside the resident slot pools (`resident::run_fallback`).
 #[must_use]
@@ -598,10 +604,82 @@ fn csr_buffers(shape: &ModelShape) -> [usize; 4] {
     ]
 }
 
-/// Buffers every kernel shares: the beta schedule and the colour-class node
-/// list (`encode_batch`, `build_cached_topology`).
+/// Bytes of one rung of a problem's ladder: its `f32` beta, and on the wide
+/// tier its `(beta_fixed, cut)` pair of `i64` (`wide_tables::wide_accept_buffer`).
+const fn rung_bytes(wide: bool) -> usize {
+    if wide {
+        4 + 16
+    } else {
+        4
+    }
+}
+
+/// Bytes of the fixed-point acceptance table one wide batch binds once.
+const WIDE_TABLE_BYTES: usize = crate::wide_tables::NEGLOG_LEN * 8;
+
+/// Device bytes of `slots` ladders of `rungs` rungs each, with the one
+/// acceptance table of a wide batch. `None` when the count overflows.
+pub(crate) fn ladder_bytes(slots: usize, rungs: usize, wide: bool) -> Option<usize> {
+    let rung_total = slots.checked_mul(rungs)?.checked_mul(rung_bytes(wide))?;
+    if wide {
+        rung_total.checked_add(WIDE_TABLE_BYTES)
+    } else {
+        Some(rung_total)
+    }
+}
+
+/// Host bytes that building `slots` ladders of `rungs` rungs holds at once:
+/// the uploaded ladders and table of [`ladder_bytes`], and the `f64` ladder
+/// and its `f32` copy of the one problem under construction.
+pub(crate) fn ladder_staging_bytes(slots: usize, rungs: usize, wide: bool) -> Option<usize> {
+    ladder_bytes(slots, rungs, wide)?.checked_add(rungs.checked_mul(8 + 4)?)
+}
+
+/// Refuse `slots` ladders of `rungs` rungs whose host staging passes
+/// `budget_bytes`, before any ladder is built.
+///
+/// # Errors
+///
+/// [`CapacityError::Memory`] with the staging bytes, saturated on overflow.
+pub(crate) fn check_ladders(
+    slots: usize,
+    rungs: usize,
+    wide: bool,
+    budget_bytes: usize,
+) -> Result<(), CapacityError> {
+    match ladder_staging_bytes(slots, rungs, wide) {
+        Some(needed) if needed <= budget_bytes => Ok(()),
+        needed => Err(CapacityError::Memory {
+            needed: needed.unwrap_or(usize::MAX),
+            usable: budget_bytes,
+        }),
+    }
+}
+
+/// Buffers every kernel shares: the colour-class node list
+/// (`build_cached_topology`), and the acceptance table of a wide batch
+/// (`encode_batch`). Each problem's ladder is a per-model buffer
+/// ([`ladder_buffers`]).
 fn common_shared(shape: &ModelShape) -> Vec<usize> {
-    vec![shape.betas.saturating_mul(4), shape.nodes.saturating_mul(4)]
+    let mut shared = vec![shape.nodes.saturating_mul(4)];
+    if shape.precision.wide() {
+        shared.push(WIDE_TABLE_BYTES);
+    }
+    shared
+}
+
+/// The ladder of one model (`encode_batch`): an `f32` beta per rung, and on
+/// the wide tier a `(beta_fixed, cut)` pair per rung in the table's buffer.
+fn ladder_buffers(shape: &ModelShape) -> Vec<usize> {
+    let mut ladder = vec![shape.betas.saturating_mul(rung_bytes(false))];
+    if shape.precision.wide() {
+        ladder.push(
+            shape
+                .betas
+                .saturating_mul(rung_bytes(true) - rung_bytes(false)),
+        );
+    }
+    ladder
 }
 
 /// Carry-over buffers of one model, whatever the tier. They hold the spin
@@ -660,6 +738,7 @@ fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     let csr = csr_buffers(shape);
     let mut per_instance = Vec::new();
     per_instance.extend(output_buffers(shape));
+    per_instance.extend(ladder_buffers(shape));
     let mut shared = common_shared(shape);
     if kernel == Kernel::Msa {
         // Charge the full sparse coupling bytes even if the pool reuses a
@@ -705,6 +784,7 @@ fn dense_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
         dense.nodes.saturating_mul(dense.precision.coef_bytes()),
     ];
     per_instance.extend(output_buffers(&dense));
+    per_instance.extend(ladder_buffers(&dense));
     per_instance.extend(persistent_buffers(kernel, &dense));
     let mut shared = common_shared(&dense);
     if kernel != Kernel::Sa {
@@ -1221,6 +1301,66 @@ mod tests {
     use crate::sampler::{GIBBS_MAX_NODES, SA_MAX_NODES};
 
     const KERNELS: [Kernel; 3] = [Kernel::Sa, Kernel::Gibbs, Kernel::Msa];
+
+    /// Each problem holds its own ladder: 4 bytes per rung, or 20 on the
+    /// wide tier beside one 65,536-entry table per batch. The host check
+    /// adds the ladder under construction and refuses one byte short.
+    #[test]
+    fn each_problem_holds_its_own_ladder() {
+        assert_eq!(ladder_bytes(2, 64, false), Some(512));
+        assert_eq!(ladder_bytes(2, 64, true), Some(526_848));
+        assert_eq!(ladder_bytes(usize::MAX, 2, false), None);
+        for (wide, required) in [(false, 512 + 64 * 12), (true, 526_848 + 64 * 12)] {
+            assert_eq!(ladder_staging_bytes(2, 64, wide), Some(required));
+            assert_eq!(
+                check_ladders(2, 64, wide, required - 1),
+                Err(CapacityError::Memory {
+                    needed: required,
+                    usable: required - 1
+                })
+            );
+            assert_eq!(check_ladders(2, 64, wide, required), Ok(()));
+        }
+        assert!(check_ladders(usize::MAX, 2, false, usize::MAX).is_err());
+        // The footprint charges each model's rungs, and a wide batch's
+        // table once.
+        for (precision, per_rung, table) in [
+            (Precision::Binary, 4, 0),
+            (Precision::Float32, 4, 0),
+            (Precision::Int32, 20, 524_288),
+            (Precision::Int8Scaled, 20, 524_288),
+        ] {
+            let shape = edgeless(1_000, precision);
+            let longer = ModelShape {
+                betas: shape.betas + 64,
+                ..shape
+            };
+            let ordinary = ModelShape {
+                precision: Precision::Float32,
+                dense_precision: Precision::Float32,
+                ..shape
+            };
+            for kernel in KERNELS {
+                let base = runnable_footprint(kernel, &shape, &ROOMY).unwrap();
+                let more = runnable_footprint(kernel, &longer, &ROOMY).unwrap();
+                let plain = runnable_footprint(kernel, &ordinary, &ROOMY).unwrap();
+                assert_eq!(base.storage, more.storage, "{precision:?} {kernel:?}");
+                assert_eq!(
+                    more.per_instance_bytes - base.per_instance_bytes,
+                    64 * per_rung,
+                    "{precision:?} {kernel:?}"
+                );
+                assert_eq!(more.shared_bytes, base.shared_bytes);
+                if base.storage == plain.storage {
+                    assert_eq!(
+                        base.shared_bytes - plain.shared_bytes,
+                        table,
+                        "{precision:?} {kernel:?}"
+                    );
+                }
+            }
+        }
+    }
 
     const ROOMY: DeviceLimits = DeviceLimits {
         memory_bytes: 1 << 40,
@@ -1848,7 +1988,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_buffer_alone_over_the_limit_returns_buffer() {
+    fn a_ladder_over_the_buffer_limit_returns_buffer() {
         let shape = ModelShape {
             nodes: 10,
             edges: 10,
@@ -1864,10 +2004,12 @@ mod tests {
         };
         for kernel in KERNELS {
             let err = footprint(kernel, &shape, &limits).unwrap_err();
+            // Each model's ladder of 10,000,000 `f32` betas, in a buffer of
+            // the models one batch holds.
             assert_eq!(
                 err,
                 CapacityError::Buffer {
-                    needed: 40_000_000,
+                    needed: 40_000_000 * models_per_buffer(kernel, 32),
                     max: 1 << 20
                 },
                 "{kernel:?}"

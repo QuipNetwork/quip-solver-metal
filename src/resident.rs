@@ -1475,7 +1475,8 @@ impl FallbackLane {
         device: &MetalDevice,
         job: &StreamJob,
     ) -> Result<sampler::EncodedBatch, SampleError> {
-        let mut batch = sampler::encode_batch(device, &[&job.graph], &job.params, Kernel::Msa, 1)?;
+        let mut batch =
+            sampler::encode_batch(device, &[(&job.graph, &job.params)], Kernel::Msa, 1)?;
         batch.set_queue(&self.queue);
         Ok(batch)
     }

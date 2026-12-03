@@ -285,8 +285,9 @@ typedef float weighted_coef_t;
 typedef float weighted_field_t;
 #else
 // One model per word with `int` couplings and fields in scale units, plus the
-// batch's fixed -ln(u) acceptance table (NEGLOG_LEN entries) followed by
-// (beta_fixed, cut) per rung. Metropolis accepts when
+// batch's fixed -ln(u) acceptance table (NEGLOG_LEN entries) and the
+// problem's own (beta_fixed, cut) per rung, which follow the table in the
+// same buffer. Metropolis accepts when
 // de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]).
 #ifdef QUIP_WIDE_I8
 // The QUIP_WIDE_I8 build holds `h` and `J` as `int8_t` in scale units and
@@ -296,6 +297,7 @@ struct WeightedCouplings {
     device const int8_t* j;
     device const int8_t* h;
     device const long* wide_accept;
+    device const long* rungs;   // this problem's (beta_fixed, cut) pairs
     inline int field(int var) const { return int(h[var]); }
     inline int coupling(int p) const { return int(j[p]); }
 };
@@ -306,6 +308,7 @@ struct WeightedCouplings {
     device const int* j;
     device const int* h;
     device const long* wide_accept;
+    device const long* rungs;   // this problem's (beta_fixed, cut) pairs
     inline int field(int var) const { return h[var]; }
     inline int coupling(int p) const { return j[p]; }
 };
@@ -716,9 +719,9 @@ inline uint weighted_accept_dense(
 ) {
     uint bi = state.get(var);
     uint draw = xoshiro128starstar(rng);
-    ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
-    long beta_fixed = couplings.wide_accept[rung_off];
-    int cut = int(couplings.wide_accept[rung_off + 1ul]);
+    ulong rung_off = ulong(beta_idx) * 2ul;
+    long beta_fixed = couplings.rungs[rung_off];
+    int cut = int(couplings.rungs[rung_off + 1ul]);
 
     int field[MSA_LANES];
     weighted_lane_fields(field, couplings, my_csr_col_ind, state, var, pstart, pend);
@@ -771,9 +774,9 @@ inline uint flip_mask(
     uint bi = state.get(var);
 
     uint draw = xoshiro128starstar(rng);
-    ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
-    long beta_fixed = couplings.wide_accept[rung_off];
-    int cut = int(couplings.wide_accept[rung_off + 1ul]);
+    ulong rung_off = ulong(beta_idx) * 2ul;
+    long beta_fixed = couplings.rungs[rung_off];
+    int cut = int(couplings.rungs[rung_off + 1ul]);
 
     uint accept = 0u;
     for (int lane = 0; lane < MSA_LANES; ++lane) {
@@ -1064,7 +1067,8 @@ kernel void msa_anneal(
 #else
     TgSpins spins{state};
 #endif
-    msa_body(csr_row_ptr, csr_col_ind, couplings, beta_schedule,
+    msa_body(csr_row_ptr, csr_col_ind, couplings,
+             &beta_schedule[ulong(problem_id) * ulong(num_betas)],
              my_state, my_state,
              &persistent_rng[(tg * gsz + tid) * 4], &persistent_rng[(tg * gsz + tid) * 4],
              &final_energies[problem_id * uint(num_reads)],
@@ -1083,7 +1087,8 @@ kernel void msa_anneal(
 #ifndef QUIP_MSA_DIAGNOSTICS
 // `msa_anneal` for weighted models: buffers 2 and 15 hold `int` coefficients
 // in scale units (the milli value divided by the batch's common divisor s)
-// and buffer 25 the fixed -ln(u) table plus (beta_fixed, cut) per rung.
+// and buffer 25 the fixed -ln(u) table plus (beta_fixed, cut) per problem
+// and rung. Buffer 9 holds num_betas betas per problem.
 // The QUIP_FLOAT build reads `float` coefficients and binds no buffer 25.
 // Energies are left to the host.
 kernel void msa_anneal_weighted(
@@ -1147,12 +1152,12 @@ kernel void msa_anneal_weighted(
 #ifdef QUIP_FLOAT
     WeightedCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
                                 &csr_h_vals[problem_id * uint(N)]};
-#elif defined(QUIP_WIDE_I8)
-    WeightedCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
-                                &csr_h_vals[problem_id * uint(N)], wide_accept};
 #else
-    WeightedCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
-                                &csr_h_vals[problem_id * uint(N)], wide_accept};
+    // This problem's rungs follow the table: rung r is pair
+    // problem_id * num_betas + r.
+    WeightedCouplings couplings{
+        &csr_J_vals[col_ind_offsets[problem_id]], &csr_h_vals[problem_id * uint(N)], wide_accept,
+        wide_accept + ulong(NEGLOG_LEN) + 2ul * ulong(problem_id) * ulong(num_betas)};
 #endif
     // A window [sweep_start, sweep_end) of every rung in [beta_start,
     // beta_end): the host sends either whole rungs or one rung's window.
@@ -1169,7 +1174,8 @@ kernel void msa_anneal_weighted(
 #else
     TgSpins spins{state};
 #endif
-    msa_body(csr_row_ptr, csr_col_ind, couplings, beta_schedule, my_state, my_state,
+    msa_body(csr_row_ptr, csr_col_ind, couplings,
+             &beta_schedule[ulong(problem_id) * ulong(num_betas)], my_state, my_state,
              &persistent_rng[(tg * gsz + tid) * 4], &persistent_rng[(tg * gsz + tid) * 4],
              &final_energies[problem_id * uint(num_reads)],
              &final_samples[problem_id * uint(num_reads) * uint((N + 7) / 8)],

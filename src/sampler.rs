@@ -821,27 +821,11 @@ pub(crate) const fn msa_max_degree(rep: Representation) -> usize {
 /// many kernel sweeps, i.e. both an OOM and a GPU-watchdog denial of service.
 ///
 /// 16,777,216 admits long schedules while bounding host schedule memory:
-/// an `f64` and an `f32` schedule plus 16 bytes of rung entries is 28 bytes
-/// per rung, or 448 MiB at the cap. It must stay at least
+/// each problem's ladder holds 4 bytes per rung, or 20 on the wide tier, and
+/// `capacity::check_ladders` bounds a batch's ladders. It must stay at least
 /// `2 * METAL_ADAPT.max_sweeps`, which a `const _: () = assert!(..)` in
 /// `lib.rs` enforces at compile time.
 pub(crate) const MAX_SWEEPS: usize = 16_777_216;
-
-/// Bytes per schedule rung: host `f64` + GPU `f32` + 16-byte rung entry.
-const SCHEDULE_BYTES_PER_RUNG: u64 = 28;
-
-/// Refuse a schedule whose host and rung-entry footprint exceeds `budget_bytes`.
-fn check_schedule_memory(rungs: usize, budget_bytes: u64) -> Result<(), SampleError> {
-    let required = u64::try_from(rungs)
-        .ok()
-        .and_then(|n| n.checked_mul(SCHEDULE_BYTES_PER_RUNG));
-    match required {
-        Some(bytes) if bytes <= budget_bytes => Ok(()),
-        _ => Err(SampleError::TooLarge(format!(
-            "schedule of {rungs} rungs exceeds memory budget {budget_bytes} bytes"
-        ))),
-    }
-}
 
 /// Target GPU time for one command buffer, in milliseconds.
 ///
@@ -3174,40 +3158,36 @@ fn bind_sa_chunk(
 /// The batch takes the tier the capacity model routes it to, dense-matrix
 /// storage included ([`DenseMode::Auto`]).
 ///
-/// `graphs` must be non-empty and share a topology (same `N` and `edges`) — the
-/// caller ([`crate::streaming`]) guarantees this by batch key; the topology is
-/// built from `graphs[0]`. `params` (reads, sweeps, beta) is shared across the
-/// batch, matching v0.2 (`compute_beta_schedule(h[0], J[0], ...)`).
+/// `problems` pairs each graph with its own params. It must be non-empty,
+/// and its graphs must share a topology (same `N` and `edges`) and its
+/// params the reads and sweeps — the caller ([`crate::streaming`])
+/// guarantees this by batch key; the topology is built from the first graph.
+/// Each problem runs its own beta ladder, built from its graph and params.
+/// The seed of the first problem seeds the batch.
 pub(crate) fn encode_batch(
     device: &crate::metal_device::MetalDevice,
-    graphs: &[&IsingGraph],
-    params: &SampleParams,
+    problems: &[(&IsingGraph, &SampleParams)],
     kernel: Kernel,
     in_flight: usize,
 ) -> Result<EncodedBatch, SampleError> {
-    encode_batch_inner(device, graphs, params, kernel, in_flight, None, None)
+    encode_batch_inner(device, problems, kernel, in_flight, None)
 }
 
-/// [`encode_batch`] with optional chunk-plan and beta-schedule overrides.
-/// A beta override supplies one rung per sweep, including reheating schedules.
-/// Production passes `None` for both overrides.
+/// [`encode_batch`] with an optional chunk-plan override. Production passes
+/// `None`.
 fn encode_batch_inner(
     device: &crate::metal_device::MetalDevice,
-    graphs: &[&IsingGraph],
-    params: &SampleParams,
+    problems: &[(&IsingGraph, &SampleParams)],
     kernel: Kernel,
     in_flight: usize,
     plan_override: Option<&[(i32, i32)]>,
-    beta_override: Option<Vec<f32>>,
 ) -> Result<EncodedBatch, SampleError> {
     encode_batch_storage(
         device,
-        graphs,
-        params,
+        problems,
         kernel,
         in_flight,
         plan_override,
-        beta_override,
         true,
         Tuning::default(),
         DenseMode::Auto,
@@ -3224,16 +3204,30 @@ fn encode_batch_inner(
 )]
 fn encode_batch_storage(
     device: &crate::metal_device::MetalDevice,
-    graphs: &[&IsingGraph],
-    params: &SampleParams,
+    problems: &[(&IsingGraph, &SampleParams)],
     kernel: Kernel,
     in_flight: usize,
     plan_override: Option<&[(i32, i32)]>,
-    beta_override: Option<Vec<f32>>,
     wide_i8: bool,
     tuning: Tuning,
     dense: DenseMode,
 ) -> Result<EncodedBatch, SampleError> {
+    let Some(&(_, params)) = problems.first() else {
+        return Err(SampleError::Driver(
+            "encode_batch needs at least one graph".into(),
+        ));
+    };
+    if problems.iter().any(|(_, p)| {
+        p.num_reads.clamp(1, MAX_READS) != params.num_reads.clamp(1, MAX_READS)
+            || p.num_sweeps != params.num_sweeps
+            || p.sweeps_per_beta.max(1) != params.sweeps_per_beta.max(1)
+    }) {
+        return Err(SampleError::Driver(
+            "the problems of a batch must share reads and sweeps".into(),
+        ));
+    }
+    let graphs: Vec<&IsingGraph> = problems.iter().map(|&(graph, _)| graph).collect();
+    let graphs = &graphs[..];
     // No kernel sees a self-loop. It adds its coupling to every energy,
     // which `harvest_batch` restores from the caller's graphs. The original
     // edges and couplings pass the classifier's refusals first, since the
@@ -3327,35 +3321,31 @@ fn encode_batch_storage(
     let num_samples = num_problems * num_reads;
     let packed_size = n.div_ceil(8).max(1);
 
-    let schedule_budget = device.device.recommended_max_working_set_size();
-    let (beta, sweeps_per) = match beta_override {
-        Some(beta) => {
-            if beta.is_empty() || beta.len() > MAX_SWEEPS {
-                return Err(SampleError::TooLarge(format!(
-                    "beta override length {} must be in 1..={MAX_SWEEPS}",
-                    beta.len()
-                )));
-            }
-            check_schedule_memory(beta.len(), schedule_budget)?;
-            (beta, 1)
+    // Each problem runs its own ladder of `rungs` rungs: problem `p`'s rung
+    // `r` is entry `p * rungs + r` of the beta buffer and of the wide rungs.
+    let sweeps_per = params.sweeps_per_beta.max(1);
+    let rungs = (params.num_sweeps / sweeps_per).max(1);
+    let staging_budget =
+        usize::try_from(device.device.recommended_max_working_set_size()).unwrap_or(usize::MAX);
+    crate::capacity::check_ladders(num_problems, rungs, wide, staging_budget).map_err(|e| {
+        SampleError::TooLarge(format!("{num_problems} ladders of {rungs} rungs: {e}"))
+    })?;
+    let mut beta = Vec::with_capacity(num_problems * rungs);
+    for (graph, &(_, own)) in graphs.iter().zip(problems) {
+        let (ladder, _) = build_beta_schedule(
+            graph,
+            params.num_sweeps,
+            sweeps_per,
+            own.beta_range,
+            own.schedule,
+        );
+        if float {
+            check_float_schedule(graph, &ladder)?;
         }
-        None => {
-            let rungs = (params.num_sweeps / params.sweeps_per_beta.max(1)).max(1);
-            check_schedule_memory(rungs, schedule_budget)?;
-            build_beta_schedule(
-                first,
-                params.num_sweeps,
-                params.sweeps_per_beta,
-                params.beta_range,
-                params.schedule,
-            )
-        }
-    };
-    if float {
-        for graph in graphs {
-            check_float_schedule(graph, &beta)?;
-        }
+        beta.extend(ladder);
     }
+    let num_betas = i32::try_from(rungs)
+        .map_err(|_| SampleError::TooLarge(format!("{rungs} rungs exceed the kernel's index")))?;
     let wide_accept = if wide {
         let (index, rule) = match kernel {
             Kernel::Sa => (22, crate::wide_tables::AcceptRule::Metropolis),
@@ -3526,7 +3516,7 @@ fn encode_batch_storage(
     };
     let dims = BatchDims {
         n,
-        num_betas: beta.len() as i32,
+        num_betas,
         sweeps_per,
         // Every batch kernel maps a zero seed to 1 itself.
         base_seed: kernel_seed(params.seed),
@@ -4146,12 +4136,10 @@ fn run_planned(
 
     let mut batch = encode_batch_storage(
         device,
-        &[graph],
-        params,
+        &[(graph, params)],
         kernel,
         1,
         plan,
-        None,
         wide_i8,
         tuning,
         DenseMode::Auto,
@@ -4390,8 +4378,14 @@ mod tests {
         ];
         for (name, graphs) in batches {
             let degree = max_csr_degree(graphs[0]);
-            let mut batch =
-                encode_batch_inner(&dev, &graphs, &params, Kernel::Msa, 1, None, None).unwrap();
+            let mut batch = encode_batch_inner(
+                &dev,
+                &graphs.iter().map(|&g| (g, &params)).collect::<Vec<_>>(),
+                Kernel::Msa,
+                1,
+                None,
+            )
+            .unwrap();
             let chunks = batch.chunk_count();
             while batch.commit_next(|| false) {
                 batch.wait_until_completed();
@@ -4459,8 +4453,14 @@ mod tests {
                 ..Default::default()
             };
             for (name, graphs) in &batches {
-                let mut batch =
-                    encode_batch_inner(&dev, graphs, &params, Kernel::Msa, 1, None, None).unwrap();
+                let mut batch = encode_batch_inner(
+                    &dev,
+                    &graphs.iter().map(|&g| (g, &params)).collect::<Vec<_>>(),
+                    Kernel::Msa,
+                    1,
+                    None,
+                )
+                .unwrap();
                 assert_eq!(
                     batch.i8_storage,
                     name.starts_with("weighted"),
@@ -4563,12 +4563,10 @@ mod tests {
         .map_or_else(|e| format!("\"{e:?}\""), |b| format!("\"{:?}\"", b.storage));
         let mut batch = encode_batch_storage(
             &dev,
-            &refs,
-            &params,
+            &refs.iter().map(|&g| (g, &params)).collect::<Vec<_>>(),
             kernel,
             1,
             Some(&plan),
-            None,
             true,
             Tuning::default(),
             DenseMode::Off,
@@ -4618,12 +4616,10 @@ mod tests {
         let graphs = [&graph];
         let mut batch = encode_batch_inner(
             &dev,
-            &graphs,
-            &p,
+            &graphs.iter().map(|&g| (g, &p)).collect::<Vec<_>>(),
             Kernel::Msa,
             1,
             Some(&[(0, 20), (20, 44)]),
-            None,
         )
         .unwrap();
         while batch.commit_next(|| false) {
@@ -4765,7 +4761,7 @@ mod tests {
             sweeps_per_beta: 1,
             ..Default::default()
         };
-        let batch = encode_batch(&dev, &[&graph], &params, Kernel::Sa, 1).unwrap();
+        let batch = encode_batch(&dev, &[(&graph, &params)], Kernel::Sa, 1).unwrap();
         assert_eq!(batch.dims.num_betas, 8193);
     }
 
@@ -4851,7 +4847,7 @@ mod tests {
             seed: 5,
             ..Default::default()
         };
-        let mut batch = encode_batch(&dev, &[&graph], &params, Kernel::Msa, 1).unwrap();
+        let mut batch = encode_batch(&dev, &[(&graph, &params)], Kernel::Msa, 1).unwrap();
         assert_eq!(batch.wide_unit, 1000);
         assert!(!batch.device_energy);
         while batch.commit_next(|| false) {
@@ -6012,17 +6008,6 @@ mod tests {
     }
 
     #[test]
-    fn check_schedule_memory_refuses_over_budget_and_admits_within_budget() {
-        let rungs = 2_000_000;
-        let needed = (rungs as u64) * 28;
-        let err = check_schedule_memory(rungs, needed - 1).unwrap_err();
-        let msg = too_large_msg(err);
-        assert!(msg.contains("schedule"), "{msg}");
-        check_schedule_memory(rungs, needed).unwrap();
-        check_schedule_memory(rungs, needed + 1024).unwrap();
-    }
-
-    #[test]
     fn sweep_cap_clears_the_gibbs_doubled_adapt_maximum() {
         // `METAL_ADAPT.max_sweeps` is 2048 and quip-solver-core doubles it for
         // Gibbs, so no legitimate adapt-driven job may be rejected. Update
@@ -6221,11 +6206,9 @@ mod tests {
     ) -> Result<EncodedBatch, SampleError> {
         encode_batch_storage(
             dev,
-            &[graph],
-            params,
+            &[(graph, params)],
             Kernel::Msa,
             1,
-            None,
             None,
             true,
             tuning,
@@ -6524,11 +6507,9 @@ mod tests {
         };
         let narrow = encode_batch_storage(
             &dev,
-            &[&graph],
-            &p,
+            &[(&graph, &p)],
             Kernel::Msa,
             1,
-            None,
             None,
             true,
             tuning,
@@ -6537,11 +6518,9 @@ mod tests {
         .unwrap();
         let plain = encode_batch_storage(
             &dev,
-            &[&graph],
-            &p,
+            &[(&graph, &p)],
             Kernel::Msa,
             1,
-            None,
             None,
             false,
             tuning,
@@ -6596,11 +6575,9 @@ mod tests {
         };
         let narrow = encode_batch_storage(
             &dev,
-            &[&graph],
-            &p,
+            &[(&graph, &p)],
             Kernel::Msa,
             1,
-            None,
             None,
             true,
             sparse,
@@ -6609,11 +6586,9 @@ mod tests {
         .unwrap();
         let plain = encode_batch_storage(
             &dev,
-            &[&graph],
-            &p,
+            &[(&graph, &p)],
             Kernel::Msa,
             1,
-            None,
             None,
             false,
             sparse,
@@ -6757,11 +6732,9 @@ mod tests {
             assert!(batch_wide_i8_scale(&[graph]).is_some());
             let batch = encode_batch_storage(
                 &dev,
-                &[graph],
-                &p,
+                &[(graph, &p)],
                 Kernel::Msa,
                 1,
-                None,
                 None,
                 true,
                 sparse,
@@ -6892,11 +6865,9 @@ mod tests {
             // The i8 side takes the i8 pipeline; the forced side does not.
             let narrow = encode_batch_storage(
                 &dev,
-                &[&graph],
-                &p,
+                &[(&graph, &p)],
                 kernel,
                 1,
-                None,
                 None,
                 true,
                 Tuning::default(),
@@ -6905,11 +6876,9 @@ mod tests {
             .unwrap();
             let plain = encode_batch_storage(
                 &dev,
-                &[&graph],
-                &p,
+                &[(&graph, &p)],
                 kernel,
                 1,
-                None,
                 None,
                 false,
                 Tuning::default(),
@@ -6953,11 +6922,9 @@ mod tests {
             let run = |wide_i8| {
                 let mut batch = encode_batch_storage(
                     &dev,
-                    &graphs,
-                    &params,
+                    &graphs.iter().map(|&g| (g, &params)).collect::<Vec<_>>(),
                     kernel,
                     1,
-                    None,
                     None,
                     wide_i8,
                     Tuning::default(),
@@ -7055,12 +7022,10 @@ mod tests {
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
             let batch = encode_batch_inner(
                 &device,
-                &[&graph],
-                &params,
+                &[(&graph, &params)],
                 kernel,
                 1,
                 Some(&[(0, 1), (1, 1), (2, 1), (3, 1)]),
-                None,
             )
             .unwrap();
             batch.wait_until_completed();
@@ -7087,8 +7052,7 @@ mod tests {
         let plan: Vec<_> = (0..128).map(|start| (start, 1)).collect();
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
             let mut batch =
-                encode_batch_inner(&device, &[&graph], &params, kernel, 2, Some(&plan), None)
-                    .unwrap();
+                encode_batch_inner(&device, &[(&graph, &params)], kernel, 2, Some(&plan)).unwrap();
             let cancel = quip_solver_core::CancelToken::default();
             assert!(batch.commit_next(|| cancel.is_cancelled(Some(1))));
             cancel.cancel_through(1);
@@ -7124,11 +7088,9 @@ mod tests {
         };
         let mut batch = encode_batch_storage(
             &device,
-            &[&graph],
-            &params,
+            &[(&graph, &params)],
             Kernel::Msa,
             1,
-            None,
             None,
             true,
             tuning,
@@ -7188,7 +7150,7 @@ mod tests {
             seed: 7,
             ..Default::default()
         };
-        let mut batch = encode_batch(&device, &[&graph], &params, Kernel::Msa, 2).unwrap();
+        let mut batch = encode_batch(&device, &[(&graph, &params)], Kernel::Msa, 2).unwrap();
         let mut checks = 0;
         assert!(!batch.commit_next(|| {
             checks += 1;
@@ -7557,10 +7519,19 @@ mod tests {
     /// persistent buffers, so splitting an anneal into chunks must not change
     /// one bit of output. This is the resume path's only direct test: small
     /// graphs never plan more than one chunk on their own.
+    ///
+    /// Each batch holds two problems on different ladders, and every chunk
+    /// past the first starts at a nonzero rung. The second problem reads its
+    /// own rungs there: it returns the reads it returns beside a problem on
+    /// its own ladder. The quarter chain runs the wide Metropolis (SA, MSA)
+    /// and wide heat-bath (Gibbs) kernels.
     #[test]
     fn all_kernels_resume_beyond_the_command_queue_limit_without_changing_samples() {
         let device = crate::metal_device::MetalDevice::open(0).unwrap();
-        let graph = chain(96);
+        let unit = chain(96);
+        let mut quarter = chain(96);
+        quarter.h.iter_mut().for_each(|h| *h *= 0.25);
+        quarter.j.iter_mut().for_each(|j| *j *= 0.25);
         let params = SampleParams {
             num_reads: 64,
             num_sweeps: 128,
@@ -7570,36 +7541,38 @@ mod tests {
             seed: 7,
             ..Default::default()
         };
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let mut whole = encode_batch_inner(
-                &device,
-                &[&graph],
-                &params,
-                kernel,
-                1,
-                Some(&[(0, 128)]),
-                None,
-            )
-            .unwrap();
-            let plan: Vec<_> = (0..128).map(|start| (start, 1)).collect();
-            let mut split =
-                encode_batch_inner(&device, &[&graph], &params, kernel, 1, Some(&plan), None)
-                    .unwrap();
-            while whole.commit_next(|| false) {
-                whole.wait_until_completed();
+        let hot = SampleParams {
+            beta_range: Some((1e-4, 2e-4)),
+            ..params.clone()
+        };
+        let rungs: Vec<_> = (0..128).map(|start| (start, 1)).collect();
+        for (graph, wide) in [(&unit, false), (&quarter, true)] {
+            for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+                // Both problems' packed samples, the half of one problem, and
+                // the chunks committed.
+                let run = |problems: &[(&IsingGraph, &SampleParams)], plan: &[(i32, i32)]| {
+                    let mut batch =
+                        encode_batch_inner(&device, problems, kernel, 1, Some(plan)).unwrap();
+                    while batch.commit_next(|| false) {
+                        batch.wait_until_completed();
+                    }
+                    assert!(batch.failed_status().is_none(), "{kernel:?}");
+                    assert_eq!(batch.wide_accept.is_some(), wide, "{kernel:?}");
+                    let half = 64 * batch.packed_size;
+                    let samples = read_i8_buffer(&batch.d_samples, 2 * half).unwrap();
+                    (samples, half, batch.cmds.len())
+                };
+                let mixed = [(graph, &params), (graph, &hot)];
+                let (whole, half, _) = run(&mixed, &[(0, 128)]);
+                let (split, _, chunks) = run(&mixed, &rungs);
+                assert_eq!(whole, split, "{kernel:?} wide={wide}");
+                assert_eq!(chunks, 128);
+                // The anneal did something: not every read is the all-+1 zero state.
+                assert!(whole.iter().any(|&byte| byte != 0));
+                let (both_hot, _, _) = run(&[(graph, &hot), (graph, &hot)], &rungs);
+                assert_eq!(split[half..], both_hot[half..], "{kernel:?} wide={wide}");
+                assert_ne!(split[..half], both_hot[..half], "{kernel:?} wide={wide}");
             }
-            while split.commit_next(|| false) {
-                split.wait_until_completed();
-            }
-            assert!(whole.failed_status().is_none());
-            assert!(split.failed_status().is_none());
-            let count = 64 * whole.packed_size;
-            let a = read_i8_buffer(&whole.d_samples, count).unwrap();
-            let b = read_i8_buffer(&split.d_samples, count).unwrap();
-            assert_eq!(a, b);
-            // The anneal did something: not every read is the all-+1 zero state.
-            assert!(a.iter().any(|&byte| byte != 0));
-            assert_eq!(split.cmds.len(), 128);
         }
     }
 
@@ -7616,7 +7589,13 @@ mod tests {
         c.j.iter_mut().skip(1).step_by(5).for_each(|v| *v = -*v);
         let graphs = [&a, &b, &c];
         let p = params(64);
-        let mut batch = encode_batch(&dev, &graphs, &p, Kernel::Msa, 1).unwrap();
+        let mut batch = encode_batch(
+            &dev,
+            &graphs.iter().map(|&g| (g, &p)).collect::<Vec<_>>(),
+            Kernel::Msa,
+            1,
+        )
+        .unwrap();
         while batch.commit_next(|| false) {
             batch.wait_until_completed();
         }
@@ -7664,7 +7643,7 @@ mod tests {
             seed,
             ..Default::default()
         };
-        let mut batch = encode_batch(dev, &[&graph], &params, kernel, 1).unwrap();
+        let mut batch = encode_batch(dev, &[(&graph, &params)], kernel, 1).unwrap();
         while batch.commit_next(|| false) {
             batch.wait_until_completed();
         }
@@ -7732,7 +7711,8 @@ mod tests {
             seed: 3,
             ..Default::default()
         };
-        let mut batch = encode_batch(&device, &[&a, &b], &params, Kernel::Msa, 1).unwrap();
+        let mut batch =
+            encode_batch(&device, &[(&a, &params), (&b, &params)], Kernel::Msa, 1).unwrap();
         while batch.commit_next(|| false) {
             batch.wait_until_completed();
         }

@@ -186,10 +186,65 @@ fn mixed_ring() -> IsingGraph {
     IsingGraph::new(h, j, edges)
 }
 
+/// FNV-1a over every read's spins and energy, in order.
+fn fingerprint(reads: &[quip_solver_core::SamplerResult]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut eat = |byte: u8| {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    for read in reads {
+        read.spins.iter().for_each(|&s| eat(s.to_le_bytes()[0]));
+        read.energy_milli
+            .to_le_bytes()
+            .into_iter()
+            .for_each(&mut eat);
+    }
+    hash
+}
+
+/// [`mixed_ring`] at a quarter of its weights: a wide model.
+fn quarter_mixed_ring() -> IsingGraph {
+    let mut graph = mixed_ring();
+    graph.h.iter_mut().for_each(|h| *h *= 0.25);
+    graph.j.iter_mut().for_each(|j| *j *= 0.25);
+    graph
+}
+
 #[test]
 fn every_read_is_valid_and_scored_exactly() {
+    // A batch of one job returns the reads it returned before each problem
+    // had its own ladder: fingerprints of `sample_ising` on the unit and the
+    // wide ring, taken before that change.
+    let pinned = [
+        (
+            Kernel::Sa,
+            12_425_980_530_880_257_925_u64,
+            2_424_098_260_669_824_963_u64,
+        ),
+        (
+            Kernel::Msa,
+            9_152_042_185_006_232_715,
+            6_673_568_924_231_886_361,
+        ),
+        (
+            Kernel::Gibbs,
+            512_623_548_151_989_161,
+            7_040_016_920_039_837_415,
+        ),
+    ];
     each_kernel(|kernel| {
         let Some(sampler) = open(kernel) else { return };
+        let dev = MetalDevice::open(0).unwrap();
+        let (_, unit, wide) = pinned.into_iter().find(|p| p.0 == kernel).unwrap();
+        let direct = |graph: &IsingGraph| {
+            fingerprint(&sample_ising(&dev, graph, &params(8, 64, 3), kernel).unwrap())
+        };
+        assert_eq!(
+            (direct(&mixed_ring()), direct(&quarter_mixed_ring())),
+            (unit, wide),
+            "{kernel:?}: a single-job batch changed its reads"
+        );
         let graph = mixed_ring();
         let jobs = vec![job("scored", graph.clone(), params(8, 64, 3), None)];
         let results = stream(&sampler, jobs, &CancelToken::default(), || {});
@@ -483,14 +538,14 @@ impl std::io::Write for LogWriter {
     }
 }
 
-/// Route the INFO log of every thread to [`LOG`]. The resident runner logs
+/// Route the DEBUG log of every thread to [`LOG`]. The resident runner logs
 /// on its preparation workers, so a thread-local subscriber misses it.
 fn capture_log() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
+            .with_max_level(tracing::Level::DEBUG)
             .with_writer(|| LogWriter)
             .finish();
         tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
@@ -592,4 +647,114 @@ fn a_spill_job_and_a_unit_job_share_a_session() {
             .any(|line| line.contains("cascade topology prepared") && line.contains("nodes=4577")),
         "the unit job's cascade line is missing from the log:\n{log}"
     );
+}
+
+/// The exact minimum energy of `graph`, in milli, by enumeration.
+fn ground_milli(graph: &IsingGraph) -> i64 {
+    let n = graph.num_nodes();
+    (0..1_u32 << n)
+        .map(|bits| {
+            let spins: Vec<i8> = (0..n)
+                .map(|i| if bits >> i & 1 == 1 { -1 } else { 1 })
+                .collect();
+            energy_milli(&spins, &graph.h, &graph.j, &graph.edges)
+        })
+        .min()
+        .expect("a model of at least one node")
+}
+
+/// One stream, jobs on two ladders: the odd jobs run the hot range
+/// `(1e-4, 2e-4)`, the even jobs the range derived from the model. Each
+/// problem of a shared dispatch runs its own ladder, so the derived jobs end
+/// far colder than the hot jobs, and one dispatch holds both ladders.
+/// The unit ring runs the plain kernels, the quarter ring the wide
+/// Metropolis (SA, MSA) and wide heat-bath (Gibbs) kernels. The ring has 16
+/// spins: SA and Gibbs route a 12-spin ring to dense-matrix storage, which
+/// runs one problem per dispatch.
+#[test]
+fn stream_runs_each_job_on_its_own_ladder() {
+    use quip_solver_metal::streaming::{run_stream, StallPolicy};
+
+    const JOBS: usize = 12;
+    const SPINS: usize = 16;
+    capture_log();
+    let Ok(device) = MetalDevice::open(0) else {
+        return;
+    };
+    let quarter = {
+        let mut graph = ring(SPINS);
+        graph.j.iter_mut().for_each(|j| *j = -0.25);
+        graph
+    };
+    for (kernel, graph) in [
+        (Kernel::Sa, ring(SPINS)),
+        (Kernel::Msa, ring(SPINS)),
+        (Kernel::Gibbs, ring(SPINS)),
+        (Kernel::Sa, quarter.clone()),
+        (Kernel::Msa, quarter.clone()),
+        (Kernel::Gibbs, quarter),
+    ] {
+        LOG.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let ground = ground_milli(&graph);
+        let (job_tx, job_rx) = tokio::sync::mpsc::channel(JOBS);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(JOBS);
+        for id in 0..JOBS {
+            let mut params = params(64, 256, id as u64 + 1);
+            if id % 2 == 1 {
+                params.beta_range = Some((1e-4, 2e-4));
+            }
+            job_tx
+                .try_send(job(&id.to_string(), graph.clone(), params, None))
+                .unwrap();
+        }
+        drop(job_tx);
+        let gov = UtilGovernor::start(0, 100, false);
+        run_stream(
+            &device,
+            kernel,
+            job_rx,
+            &out_tx,
+            &gov,
+            &CancelToken::default(),
+            StallPolicy::default(),
+        );
+        drop(out_tx);
+        // Energy sum and read count: [derived range, hot range].
+        let mut sum = [0_i64; 2];
+        let mut count = [0_i64; 2];
+        while let Some(result) = out_rx.blocking_recv() {
+            let id: usize = id_of(&result).parse().unwrap();
+            let StreamOutcome::Completed(Ok(reads)) = result.outcome else {
+                panic!("{kernel:?}: job {id} did not complete");
+            };
+            for read in reads {
+                assert_eq!(
+                    read.energy_milli,
+                    energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+                    "{kernel:?}: job {id}"
+                );
+                sum[id % 2] += read.energy_milli;
+                count[id % 2] += 1;
+            }
+        }
+        assert_eq!(count, [6 * 64, 6 * 64], "{kernel:?}: every job must report");
+        let derived = sum[0] / count[0];
+        let hot = sum[1] / count[1];
+        assert!(
+            hot - derived > -ground / 12,
+            "{kernel:?}: derived-range mean {derived}, hot-range mean {hot}, ground {ground}"
+        );
+        let log = String::from_utf8_lossy(
+            &LOG.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("prepared batch") && line.contains("ladders=2")),
+            "{kernel:?}: no dispatch held both ladders:\n{log}"
+        );
+    }
 }

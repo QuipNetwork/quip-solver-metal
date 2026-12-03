@@ -183,7 +183,7 @@ kernel void pure_simulated_annealing(
     constant int& num_problems [[buffer(13)]],             // number of batched problems
     constant int& num_reads [[buffer(14)]],                // reads per individual problem
 
-    device const float* beta_schedule [[buffer(9)]],       // [num_betas]
+    device const float* beta_schedule [[buffer(9)]],       // [num_problems * num_betas]
     device const stored_t* csr_h_vals [[buffer(15)]],        // Concatenated [N] for all problems - h field values
 
     // Outputs only (no working memory needed - using thread-local)
@@ -201,7 +201,7 @@ kernel void pure_simulated_annealing(
     device int* persistent_energy [[buffer(21)]],          // [num_threads] persisted current_energy
 
 #ifdef QUIP_WIDE
-    device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_betas] -ln(u) table and (beta_fixed, cut) per rung
+    device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] -ln(u) table and (beta_fixed, cut) per problem and rung
 #endif
 #ifdef QUIP_SA_GLOBAL
     constant int& part_start [[buffer(25)]],               // first node block of this dispatch
@@ -224,6 +224,9 @@ kernel void pure_simulated_annealing(
 
     // Determine which problem this thread is working on
     uint problem_id = thread_id / num_reads;
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // Get CSR offsets for this specific problem
     int row_ptr_start = row_ptr_offsets[problem_id];
@@ -333,11 +336,11 @@ kernel void pure_simulated_annealing(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
         long beta_fixed = wide_accept[rung_off];
         int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
 
         // D-Wave optimization: threshold to skip impossible flips
         // log(1/2^32) ≈ -22.18, so if delta_E > 22.18/beta, probability is < 2^-32

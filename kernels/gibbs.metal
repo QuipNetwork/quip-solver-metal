@@ -332,7 +332,7 @@ kernel void block_gibbs_sampler(
     device uint* persistent_rng [[buffer(24)]],            // [num_threads * 4] xoshiro128** state
 
 #ifdef QUIP_WIDE
-    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] logit(u) table and (beta_fixed, cut) per rung
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] logit(u) table and (beta_fixed, cut) per problem and rung
 #endif
 
     // Thread info
@@ -349,6 +349,9 @@ kernel void block_gibbs_sampler(
 
     // Determine which problem this thread is working on
     uint problem_id = thread_id / num_reads;
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // Get CSR offsets for this specific problem
     int row_ptr_start = row_ptr_offsets[problem_id];
@@ -406,11 +409,11 @@ kernel void block_gibbs_sampler(
     int chunk_end = min(beta_start + beta_count, num_beta_values);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
         long beta_fixed = wide_accept[rung_off];
         int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
 #endif
 
         for (int sweep = 0; sweep < sweeps_per_beta_val; sweep++) {
@@ -659,7 +662,7 @@ kernel void block_gibbs_parallel(
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * group_size * 4]
 
 #ifdef QUIP_WIDE
-    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] logit(u) table and (beta_fixed, cut) per rung
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] logit(u) table and (beta_fixed, cut) per problem and rung
 #endif
 
     // A window [sweep_start, sweep_start + sweep_count) of every rung in this
@@ -686,6 +689,9 @@ kernel void block_gibbs_parallel(
 
     // Determine which problem this sample belongs to
     uint problem_id = sample_id / num_reads;
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // Get CSR offsets for this problem
     int row_ptr_start = row_ptr_offsets[problem_id];
@@ -759,11 +765,11 @@ kernel void block_gibbs_parallel(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        ulong rung_off = ulong(NEGLOG_LEN) + ulong(beta_idx) * 2ul;
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
         long beta_fixed = wide_accept[rung_off];
         int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
 #endif
 
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {

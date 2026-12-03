@@ -496,8 +496,10 @@ pub fn stream_width(_device: &MetalDevice, kernel: Kernel) -> usize {
 }
 
 /// Structural + sampling identity a single dispatch batches over: same topology
-/// (so the shared CSR/coloring stay valid) and same reads/beta shape (one
-/// `num_reads`, `num_betas`, `beta_schedule` per dispatch).
+/// (so the shared CSR/coloring stay valid), the same reads and sweeps (one
+/// `num_reads` and one rung count per dispatch), and the same coefficient
+/// path. Each problem runs its own beta ladder, so the range and schedule
+/// kind are not part of the key.
 /// Jobs also share a watermark, so cancellation can stop their carry-over state
 /// together without removing a live problem from the device buffer layout.
 ///
@@ -513,11 +515,8 @@ struct BatchKey<'a> {
     num_reads: usize,
     num_sweeps: usize,
     sweeps_per_beta: usize,
-    /// The `(hot, cold)` range the batch runs, as `f64` bits. An unset range
-    /// resolves to the job's own default, because the batch builds one ladder
-    /// from `graphs[0]`.
-    beta_range: (u64, u64),
-    schedule: quip_solver_core::BetaSchedule,
+    /// Whether the seed's own ladder is refused ([`ladder_refused`]).
+    ladder_refused: bool,
     /// The seed's kernel scale when it runs on the wide tier. A wide job
     /// joins only while the batch keeps one scale that holds every field
     /// ([`joins`]).
@@ -549,14 +548,41 @@ fn representation(
     crate::sampler::kernel_representation(&job.graph, kernel).ok()
 }
 
-/// The `(hot, cold)` range `job` runs on, as `f64` bits: its own range, or
-/// the default the batch path derives from its graph.
-fn resolved_beta_range(job: &StreamJob) -> (u64, u64) {
+/// Whether the encoder refuses `job`'s own ladder on the `representation`
+/// it runs: a `Float32` rung past half of `f32::MAX`
+/// (`sampler::check_float_schedule`). Every rung lies between the two ends
+/// of the range, so the larger end decides. Such a job never shares a batch
+/// with a job whose ladder runs, so the refusal stays its own.
+fn ladder_refused(
+    job: &StreamJob,
+    representation: Option<crate::representation::Representation>,
+) -> bool {
+    if representation != Some(crate::representation::Representation::Float32) {
+        return false;
+    }
     let (hot, cold) = job
         .params
         .beta_range
         .unwrap_or_else(|| default_ising_beta_range(&job.graph));
-    (hot.to_bits(), cold.to_bits())
+    let top = hot.max(cold) as f32;
+    !top.is_finite() || top > f32::MAX / 2.0
+}
+
+/// The ladders of `batch`: its distinct pairs of resolved `(hot, cold)`
+/// range, as `f64` bits, and schedule kind.
+fn distinct_ladders(batch: &[StreamJob]) -> usize {
+    let mut ladders = Vec::new();
+    for job in batch {
+        let (hot, cold) = job
+            .params
+            .beta_range
+            .unwrap_or_else(|| default_ising_beta_range(&job.graph));
+        let ladder = (hot.to_bits(), cold.to_bits(), job.params.schedule);
+        if !ladders.contains(&ladder) {
+            ladders.push(ladder);
+        }
+    }
+    ladders.len()
 }
 
 impl<'a> BatchKey<'a> {
@@ -570,8 +596,7 @@ impl<'a> BatchKey<'a> {
             num_reads: job.params.num_reads.clamp(1, sampler::MAX_READS),
             num_sweeps: job.params.num_sweeps,
             sweeps_per_beta: job.params.sweeps_per_beta.max(1),
-            beta_range: resolved_beta_range(job),
-            schedule: job.params.schedule,
+            ladder_refused: ladder_refused(job, representation),
             wide: (representation == Some(crate::representation::Representation::Wide))
                 .then(|| crate::representation::WideScale::of(&job.graph))
                 .flatten(),
@@ -579,14 +604,14 @@ impl<'a> BatchKey<'a> {
     }
 
     fn matches(&self, job: &StreamJob, kernel: Kernel) -> bool {
+        let job_representation = representation(job, kernel);
         self.watermark == job.watermark
             && self.n == job.graph.h.len()
             && self.num_reads == job.params.num_reads.clamp(1, sampler::MAX_READS)
             && self.num_sweeps == job.params.num_sweeps
             && self.sweeps_per_beta == job.params.sweeps_per_beta.max(1)
-            && self.beta_range == resolved_beta_range(job)
-            && self.schedule == job.params.schedule
-            && self.representation == representation(job, kernel)
+            && self.representation == job_representation
+            && self.ladder_refused == ladder_refused(job, job_representation)
             && self.edges == &*job.graph.edges
     }
 }
@@ -994,8 +1019,8 @@ fn form_and_commit(device: &MetalDevice, ctx: &mut StreamCtx<'_>, seed: Seed) ->
             return None;
         }
         let encoded = {
-            let graphs: Vec<&IsingGraph> = batch.iter().map(|j| &j.graph).collect();
-            sampler::encode_batch(device, &graphs, &batch[0].params, ctx.kernel, in_flight)
+            let problems: Vec<_> = batch.iter().map(|j| (&j.graph, &j.params)).collect();
+            sampler::encode_batch(device, &problems, ctx.kernel, in_flight)
         };
         match encoded {
             Ok(mut enc) => {
@@ -1005,7 +1030,14 @@ fn form_and_commit(device: &MetalDevice, ctx: &mut StreamCtx<'_>, seed: Seed) ->
                 if let Some(queue) = &ctx.queue {
                     enc.set_queue(queue);
                 }
-                tracing::debug!(batch = batch.len(), cap, chunks = enc.chunk_count(), seed = ?seed, "prepared batch");
+                tracing::debug!(
+                    batch = batch.len(),
+                    ladders = distinct_ladders(&batch),
+                    cap,
+                    chunks = enc.chunk_count(),
+                    seed = ?seed,
+                    "prepared batch"
+                );
                 let total_sweeps = total_sweeps(&batch[0].params);
                 let mut inflight = InFlight {
                     encoded: enc,
@@ -1192,15 +1224,80 @@ mod tests {
         }
     }
 
-    /// A linear job must not share a geometric batch's beta buffer.
+    /// Each problem of a batch runs its own ladder, so jobs that differ only
+    /// in their range or schedule kind share a batch: an explicit range
+    /// beside a derived one, a linear and a geometric ladder with equal
+    /// endpoints, and two models of one coefficient step whose derived
+    /// ranges differ. A `Float32` ladder the encoder refuses runs apart.
     #[test]
-    fn batch_key_separates_schedule_kinds() {
-        let graph = IsingGraph::new(vec![0.0], vec![], vec![]);
-        let first = job(b"first", graph.clone(), 32, 4, 1);
-        let mut second = job(b"second", graph, 32, 4, 1);
-        assert!(BatchKey::from_job(&first, Kernel::Msa).matches(&second, Kernel::Msa));
-        second.params.schedule = quip_solver_core::BetaSchedule::Linear;
-        assert!(!BatchKey::from_job(&first, Kernel::Msa).matches(&second, Kernel::Msa));
+    fn jobs_on_different_ladders_share_a_batch() {
+        let ring = |j: [f64; 4]| {
+            IsingGraph::new(
+                vec![0.0; 4],
+                j.to_vec(),
+                vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+            )
+        };
+        let quarter = ring([-0.25; 4]);
+        let mixed = ring([-0.25, 0.75, -0.25, 0.75]);
+        assert_ne!(
+            default_ising_beta_range(&quarter),
+            default_ising_beta_range(&mixed)
+        );
+        let hot = {
+            let mut j = job(b"hot", quarter.clone(), 16, 64, 1);
+            j.params.beta_range = Some((1e-4, 2e-4));
+            j
+        };
+        let ranged = |schedule| {
+            let mut j = job(b"ranged", quarter.clone(), 16, 64, 1);
+            j.params.beta_range = Some((0.1, 5.0));
+            j.params.schedule = schedule;
+            j
+        };
+        let float = |range| {
+            let mut j = job(b"float", ring([-1.0; 4]), 16, 64, 1);
+            j.graph.h[0] = 0.0005;
+            j.params.beta_range = range;
+            j
+        };
+        let cases = [
+            (
+                "explicit beside derived",
+                job(b"derived", quarter.clone(), 16, 64, 1),
+                hot,
+                true,
+            ),
+            (
+                "linear beside geometric",
+                ranged(quip_solver_core::BetaSchedule::Geometric),
+                ranged(quip_solver_core::BetaSchedule::Linear),
+                true,
+            ),
+            (
+                "two derived ranges of one step",
+                job(b"quarter", quarter.clone(), 16, 64, 1),
+                job(b"mixed", mixed, 16, 64, 1),
+                true,
+            ),
+            (
+                "a refused Float32 ladder",
+                float(None),
+                float(Some((0.1, 1e39))),
+                false,
+            ),
+        ];
+        for (name, first, second, shares) in &cases {
+            for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+                let key = BatchKey::from_job(first, kernel);
+                let mut wide = key.wide;
+                assert_eq!(
+                    key.matches(second, kernel) && joins(&mut wide, second),
+                    *shares,
+                    "{name}: {kernel:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1229,8 +1326,10 @@ mod tests {
                 second.watermark = Some(1);
                 let encoded = sampler::encode_batch(
                     &device,
-                    &[&first.graph, &second.graph],
-                    &first.params,
+                    &[
+                        (&first.graph, &first.params),
+                        (&second.graph, &second.params),
+                    ],
                     kernel,
                     2,
                 )
@@ -1822,36 +1921,6 @@ mod tests {
         for bad in ["0", "-1", "inf", "NaN"] {
             assert!(Cli::try_parse_from(["miner", "--stall-floor-secs", bad]).is_err());
             assert!(Cli::try_parse_from(["miner", "--stall-secs-per-sweep", bad]).is_err());
-        }
-    }
-
-    /// An unset range resolves per job, so two scales of one topology run in
-    /// different batches, each on its own default ladder.
-    #[test]
-    fn unset_ranges_with_different_scales_do_not_batch() {
-        let ring = |scale: f64| {
-            IsingGraph::new(
-                vec![0.0; 4],
-                vec![scale; 4],
-                vec![(0, 1), (1, 2), (2, 3), (3, 0)],
-            )
-        };
-        let mut small = job(b"small", ring(2.0), 16, 64, 1);
-        let mut large = job(b"large", ring(3.0), 16, 64, 1);
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            assert!(
-                !BatchKey::from_job(&small, kernel).matches(&large, kernel),
-                "{kernel:?}"
-            );
-        }
-        // The same explicit range batches them: only the range separated them.
-        small.params.beta_range = Some((0.1, 5.0));
-        large.params.beta_range = Some((0.1, 5.0));
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            assert!(
-                BatchKey::from_job(&small, kernel).matches(&large, kernel),
-                "{kernel:?}"
-            );
         }
     }
 

@@ -56,6 +56,8 @@ pub(crate) fn logit_table() -> Vec<i64> {
 }
 
 /// Fixed acceptance table followed by two `i64` entries per rung: `(beta_fixed, cut)`.
+/// A batch passes every problem's ladder in problem order, so problem `p`'s
+/// rung `r` of a `rungs`-rung ladder is pair `p * rungs + r`.
 ///
 /// `beta_fixed = round(beta / 1000 * scale * 2^32)` per kernel unit of `scale`
 /// milli, clamped to `0..=i64::MAX`.
