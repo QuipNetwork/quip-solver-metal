@@ -1616,10 +1616,11 @@ fn gather_fallback(
 /// problems as one sweep within the chunk limit, the governor's budget, and
 /// the memory beside `reserved_bytes` allow, priced at the coefficient
 /// storage the group takes together. A dense-matrix job, or one that fits
-/// only alone, runs alone. When the group does not fit or does not encode,
-/// its companions go back to `ready` and the job runs alone, so a valid job
-/// is never refused because of its companions. `reserved_bytes` covers the
-/// slot pools and screen banks. Add the free-list bytes before admission.
+/// only alone, runs alone. When the group does not fit, or the encoder
+/// refuses it for capacity, its companions go back to `ready` and the job
+/// runs alone, so a valid job is never refused because of its companions.
+/// `reserved_bytes` covers the slot pools and screen banks. Add the
+/// free-list bytes before admission.
 #[expect(
     clippy::too_many_arguments,
     reason = "the runner's device services, its ready items, and the fallback lane"
@@ -1676,8 +1677,11 @@ fn run_fallback(
             }
         }
         let batch = match lane.encode(device, &group) {
-            Err(error) if group.len() > 1 => {
-                tracing::debug!(%error, jobs = group.len(), "fallback group refused; running its seed alone");
+            // Only a capacity refusal depends on the companions. A driver or
+            // Metal error is a fault of the runner, which `finish_fallback`
+            // reports.
+            Err(SampleError::TooLarge(message)) if group.len() > 1 => {
+                tracing::debug!(%message, jobs = group.len(), "fallback group refused; running its seed alone");
                 put_back_group(ready, group.split_off(1));
                 lane.encode(device, &group)
             }
