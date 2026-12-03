@@ -1507,19 +1507,20 @@ impl CachedTopology {
     }
 }
 
-/// Largest bytes [`TopologyCache::get_or_build`] allocates for the CSR
-/// topology of `graph`: `row_ptr`, `col_ind`, and the three colour arrays,
-/// each at least one `int`. A colouring has at most one class per node, so
-/// its starts and counts hold at most `n` entries each.
-pub(crate) fn csr_topology_bytes(graph: &IsingGraph) -> [usize; 5] {
-    let n = graph.num_nodes();
+/// Bytes [`TopologyCache::get_or_build`] allocates for the CSR topology of
+/// `graph` with `four_color`: `row_ptr`, `col_ind`, and the colour starts,
+/// counts, and nodes, each at least one `int`. The colouring is the one
+/// `build_cached_topology` builds, so the colour arrays hold one entry per
+/// class.
+pub(crate) fn csr_topology_bytes(graph: &IsingGraph, four_color: bool) -> [usize; 5] {
+    let colors = SelfFeedingTopology::colors_only(graph, four_color).colors;
     let int = |entries: usize| entries.max(1).saturating_mul(4);
     [
-        int(n.saturating_add(1)),
+        int(graph.num_nodes().saturating_add(1)),
         int(graph.edges.len().saturating_mul(2)),
-        int(n),
-        int(n),
-        int(n),
+        int(colors.starts.len()),
+        int(colors.counts.len()),
+        int(colors.nodes.len()),
     ]
 }
 
