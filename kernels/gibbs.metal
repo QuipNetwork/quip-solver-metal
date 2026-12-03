@@ -32,15 +32,16 @@ typedef float field_t;
 #endif
 
 // Storage type of the `h` and `J` buffers. The QUIP_WIDE_I8 build (always with
-// QUIP_WIDE) holds each as `int8_t` and multiplies by the model's integer
-// scale, passed in buffer 26, as it reads, so every field stays milli `int`
-// and the reads equal the plain wide build's.
+// QUIP_WIDE) holds each as `int8_t` in scale units (the milli value divided
+// by the model's common divisor s) and widens it to `int` as it reads, so
+// every field stays an `int` in scale units and the reads equal the plain
+// wide build's.
 #if defined(QUIP_WIDE_I8)
 typedef int8_t stored_t;
-#define COEF(v, s) (int(v) * (s))
+#define COEF(v) (int(v))
 #else
 typedef coef_t stored_t;
-#define COEF(v, s) (v)
+#define COEF(v) (v)
 #endif
 
 // QUIP_GIBBS_SPILL (the chromatic kernel only) keeps the first `shared_spins`
@@ -137,20 +138,19 @@ inline field_t compute_effective_field(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
 
     // Start with linear bias
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
 
     // Sum over neighbors: h_eff += sum_j(J_ij * x_j)
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = get_spin_packed(neighbor, packed_state);
         h_eff += field_t(Jij) * field_t(neighbor_spin);
     }
@@ -188,18 +188,17 @@ inline field_t compute_effective_field_shared(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
 
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
 
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = get_spin_shared(neighbor, shared_state);
         h_eff += field_t(Jij) * field_t(neighbor_spin);
     }
@@ -335,18 +334,12 @@ kernel void block_gibbs_sampler(
 #ifdef QUIP_WIDE
     device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] logit(u) table and (beta_fixed, cut) per rung
 #endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(26)]],               // milli value of one stored unit
-#endif
 
     // Thread info
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     // Compute global thread ID
     uint thread_id = threadgroup_pos.x * threads_per_group.x + thread_pos_in_group.x;
 
@@ -435,7 +428,7 @@ kernel void block_gibbs_sampler(
                     // Compute effective field: h_eff = h[var] + sum_j(J[var,j] * x[j])
                     field_t h_eff = compute_effective_field(
                         var, packed_state,
-                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals, coef_scale
+                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals
                     );
 
                     // Update spin based on mode
@@ -547,18 +540,17 @@ inline field_t compute_effective_field_unpacked(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
 
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
 
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = state[neighbor];
         h_eff += field_t(Jij) * field_t(neighbor_spin);
     }
@@ -600,18 +592,17 @@ inline field_t compute_effective_field_spill(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
 
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
 
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = get_spin_spill(neighbor, state, spill, shared_spins);
         h_eff += field_t(Jij) * field_t(neighbor_spin);
     }
@@ -670,16 +661,13 @@ kernel void block_gibbs_parallel(
 #ifdef QUIP_WIDE
     device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] logit(u) table and (beta_fixed, cut) per rung
 #endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(26)]],               // milli value of one stored unit
-#endif
 
     // A window [sweep_start, sweep_start + sweep_count) of every rung in this
     // chunk, so a rung too long for one dispatch splits across several.
-    constant int& sweep_start [[buffer(27)]],
-    constant int& sweep_count [[buffer(28)]],
+    constant int& sweep_start [[buffer(26)]],
+    constant int& sweep_count [[buffer(27)]],
 #ifdef QUIP_GIBBS_SPILL
-    constant int& shared_spins [[buffer(29)]],             // spins kept in threadgroup memory
+    constant int& shared_spins [[buffer(28)]],             // spins kept in threadgroup memory
 #endif
 
     // Thread info
@@ -687,9 +675,6 @@ kernel void block_gibbs_parallel(
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     // Each threadgroup handles one sample
     uint sample_id = threadgroup_pos.x;
     uint thread_in_group = thread_pos_in_group.x;
@@ -796,12 +781,12 @@ kernel void block_gibbs_parallel(
 #ifdef QUIP_GIBBS_SPILL
                     field_t h_eff = compute_effective_field_spill(
                         var, shared_state, spill, shared_spins,
-                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals, coef_scale
+                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals
                     );
 #else
                     field_t h_eff = compute_effective_field_unpacked(
                         var, shared_state,
-                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals, coef_scale
+                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals
                     );
 #endif
 

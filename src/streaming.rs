@@ -518,6 +518,27 @@ struct BatchKey<'a> {
     /// from `graphs[0]`.
     beta_range: (u64, u64),
     schedule: quip_solver_core::BetaSchedule,
+    /// The seed's kernel scale when it runs on the wide tier. A wide job
+    /// joins only while the batch keeps one scale that holds every field
+    /// ([`joins`]).
+    wide: Option<crate::representation::WideScale>,
+}
+
+/// Whether `job` joins a batch whose wide jobs so far share `wide`, updating
+/// it. A job that is not wide always joins: [`BatchKey::matches`] already
+/// requires the seed's tier. A wide job joins only while the shared scale
+/// holds every field, so no wide job runs on Float32 because of a neighbour.
+fn joins(wide: &mut Option<crate::representation::WideScale>, job: &StreamJob) -> bool {
+    let Some(shared) = *wide else {
+        return true;
+    };
+    match crate::representation::WideScale::of(&job.graph).and_then(|own| shared.join(own)) {
+        Some(joined) => {
+            *wide = Some(joined);
+            true
+        }
+        None => false,
+    }
 }
 
 /// The coefficient path `kernel` runs `job` on, or `None` when it refuses it.
@@ -540,16 +561,20 @@ fn resolved_beta_range(job: &StreamJob) -> (u64, u64) {
 
 impl<'a> BatchKey<'a> {
     fn from_job(job: &'a StreamJob, kernel: Kernel) -> Self {
+        let representation = representation(job, kernel);
         Self {
             watermark: job.watermark,
             n: job.graph.h.len(),
-            representation: representation(job, kernel),
+            representation,
             edges: &job.graph.edges,
             num_reads: job.params.num_reads.clamp(1, sampler::MAX_READS),
             num_sweeps: job.params.num_sweeps,
             sweeps_per_beta: job.params.sweeps_per_beta.max(1),
             beta_range: resolved_beta_range(job),
             schedule: job.params.schedule,
+            wide: (representation == Some(crate::representation::Representation::Wide))
+                .then(|| crate::representation::WideScale::of(&job.graph))
+                .flatten(),
         }
     }
 
@@ -761,16 +786,18 @@ fn fill_batch(
     let hard_cap = Instant::now() + Duration::from_secs(2);
     let idle_timeout = Duration::from_millis(50);
     let mut last_arrival = Instant::now();
+    let mut wide = key.wide;
     while matches.len() + already < cap && Instant::now() < hard_cap {
         match ctx.jobs.try_recv() {
             Ok(job) if ctx.cancel.is_cancelled(job.watermark) => send_cancelled(ctx.out, job),
             Ok(job) if job.graph.num_nodes() == 0 => answer_empty(ctx.out, job),
-            Ok(job) if key.matches(&job, ctx.kernel) => {
+            Ok(job) if key.matches(&job, ctx.kernel) && joins(&mut wide, &job) => {
                 matches.push(job);
                 last_arrival = Instant::now();
             }
             Ok(job) => {
-                *ctx.pending = Some(job); // different topology/params → next batch
+                // Different topology, params, or wide scale: next batch.
+                *ctx.pending = Some(job);
                 return true;
             }
             Err(TryRecvError::Empty) => {
@@ -1481,6 +1508,84 @@ mod tests {
             vec![1.0, -1.0, 1.0, -1.0],
             vec![(0, 1), (1, 2), (2, 3), (3, 0)],
         )
+    }
+
+    /// A job with the batch's shared beta range, which the default range of
+    /// these models would otherwise keep apart.
+    fn ranged(id: &[u8], graph: IsingGraph, sweeps: usize) -> StreamJob {
+        let mut j = job(id, graph, 32, sweeps, 1);
+        j.params.beta_range = Some((0.1, 4.0));
+        j
+    }
+
+    /// A wide job joins a batch only while the batch keeps one scale that
+    /// holds every field, so neither job runs on Float32.
+    #[test]
+    fn wide_jobs_of_different_scales_take_separate_batches() {
+        let edges = vec![(0, 1)];
+        let whole = ranged(
+            b"whole",
+            IsingGraph::new(vec![0.0; 2], vec![300_000.0], edges.clone()),
+            8,
+        );
+        let milli = ranged(
+            b"milli",
+            IsingGraph::new(vec![0.0; 2], vec![0.001], edges.clone()),
+            8,
+        );
+        let again = ranged(
+            b"again",
+            IsingGraph::new(vec![0.0; 2], vec![-300_000.0], edges),
+            8,
+        );
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let key = BatchKey::from_job(&whole, kernel);
+            assert!(key.matches(&milli, kernel), "{kernel:?}");
+            let mut wide = key.wide;
+            assert!(!joins(&mut wide, &milli), "{kernel:?}");
+            assert!(joins(&mut wide, &again), "{kernel:?}");
+        }
+    }
+
+    #[test]
+    fn run_stream_runs_mixed_wide_scales_exactly() {
+        let device = MetalDevice::open(0).unwrap();
+        let edges = vec![(0, 1)];
+        let whole = IsingGraph::new(vec![0.0; 2], vec![300_000.0], edges.clone());
+        let milli = IsingGraph::new(vec![0.0; 2], vec![0.001], edges);
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
+            let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
+            job_tx
+                .blocking_send(ranged(b"whole", whole.clone(), 32))
+                .unwrap();
+            job_tx
+                .blocking_send(ranged(b"milli", milli.clone(), 32))
+                .unwrap();
+            drop(job_tx);
+            run_stream(
+                &device,
+                kernel,
+                job_rx,
+                &out_tx,
+                &NoGovernor,
+                &CancelToken::default(),
+                StallPolicy::default(),
+            );
+            drop(out_tx);
+            for (id, graph) in [(b"whole".as_slice(), &whole), (b"milli".as_slice(), &milli)] {
+                let r = out_rx.blocking_recv().expect("a result");
+                assert_eq!(r.job_id, id, "{kernel:?}");
+                let StreamOutcome::Completed(Ok(reads)) = r.outcome else {
+                    panic!("{kernel:?}: {:?} did not complete", r.job_id);
+                };
+                for read in &reads {
+                    let want =
+                        crate::sampler::energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
+                    assert_eq!(read.energy_milli, want, "{kernel:?}");
+                }
+            }
+        }
     }
 
     #[test]

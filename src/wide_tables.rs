@@ -20,7 +20,7 @@ pub(crate) const NEGLOG_LEN: usize = 1 << NEGLOG_BITS;
 pub(crate) const FIXED_SHIFT: u32 = 32;
 
 const _: () = assert!(NEGLOG_LEN.is_power_of_two());
-const _: () = assert!(crate::representation::WIDE_MAX_FIELD_MILLI < i32::MAX as u32);
+const _: () = assert!(crate::representation::WIDE_MAX_FIELD < i32::MAX as u32);
 
 /// Acceptance rule encoded in a wide acceptance buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,8 +57,8 @@ pub(crate) fn logit_table() -> Vec<i64> {
 
 /// Fixed acceptance table followed by two `i64` entries per rung: `(beta_fixed, cut)`.
 ///
-/// `beta_fixed = round(beta / 1000 * scale * 2^32)` per milli-scaled unit,
-/// clamped to `0..=i64::MAX`.
+/// `beta_fixed = round(beta / 1000 * scale * 2^32)` per kernel unit of `scale`
+/// milli, clamped to `0..=i64::MAX`.
 ///
 /// - `Metropolis`: `cut = table[0] / beta_fixed` (or `i32::MAX` at 0), clamped
 ///   to `i32::MAX`. Any `0 < de <= cut` guarantees `de * beta_fixed <= table[0]`,

@@ -29,7 +29,7 @@ const WIDE_DEFINE: &str = "#define QUIP_WIDE 1\n";
 /// Prepended to a kernel source to build its Float32 variant.
 const FLOAT_DEFINE: &str = "#define QUIP_FLOAT 1\n";
 
-/// Prepended to a wide variant for `int8_t` coefficient storage.
+/// Prepended to a wide variant for `int8_t` coefficient storage in scale units.
 const WIDE_I8_DEFINE: &str = "#define QUIP_WIDE_I8 1\n";
 
 /// Prepended to a weighted multi-spin variant whose rows may pass one chunk.
@@ -59,7 +59,7 @@ fn msa_dense(source: &str) -> String {
     format!("{MSA_DENSE_DEFINE}{source}")
 }
 
-/// The milli spill build walks rows of any length, as the dense build does.
+/// The weighted spill build walks rows of any length, as the dense build does.
 fn msa_spill(source: &str) -> String {
     format!("{MSA_SPILL_DEFINE}{MSA_DENSE_DEFINE}{source}")
 }
@@ -162,7 +162,7 @@ pub struct MetalDevice {
     pub(crate) sa_wide: ComputePipelineState,
     /// `sa` for Float32 models: `float` coefficients and delta.
     pub(crate) sa_float: ComputePipelineState,
-    /// `sa_wide` with `int8_t` coefficients times one integer scale.
+    /// `sa_wide` with `int8_t` coefficients in scale units.
     pub(crate) sa_wide_i8: ComputePipelineState,
     /// `sa` with each read's spins and `delta_energy` in device memory (the
     /// `QUIP_SA_GLOBAL` build), for a model past the thread-private frame of
@@ -178,7 +178,7 @@ pub struct MetalDevice {
     pub(crate) gibbs_wide: ComputePipelineState,
     /// `gibbs` for Float32 models: `float` coefficients and heat-bath.
     pub(crate) gibbs_float: ComputePipelineState,
-    /// `gibbs_wide` with `int8_t` coefficients times one integer scale.
+    /// `gibbs_wide` with `int8_t` coefficients in scale units.
     pub(crate) gibbs_wide_i8: ComputePipelineState,
     /// Chromatic (node-parallel) Gibbs: one threadgroup per sample, threads
     /// split the nodes of each color, `threadgroup`-shared state. Same buffer
@@ -187,7 +187,7 @@ pub struct MetalDevice {
     pub(crate) gibbs_parallel_wide: ComputePipelineState,
     /// `gibbs_parallel` for Float32 models.
     pub(crate) gibbs_parallel_float: ComputePipelineState,
-    /// `gibbs_parallel_wide` with `int8_t` coefficients times one integer scale.
+    /// `gibbs_parallel_wide` with `int8_t` coefficients in scale units.
     pub(crate) gibbs_parallel_wide_i8: ComputePipelineState,
     /// `gibbs_parallel` on the spill build (`QUIP_GIBBS_SPILL`), for a model
     /// past the threadgroup array of `sampler::GIBBS_MAX_NODES` spins.
@@ -202,24 +202,25 @@ pub struct MetalDevice {
     /// threads split each colour class, spin words in `threadgroup` memory.
     /// Same buffer layout as `gibbs_parallel` with `words` at slot 19.
     pub(crate) msa: ComputePipelineState,
-    /// `msa` for weighted models: milli `int` coefficients and host-built
+    /// `msa` for weighted models: `int` coefficients in scale units (the
+    /// milli value divided by the model's common divisor) and host-built
     /// fixed-point Metropolis acceptance table at slot 25.
     pub(crate) msa_weighted: ComputePipelineState,
     /// `msa_weighted` for Float32 models: `float` coefficients and a
     /// per-lane `float` Metropolis test, no acceptance table.
     pub(crate) msa_float: ComputePipelineState,
-    /// `msa_weighted` with `int8_t` coefficients times one integer scale.
+    /// `msa_weighted` with `int8_t` coefficients in scale units.
     pub(crate) msa_weighted_i8: ComputePipelineState,
     /// `msa_weighted` for a model with a row past one chunk of
     /// `sampler::MSA_UNIT_MAX_DEG` neighbours (the `QUIP_MSA_DENSE` build).
     pub(crate) msa_weighted_dense: ComputePipelineState,
-    /// `msa_weighted_dense` with `int8_t` coefficients times one integer scale.
+    /// `msa_weighted_dense` with `int8_t` coefficients in scale units.
     pub(crate) msa_weighted_i8_dense: ComputePipelineState,
     /// `msa_weighted_dense` for a model of more nodes than threadgroup memory
     /// holds (the `QUIP_MSA_SPILL` build): words past `shared_spins` live in
     /// device memory.
     pub(crate) msa_weighted_spill: ComputePipelineState,
-    /// `msa_weighted_spill` with `int8_t` coefficients times one integer scale.
+    /// `msa_weighted_spill` with `int8_t` coefficients in scale units.
     pub(crate) msa_weighted_i8_spill: ComputePipelineState,
     /// `msa_float` with spin words past `shared_spins` in device memory.
     pub(crate) msa_float_spill: ComputePipelineState,
@@ -240,9 +241,9 @@ pub struct MetalDevice {
     /// Dense-matrix multi-spin for a unit model the weighted lane would run:
     /// a bit matrix and the fixed-point acceptance table.
     pub(crate) msa_matrix_bits: ComputePipelineState,
-    /// Dense-matrix multi-spin with an `int8_t` matrix times one scale.
+    /// Dense-matrix multi-spin with an `int8_t` matrix in scale units.
     pub(crate) msa_matrix_i8: ComputePipelineState,
-    /// Dense-matrix multi-spin with a milli `int` matrix.
+    /// Dense-matrix multi-spin with an `int` matrix in scale units.
     pub(crate) msa_matrix_int: ComputePipelineState,
     /// Dense-matrix multi-spin with a `float` matrix and the float lane's
     /// acceptance.
@@ -250,20 +251,20 @@ pub struct MetalDevice {
     /// Dense-matrix SA (`kernels/sa_dense.metal`) with an `int8_t` matrix and
     /// `int8_t` deltas. A unit model runs here too.
     pub(crate) sa_matrix_i8: ComputePipelineState,
-    /// Dense-matrix SA with an `int8_t` matrix times one integer scale and
-    /// milli `int` deltas.
+    /// Dense-matrix SA with an `int8_t` matrix and `int` deltas in scale
+    /// units.
     pub(crate) sa_matrix_wide_i8: ComputePipelineState,
-    /// Dense-matrix SA with a milli `int` matrix.
+    /// Dense-matrix SA with an `int` matrix in scale units.
     pub(crate) sa_matrix_int: ComputePipelineState,
     /// Dense-matrix SA with a `float` matrix.
     pub(crate) sa_matrix_float: ComputePipelineState,
     /// Dense-matrix Gibbs (`kernels/gibbs_dense.metal`) with an `int8_t`
     /// matrix of whole units. A unit model runs here too.
     pub(crate) gibbs_matrix_i8: ComputePipelineState,
-    /// Dense-matrix Gibbs with an `int8_t` matrix times one integer scale and
-    /// the wide build's integer field.
+    /// Dense-matrix Gibbs with an `int8_t` matrix in scale units and the
+    /// wide build's integer field.
     pub(crate) gibbs_matrix_wide_i8: ComputePipelineState,
-    /// Dense-matrix Gibbs with a milli `int` matrix.
+    /// Dense-matrix Gibbs with an `int` matrix in scale units.
     pub(crate) gibbs_matrix_int: ComputePipelineState,
     /// Dense-matrix Gibbs with a `float` matrix.
     pub(crate) gibbs_matrix_float: ComputePipelineState,

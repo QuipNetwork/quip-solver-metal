@@ -173,7 +173,7 @@ const FEATURES: &[&str] = &[
 /// meets. The degree bound is `ADVERTISED_MAX_DEGREE`.
 pub const METAL_SA_LIMITS: quip_solver_core::ModelLimits = quip_solver_core::ModelLimits {
     max_degree: Some(ADVERTISED_MAX_DEGREE),
-    max_local_field_milli: Some(crate::representation::WIDE_MAX_FIELD_MILLI),
+    max_local_field_milli: Some(crate::representation::WIDE_MAX_FIELD),
     exact_resolution_milli: Some(1),
 };
 
@@ -1295,6 +1295,24 @@ mod tests {
         assert_eq!(msa.adapt.min_reads % 32, 0);
         assert_eq!(msa.adapt.min_reads, msa.adapt.max_reads);
         assert!(msa.adapt.min_sweeps <= msa.adapt.max_sweeps);
+    }
+
+    /// Every kernel advertises the wide bound in scale units at a scale of
+    /// 1 milli, the worst case, as CUDA advertises its own bound.
+    #[test]
+    fn the_advertised_field_limit_is_the_wide_bound_at_scale_one() {
+        assert_eq!(crate::representation::WIDE_MAX_FIELD, 268_435_000);
+        for limits in [
+            crate::METAL_SA_LIMITS,
+            crate::METAL_GIBBS_LIMITS,
+            crate::METAL_MSA_LIMITS,
+        ] {
+            assert_eq!(
+                limits.max_local_field_milli,
+                Some(crate::representation::WIDE_MAX_FIELD)
+            );
+            assert_eq!(limits.exact_resolution_milli, Some(1));
+        }
     }
 
     /// Every identity lists `linear-schedule` and its model limits, and

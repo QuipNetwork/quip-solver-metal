@@ -12,13 +12,14 @@
 // the kernel holds a complete or near-complete model of any degree.
 //
 // Matrix element per build, row-major, one row per node:
-// - QUIP_WIDE_I8: `int8_t` times the integer `coef_scale` (buffer 23).
+// - QUIP_WIDE_I8: `int8_t` in scale units (the milli value divided by the
+//   model's common divisor s).
 // - QUIP_FLOAT: `float`.
-// - QUIP_WIDE: milli `int`.
+// - QUIP_WIDE: `int` in scale units.
 // - otherwise: `int8_t`. A unit model runs here too, as the sparse SA
 //   kernels hold it.
-// The diagonal is zero: the host routes a model with a self-loop or a
-// repeated coupler to CSR storage.
+// The diagonal is zero: the host drops self-loops before upload and routes
+// a model with a repeated coupler to CSR storage.
 //
 // The reads equal the sparse kernel's for the same seed, bit for bit:
 // - Each thread is one read with the sparse kernel's seed, `xorshift32`
@@ -48,12 +49,11 @@ inline void matrix_group(
     device const matrix_elem_t* row,
     int base,
     int n,
-    int coef_scale,
     thread coef_t* coefficients
 ) {
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        coefficients[k] = (base + k < n) ? COEF(row[base + k], coef_scale) : coef_t(0);
+        coefficients[k] = (base + k < n) ? COEF(row[base + k]) : coef_t(0);
     }
 }
 
@@ -64,13 +64,12 @@ inline delta_t matrix_flip_energy(
     device const int8_t* packed_state,
     uint stride,
     device const matrix_elem_t* row,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
-    field_t energy = COEF(h_vals[var], coef_scale);
+    field_t energy = COEF(h_vals[var]);
     for (int base = 0; base < n; base += 8) {
         coef_t coefficients[8];
-        matrix_group(row, base, n, coef_scale, coefficients);
+        matrix_group(row, base, n, coefficients);
         int spin_bits = packed_state[uint(base >> 3) * stride];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -92,13 +91,12 @@ inline void matrix_update_neighbors(
     device const int8_t* packed_state,
     uint stride,
     device delta_t* delta_energy,
-    device const matrix_elem_t* row,
-    int coef_scale
+    device const matrix_elem_t* row
 ) {
     int multiplier = 4 * var_spin;
     for (int base = 0; base < n; base += 8) {
         coef_t coefficients[8];
-        matrix_group(row, base, n, coef_scale, coefficients);
+        matrix_group(row, base, n, coefficients);
         int spin_bits = packed_state[uint(base >> 3) * stride];
         delta_t deltas[8];
         #pragma unroll
@@ -152,28 +150,22 @@ kernel void sa_matrix_anneal(
     constant int& beta_count [[buffer(17)]],
     device int8_t* persistent_state [[buffer(18)]],        // packed spins, interleaved by thread
     device delta_t* persistent_delta_energy [[buffer(19)]], // delta_energy, interleaved by thread
-    constant int& sweep_start [[buffer(24)]],
-    constant int& sweep_count [[buffer(25)]],
-    constant int& part_start [[buffer(26)]],               // first node block of this dispatch
-    constant int& part_count [[buffer(27)]],               // node blocks in this dispatch
-    constant int& num_parts [[buffer(28)]],                // node blocks in one sweep
+    constant int& sweep_start [[buffer(23)]],
+    constant int& sweep_count [[buffer(24)]],
+    constant int& part_start [[buffer(25)]],               // first node block of this dispatch
+    constant int& part_count [[buffer(26)]],               // node blocks in this dispatch
+    constant int& num_parts [[buffer(27)]],                // node blocks in one sweep
     device uint* persistent_rng [[buffer(20)]],            // [2 * num_threads]: rng, then sit-out node
     device int* persistent_energy [[buffer(21)]],          // [num_threads], always 0
 
 #ifdef QUIP_WIDE
     device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_betas] -ln(u) table and (beta_fixed, cut) per rung
 #endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(23)]],               // milli value of one stored unit
-#endif
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     uint thread_id = threadgroup_pos.x * threads_per_group.x + thread_pos_in_group.x;
     if (thread_id >= num_threads) {
         return;
@@ -213,7 +205,7 @@ kernel void sa_matrix_anneal(
         for (int var = 0; var < n; var++) {
             delta_energy[uint(var) * stride] = matrix_flip_energy(
                 var, n, packed_state, stride,
-                my_matrix + uint(var) * row_elems, my_h_vals, coef_scale);
+                my_matrix + uint(var) * row_elems, my_h_vals);
         }
     } else {
         rng_state = persistent_rng[thread_id];
@@ -284,7 +276,7 @@ kernel void sa_matrix_anneal(
                     int8_t var_spin = get_spin_packed(var, packed_state, stride);
                     matrix_update_neighbors(
                         n, var_spin, packed_state, stride, delta_energy,
-                        my_matrix + uint(var) * row_elems, coef_scale);
+                        my_matrix + uint(var) * row_elems);
                     flip_spin_packed(var, packed_state, stride);
                     delta_energy[uint(var) * stride] = -de;
                 }

@@ -148,11 +148,11 @@ pub enum Precision {
     Binary,
     /// Signed 8-bit coefficients.
     Int8,
-    /// Signed 32-bit integer coefficients (the wide milli representation).
+    /// Signed 32-bit integer coefficients (the wide representation, in units
+    /// of the model's milli gcd).
     Int32,
-    /// The wide milli representation stored as `int8_t` coefficients times one
-    /// integer scale: one byte per coefficient, while deltas and fields stay
-    /// 32-bit.
+    /// The wide representation stored as `int8_t` coefficients in the same
+    /// units: one byte per coefficient, while deltas and fields stay 32-bit.
     Int8Scaled,
     /// 32-bit float coefficients.
     Float32,

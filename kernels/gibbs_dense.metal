@@ -13,13 +13,14 @@
 // nodes, and a barrier orders one colour class before the next.
 //
 // Matrix element per build, row-major, one row per node:
-// - QUIP_WIDE_I8: `int8_t` times the integer `coef_scale` (buffer 26).
+// - QUIP_WIDE_I8: `int8_t` in scale units (the milli value divided by the
+//   model's common divisor s).
 // - QUIP_FLOAT: `float`.
-// - QUIP_WIDE: milli `int`.
+// - QUIP_WIDE: `int` in scale units.
 // - otherwise: `int8_t` whole units. A unit model runs here too, as the
 //   sparse Gibbs kernels hold it.
-// The diagonal is zero: the host routes a model with a self-loop or a
-// repeated coupler to CSR storage.
+// The diagonal is zero: the host drops self-loops before upload and routes
+// a model with a repeated coupler to CSR storage.
 //
 // The reads equal the sparse chromatic kernel's for the same seed, bit for
 // bit:
@@ -52,16 +53,15 @@ inline field_t matrix_field(
     int n,
     threadgroup const int8_t* state,
     device const matrix_elem_t* row,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
     int column = 0;
     for (; column + 8 <= n; column += 8) {
         coef_t coefficients[8];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            coefficients[k] = COEF(row[column + k], coef_scale);
+            coefficients[k] = COEF(row[column + k]);
         }
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -69,14 +69,14 @@ inline field_t matrix_field(
         }
     }
     for (; column < n; ++column) {
-        coef_t coupling = COEF(row[column], coef_scale);
+        coef_t coupling = COEF(row[column]);
         h_eff += field_t(coupling) * field_t(state[column]);
     }
     return h_eff;
 }
 
-// One slot: a kernel buffer index stops at 30, and 0..28 are already bound.
-// Slot 29 is the spill kernel's shared-spin count, which this kernel does not use.
+// One slot: a kernel buffer index stops at 30, and 0..27 are already bound.
+// Slot 28 is the spill kernel's shared-spin count, which this kernel does not use.
 struct PartWindow {
     int part_start;
     int part_count;
@@ -122,21 +122,15 @@ kernel void block_gibbs_matrix(
 #ifdef QUIP_WIDE
     device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] logit(u) table and (beta_fixed, cut) per rung
 #endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(26)]],               // milli value of one stored unit
-#endif
 
-    constant int& sweep_start [[buffer(27)]],
-    constant int& sweep_count [[buffer(28)]],
-    constant PartWindow& part [[buffer(29)]],              // colour-class window of this dispatch
+    constant int& sweep_start [[buffer(26)]],
+    constant int& sweep_count [[buffer(27)]],
+    constant PartWindow& part [[buffer(28)]],              // colour-class window of this dispatch
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     uint sample_id = threadgroup_pos.x;
     uint thread_in_group = thread_pos_in_group.x;
     uint group_size = threads_per_group.x;
@@ -207,7 +201,7 @@ kernel void block_gibbs_matrix(
                     int var = color_node_indices[block_start + i];
                     field_t h_eff = matrix_field(
                         var, n, shared_state,
-                        my_matrix + uint(var) * uint(n), my_h_vals, coef_scale);
+                        my_matrix + uint(var) * uint(n), my_h_vals);
 
                     int8_t new_spin;
 #ifdef QUIP_WIDE

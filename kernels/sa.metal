@@ -14,7 +14,8 @@ using namespace metal;
 typedef unsigned int uint;
 
 // Coefficient and delta types. The wide build prepends `#define QUIP_WIDE 1`:
-// `int` milli coefficients, an `int` delta, and integer acceptance against a
+// `int` coefficients in scale units (the milli value divided by the model's
+// common divisor s), an `int` delta, and integer acceptance against a
 // fixed -ln(u) table and per-rung fixed-point beta, so no floating point
 // decides a flip. The float
 // build prepends `#define QUIP_FLOAT 1`: `float` coefficients and delta, and
@@ -41,15 +42,16 @@ typedef int field_t;
 #endif
 
 // Storage type of the `h` and `J` buffers. The QUIP_WIDE_I8 build (always with
-// QUIP_WIDE) holds each as `int8_t` and multiplies by the model's integer
-// scale, passed in buffer 23, as it reads, so every field and delta stays
-// milli `int` and the reads equal the plain wide build's.
+// QUIP_WIDE) holds each as `int8_t` in scale units (the milli value divided
+// by the model's common divisor s) and widens it to `int` as it reads, so
+// every field and delta stays an `int` in scale units and the reads equal the
+// plain wide build's.
 #if defined(QUIP_WIDE_I8)
 typedef int8_t stored_t;
-#define COEF(v, s) (int(v) * (s))
+#define COEF(v) (int(v))
 #else
 typedef coef_t stored_t;
-#define COEF(v, s) (v)
+#define COEF(v) (v)
 #endif
 
 // Address space of each read's packed spins and `delta_energy`. The local
@@ -128,8 +130,7 @@ inline delta_t get_flip_energy(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
@@ -137,13 +138,13 @@ inline delta_t get_flip_energy(
     // The field starts at h, then adds the row's couplings in CSR order. The
     // host bounds the float build's rounded field for any summation order
     // (sampler::check_float_schedule in src/), so 2 * field stays finite.
-    field_t energy = COEF(h_vals[var], coef_scale);
+    field_t energy = COEF(h_vals[var]);
 
     // Aggressive unrolling for typical Zephyr degrees (18-20)
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = get_spin_packed(neighbor, packed_state, stride);
         energy += field_t(neighbor_spin) * field_t(Jij);
     }
@@ -194,21 +195,18 @@ kernel void pure_simulated_annealing(
     constant int& beta_count [[buffer(17)]],               // betas to process this chunk
     device int8_t* persistent_state [[buffer(18)]],        // [num_threads * packed_size] persisted packed state
     device delta_t* persistent_delta_energy [[buffer(19)]], // [num_threads * N] persisted delta_energy
-    constant int& sweep_start [[buffer(24)]],              // first sweep of each rung this chunk
-    constant int& sweep_count [[buffer(25)]],              // sweeps of each rung this chunk
+    constant int& sweep_start [[buffer(23)]],              // first sweep of each rung this chunk
+    constant int& sweep_count [[buffer(24)]],              // sweeps of each rung this chunk
     device uint* persistent_rng [[buffer(20)]],            // [2 * num_threads]: rng, then the global sit-out node
     device int* persistent_energy [[buffer(21)]],          // [num_threads] persisted current_energy
 
 #ifdef QUIP_WIDE
     device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_betas] -ln(u) table and (beta_fixed, cut) per rung
 #endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(23)]],               // milli value of one stored unit
-#endif
 #ifdef QUIP_SA_GLOBAL
-    constant int& part_start [[buffer(26)]],               // first node block of this dispatch
-    constant int& part_count [[buffer(27)]],               // node blocks in this dispatch
-    constant int& num_parts [[buffer(28)]],                // node blocks in one sweep
+    constant int& part_start [[buffer(25)]],               // first node block of this dispatch
+    constant int& part_count [[buffer(26)]],               // node blocks in this dispatch
+    constant int& num_parts [[buffer(27)]],                // node blocks in one sweep
 #endif
 
     // Thread info
@@ -216,9 +214,6 @@ kernel void pure_simulated_annealing(
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     // Compute global thread ID
     uint thread_id = threadgroup_pos.x * threads_per_group.x + thread_pos_in_group.x;
 
@@ -295,7 +290,7 @@ kernel void pure_simulated_annealing(
 
         // Build initial delta_energy array
         for (int var = 0; var < n; var++) {
-            delta_energy[uint(var) * stride] = get_flip_energy(var, packed_state, stride, my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals, coef_scale);
+            delta_energy[uint(var) * stride] = get_flip_energy(var, packed_state, stride, my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals);
         }
 
         // Compute initial energy
@@ -439,7 +434,7 @@ kernel void pure_simulated_annealing(
                     #pragma unroll 20
                     for (int p = start; p < end; ++p) {
                         int neighbor = my_csr_col_ind[p];
-                        coef_t Jij = COEF(my_csr_J_vals[p], coef_scale);
+                        coef_t Jij = COEF(my_csr_J_vals[p]);
                         int8_t neighbor_spin = get_spin_packed(neighbor, packed_state, stride);
                         SA_STATE delta_t& neighbor_de = delta_energy[uint(neighbor) * stride];
 #ifdef QUIP_FLOAT

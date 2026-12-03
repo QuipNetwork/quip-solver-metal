@@ -15,18 +15,19 @@
 // - QUIP_MSA_MATRIX_BITS: two bit planes per 32 columns, the words
 //   (negative, nonzero) for columns 32b .. 32b + 31, so a row is
 //   2 * ceil(N / 32) contiguous `uint`. A unit model only.
-// - QUIP_WIDE_I8: `int8_t` times the integer `scale` (buffer 26).
+// - QUIP_WIDE_I8: `int8_t` in scale units (the milli value divided by the
+//   model's common divisor s).
 // - QUIP_FLOAT: `float`.
-// - otherwise: milli `int`.
-// The diagonal is zero: the host routes a model with a self-loop or a
-// repeated coupler to CSR storage.
+// - otherwise: `int` in scale units.
+// The diagonal is zero: the host drops self-loops before upload and routes
+// a model with a repeated coupler to CSR storage.
 //
 // Update order and RNG streams equal the sparse kernels' (`msa_body`):
 // - One threadgroup per (problem, word), the sparse grid. Its 32 threads are
 //   one SIMD group and lane r is replica r of the word.
 // - The sparse kernel splits each colour class over `V` threads, the node at
 //   class position k going to thread k % V, and every thread draws once per
-//   node from its own xoshiro128** stream. Here `V` (buffer 30) is the
+//   node from its own xoshiro128** stream. Here `V` (buffer 29) is the
 //   sparse dispatch width, and the V streams live in this threadgroup's
 //   slice of `persistent_rng`. The SIMD group visits the nodes of a class in
 //   position order; lane 0 advances stream k % V once per node and
@@ -133,13 +134,10 @@ kernel void msa_matrix_anneal(
 #if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_UNIT)
     device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_betas] -ln(u) table and (beta_fixed, cut) per rung
 #endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(26)]],
-#endif
-    constant int& shared_spins [[buffer(27)]],
-    constant int& sweep_start [[buffer(28)]],
-    constant int& sweep_count [[buffer(29)]],
-    constant MsaWindow& window [[buffer(30)]],             // V and the colour-class window
+    constant int& shared_spins [[buffer(26)]],
+    constant int& sweep_start [[buffer(27)]],
+    constant int& sweep_count [[buffer(28)]],
+    constant MsaWindow& window [[buffer(29)]],             // V and the colour-class window
     threadgroup uint* state [[threadgroup(0)]],            // [min(N, shared_spins)] spin words
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
@@ -176,9 +174,6 @@ kernel void msa_matrix_anneal(
     device const int8_t* my_h = &h_vals[problem_id * uint(n)];
 #else
     device const weighted_coef_t* my_h = &h_vals[problem_id * uint(n)];
-#endif
-#ifdef QUIP_WIDE_I8
-    int scale = coef_scale;
 #endif
 
     if (fresh) {
@@ -289,11 +284,7 @@ kernel void msa_matrix_anneal(
                         wide_accept[lane_hash(draw, int(lane)) & uint(NEGLOG_LEN - 1)]);
 #endif
 #else
-#ifdef QUIP_WIDE_I8
-                    weighted_field_t field = weighted_field_t(my_h[var]) * scale;
-#else
                     weighted_field_t field = weighted_field_t(my_h[var]);
-#endif
                     int blocks = (n + 31) / 32;
                     for (int b = 0; b < blocks; ++b) {
                         // Lane q loads the coupling of column 32b + q, one
@@ -303,9 +294,6 @@ kernel void msa_matrix_anneal(
                         int column = b * 32 + int(lane);
                         weighted_field_t mine_j = (column < n)
                             ? weighted_field_t(row[column]) : weighted_field_t(0);
-#ifdef QUIP_WIDE_I8
-                        mine_j *= scale;
-#endif
                         uint sj = matrix_lane_block(spins, b, n, lane);
                         #pragma unroll
                         for (int q = 0; q < 32; ++q) {

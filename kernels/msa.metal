@@ -30,10 +30,11 @@ using namespace metal;
 // MSA_UNIT_MAX_DEG neighbours takes the unrolled prefetch. The QUIP_MSA_DENSE
 // build of `msa_anneal` walks a longer row in chunks of that many. The
 // QUIP_MSA_SPILL build keeps spin words past `shared_spins` in device memory.
-// `msa_anneal_weighted` reads milli `int` coefficients and accepts each flip
+// `msa_anneal_weighted` reads `int` coefficients in scale units (the milli
+// value divided by the model's common divisor s) and accepts each flip
 // against a host-built fixed -ln(u) table and per-rung fixed-point beta
 // (`wide_tables::wide_accept_buffer`), so it holds any model whose local fields
-// fit `WIDE_MAX_FIELD_MILLI`; the host scores its energies. A row of at most
+// fit `WIDE_MAX_FIELD`; the host scores its energies. A row of at most
 // MSA_ROW_CHUNK neighbours takes
 // the one-chunk code. In the QUIP_MSA_DENSE build, which the host selects for
 // a model with a denser row, such a row takes `weighted_accept_dense`, which
@@ -53,7 +54,7 @@ using namespace metal;
 // threadgroup memory and the rest in the threadgroup's slice of
 // `persistent_state` (`SplitSpins`); the host selects it for a model of more
 // nodes than threadgroup memory holds. Both entries also run a window of
-// sweeps of a rung (buffers 28 and 29), so the host can split a rung that
+// sweeps of a rung (buffers 27 and 28), so the host can split a rung that
 // would pass the dispatch budget. The weighted spill build includes the
 // dense-row code; the unit spill build includes it only when QUIP_MSA_DENSE
 // is set as well.
@@ -283,21 +284,20 @@ struct WeightedCouplings {
 typedef float weighted_coef_t;
 typedef float weighted_field_t;
 #else
-// One model per word with milli `int` couplings and fields, plus the
+// One model per word with `int` couplings and fields in scale units, plus the
 // batch's fixed -ln(u) acceptance table (NEGLOG_LEN entries) followed by
 // (beta_fixed, cut) per rung. Metropolis accepts when
 // de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]).
 #ifdef QUIP_WIDE_I8
-// The QUIP_WIDE_I8 build holds `h` and `J` as `int8_t` and multiplies by the
-// model's integer `scale` (buffer 26) on every read, so the fields and the
-// acceptance test stay in milli `int` and the reads equal the plain build's.
+// The QUIP_WIDE_I8 build holds `h` and `J` as `int8_t` in scale units and
+// widens them to `int` on every read, so the fields and the acceptance test
+// equal the plain build's.
 struct WeightedCouplings {
     device const int8_t* j;
     device const int8_t* h;
     device const long* wide_accept;
-    int scale;
-    inline int field(int var) const { return int(h[var]) * scale; }
-    inline int coupling(int p) const { return int(j[p]) * scale; }
+    inline int field(int var) const { return int(h[var]); }
+    inline int coupling(int p) const { return int(j[p]); }
 };
 typedef int8_t weighted_coef_t;
 typedef int weighted_field_t;
@@ -501,7 +501,7 @@ inline void lane_energies(
     }
 }
 
-// Weighted energies can pass `int` range (fields reach WIDE_MAX_FIELD_MILLI
+// Weighted energies can pass `int` range (fields reach WIDE_MAX_FIELD
 // per node), so the host scores every weighted read and never reads these.
 template <typename Spins>
 inline void lane_energies(
@@ -736,10 +736,10 @@ inline uint weighted_accept_dense(
     return accept;
 }
 
-// The weighted overload sums each lane's local field in milli and flips where
+// The weighted overload sums each lane's local field in scale units and flips where
 // `de = -2 s field` passes the fixed-point Metropolis test against a per-lane
 // `-ln(u)` table draw (`lane_hash(draw, lane)`). The host bounds each field by
-// WIDE_MAX_FIELD_MILLI, so `2 * field` stays inside `int`.
+// WIDE_MAX_FIELD, so `2 * field` stays inside `int`.
 template <typename Spins>
 inline uint flip_mask(
     WeightedCouplings couplings,
@@ -1025,13 +1025,13 @@ kernel void msa_anneal(
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * group_size * 4]
 #ifdef QUIP_MSA_DIAGNOSTICS
     device ulong* diag_accept_counts [[buffer(25)]],       // [num_threadgroups * group_size] per-thread flips
-    device int* diag_energy_partials [[buffer(26)]],       // [num_threadgroups * group_size * 32] per-(thread, lane)
+    device int* diag_energy_partials [[buffer(29)]],       // [num_threadgroups * group_size * 32] per-(thread, lane)
 #endif
 #ifdef QUIP_MSA_SPILL
-    constant int& shared_spins [[buffer(27)]],             // K: words kept in threadgroup memory
+    constant int& shared_spins [[buffer(26)]],             // K: words kept in threadgroup memory
 #endif
-    constant int& sweep_start [[buffer(28)]],              // first sweep of each rung this chunk
-    constant int& sweep_count [[buffer(29)]],              // sweeps of each rung this chunk
+    constant int& sweep_start [[buffer(27)]],              // first sweep of each rung this chunk
+    constant int& sweep_count [[buffer(28)]],              // sweeps of each rung this chunk
     threadgroup uint* state [[threadgroup(0)]],            // [N], or [K] when spilled; sized by the host
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
@@ -1081,8 +1081,9 @@ kernel void msa_anneal(
 }
 
 #ifndef QUIP_MSA_DIAGNOSTICS
-// `msa_anneal` for weighted models: buffers 2 and 15 hold milli `int`
-// coefficients and buffer 25 the fixed -ln(u) table plus (beta_fixed, cut) per rung.
+// `msa_anneal` for weighted models: buffers 2 and 15 hold `int` coefficients
+// in scale units (the milli value divided by the model's common divisor s)
+// and buffer 25 the fixed -ln(u) table plus (beta_fixed, cut) per rung.
 // The QUIP_FLOAT build reads `float` coefficients and binds no buffer 25.
 // Energies are left to the host.
 kernel void msa_anneal_weighted(
@@ -1122,12 +1123,9 @@ kernel void msa_anneal_weighted(
 #ifndef QUIP_FLOAT
     device const long* wide_accept [[buffer(25)]],
 #endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(26)]],
-#endif
-    constant int& shared_spins [[buffer(27)]],             // K, read by the QUIP_MSA_SPILL build
-    constant int& sweep_start [[buffer(28)]],              // first sweep of each rung this chunk
-    constant int& sweep_count [[buffer(29)]],              // sweeps of each rung this chunk
+    constant int& shared_spins [[buffer(26)]],             // K, read by the QUIP_MSA_SPILL build
+    constant int& sweep_start [[buffer(27)]],              // first sweep of each rung this chunk
+    constant int& sweep_count [[buffer(28)]],              // sweeps of each rung this chunk
     threadgroup uint* state [[threadgroup(0)]],            // [N], or [K] when spilled; sized by the host
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
@@ -1151,7 +1149,7 @@ kernel void msa_anneal_weighted(
                                 &csr_h_vals[problem_id * uint(N)]};
 #elif defined(QUIP_WIDE_I8)
     WeightedCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
-                                &csr_h_vals[problem_id * uint(N)], wide_accept, coef_scale};
+                                &csr_h_vals[problem_id * uint(N)], wide_accept};
 #else
     WeightedCouplings couplings{&csr_J_vals[col_ind_offsets[problem_id]],
                                 &csr_h_vals[problem_id * uint(N)], wide_accept};
