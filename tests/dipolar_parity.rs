@@ -926,7 +926,13 @@ fn largest_dipolar_jobs_command_buffer_times() {
                     .run(&vec![start.clone(); replicas], &schedule, seed)
                     .unwrap();
                 assert!(run.reads.iter().all(|r| r.error.is_none()));
-                worst = worst.max(device.last_gpu_us());
+                let us = device.last_gpu_us();
+                assert!(
+                    us > 0 && us <= 133_300,
+                    "case {k} proposals {proposals} replicas {replicas} seed {seed}: \
+                     command buffer {us} us is outside 1..=133300 us"
+                );
+                worst = worst.max(us);
             }
             eprintln!(
                 "case {k} proposals {proposals} replicas {replicas}: worst command buffer {:.1} ms",

@@ -28,7 +28,10 @@
 //! Each replica keeps the local field of every node and updates the full score
 //! of the instance with admitted integer ranges. At the end of each read it
 //! recomputes the score from the coefficients and compares the two. Every
-//! coefficient is an integer in milli, so acceptance compares exact integers.
+//! coefficient is an integer in milli, so scores and deltas are exact
+//! integers. Metal has no fp64, so acceptance is a finite-precision
+//! Metropolis test with f32 betas and a 24-bit uniform draw, where CUDA uses
+//! f64 and 53 bits.
 //! The dipolar table rounds each kept coupling by at most half a milli, so two
 //! states can trade places by at most one milli for each kept coupling. An
 //! improvement within that bound is reported as not resolved.
@@ -2176,6 +2179,51 @@ fn run_batch(
     device.run_prepared(starts, &begin, schedule, seed)
 }
 
+/// A device failure on an admitted job is a fault of the device; every
+/// request, calibration, and capacity refusal declines the job.
+fn failure(e: &DipolarError) -> SampleError {
+    match e {
+        DipolarError::Device(_) => SampleError::DeviceFault(e.to_string()),
+        _ => SampleError::Declined(e.to_string()),
+    }
+}
+
+/// Results in replica order. A replica that failed validation, or whose state
+/// differs from the canonical score of the job graph, is a device fault.
+fn checked_results(
+    graph: &IsingGraph,
+    reads: Vec<Replica>,
+) -> Result<Vec<SamplerResult>, SampleError> {
+    let mut results = Vec::with_capacity(reads.len());
+    for read in reads {
+        if let Some(error) = read.error {
+            return Err(SampleError::DeviceFault(format!(
+                "replica {} proposal {:?}: {}",
+                error.replica, error.proposal, error.error
+            )));
+        }
+        let canonical = quip_solver_core::quip_protocol::scoring::energy_milli(
+            &read.spins,
+            &graph.h,
+            &graph.j,
+            &graph.edges,
+        );
+        match read.energy {
+            Ok(energy) if energy == canonical => results.push(SamplerResult {
+                spins: read.spins,
+                energy_milli: energy,
+            }),
+            _ => {
+                return Err(SampleError::DeviceFault(format!(
+                    "replica {} canonical score differs",
+                    read.replica
+                )))
+            }
+        }
+    }
+    Ok(results)
+}
+
 /// Session sampler. Construction and capability discovery do not open a device.
 /// Only validated defects-static revision 1 jobs can reach Metal.
 pub struct DipolarSampler {
@@ -2273,37 +2321,12 @@ impl Sampler for DipolarSampler {
             Some(w) => w.spins.clone(),
             None => vec![problem.start_state().map_err(decline)?; count],
         };
-        let mut capture =
-            run_batch(problem, self.device, &starts, &schedule, params.seed).map_err(decline)?;
+        let mut capture = run_batch(problem, self.device, &starts, &schedule, params.seed)
+            .map_err(|e| failure(&e))?;
         capture.setup_seconds =
             setup.elapsed().as_secs_f64() - capture.device_seconds - capture.validation_seconds;
         capture.log();
-        let mut results = Vec::with_capacity(capture.reads.len());
-        for read in capture.reads {
-            if let Some(error) = read.error {
-                return Err(SampleError::Declined(format!(
-                    "replica {} proposal {:?}: {}",
-                    error.replica, error.proposal, error.error
-                )));
-            }
-            let canonical = quip_solver_core::quip_protocol::scoring::energy_milli(
-                &read.spins,
-                &graph.h,
-                &graph.j,
-                &graph.edges,
-            );
-            if Ok(canonical) != read.energy {
-                return Err(SampleError::Declined(format!(
-                    "replica {} canonical score differs",
-                    read.replica
-                )));
-            }
-            results.push(SamplerResult {
-                spins: read.spins,
-                energy_milli: read.energy.map_err(decline)?,
-            });
-        }
-        Ok(results)
+        checked_results(graph, capture.reads)
     }
 
     fn declaration() -> Declaration {
@@ -2608,5 +2631,30 @@ mod tests {
         assert_eq!(reads[1].energy, Err(DipolarError::Spins));
         assert_eq!(reads[1].trace[0].host_energy, Err(DipolarError::Spins));
         assert!(reads[1].trace[0].error.is_some());
+        let graph = IsingGraph::new(
+            p.h.iter().map(|&v| milli_units(v)).collect(),
+            p.j.iter().map(|&v| milli_units(v)).collect(),
+            p.edges
+                .iter()
+                .map(|&(a, b)| (a as usize, b as usize))
+                .collect(),
+        );
+        assert!(matches!(
+            checked_results(&graph, reads),
+            Err(SampleError::DeviceFault(_))
+        ));
+        let device = DipolarError::Device("the command buffer ended with status Error".into());
+        assert!(matches!(failure(&device), SampleError::DeviceFault(_)));
+        for refusal in [
+            DipolarError::Request("refused".into()),
+            DipolarError::Uncalibrated,
+            DipolarError::Capacity {
+                domain: "device",
+                needed: 2,
+                available: 1,
+            },
+        ] {
+            assert!(matches!(failure(&refusal), SampleError::Declined(_)));
+        }
     }
 }
