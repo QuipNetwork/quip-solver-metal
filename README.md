@@ -30,6 +30,23 @@ Each
 has prebuilt `arm64` binaries. A macOS CI runner builds them best-effort
 (see [`.gitlab-ci.yml`](.gitlab-ci.yml)).
 
+### Tag a release
+
+The default branch tests a commit, and a tag then publishes it. A tag
+pipeline runs no GPU test. Its `tag-on-main` job fails the tag if the tagged
+commit is not on the default branch. Tag a commit after its default-branch
+pipeline passes:
+
+```sh
+git fetch origin main
+git merge-base --is-ancestor <commit> origin/main  # exit 0 means the commit is on main
+git tag <version> <commit>
+git push origin <version>
+```
+
+GPU test jobs share one resource group, `metal-card`, so the card runs the
+tests of one pipeline at a time.
+
 ## Build
 
 ```sh
