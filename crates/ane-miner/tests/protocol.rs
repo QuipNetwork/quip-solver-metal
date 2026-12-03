@@ -204,9 +204,19 @@ fn solve_returns_thirty_three_consensus_scored_reads() {
     let second = solve(SOLVE_INPUT);
     assert!(second.status.success(), "repeat --solve failed");
     assert_eq!(
-        first.stdout, second.stdout,
+        without_timing(solutions),
+        without_timing(parse_solutions(&second.stdout)),
         "the same --solve input must return identical results"
     );
+}
+
+/// `solutions` without the elapsed times, which differ from run to run.
+fn without_timing(mut solutions: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    for solution in &mut solutions {
+        let object = solution.as_object_mut().expect("solution object");
+        assert!(object.remove("timing").is_some(), "solution has no timing");
+    }
+    solutions
 }
 
 #[test]

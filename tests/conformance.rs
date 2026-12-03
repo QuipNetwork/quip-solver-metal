@@ -212,16 +212,24 @@ fn ensure_built(package_bins: &[&str]) {
     }
 }
 
-/// A socket path unique to this process, binary and script.
+/// `sun_path` holds 104 bytes on macOS, including the terminating NUL.
+const MAX_SOCKET_PATH: usize = 103;
+
+/// A coordinator socket under `CARGO_TARGET_TMPDIR`, unique to this process,
+/// binary and script. The name drops the `quip-metal-` prefix to stay under
+/// the `sun_path` limit, and a stale file from an earlier run is removed.
 fn socket(bin: &str, script: &str) -> String {
-    format!(
-        "unix:///tmp/{bin}-{script}-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(root).unwrap();
+    let short = bin.strip_prefix("quip-metal-").unwrap_or(bin);
+    let path = root.join(format!("{short}-{script}-{}.sock", std::process::id()));
+    assert!(
+        path.as_os_str().len() <= MAX_SOCKET_PATH,
+        "socket path too long: {}",
+        path.display()
+    );
+    let _ = std::fs::remove_file(&path);
+    format!("unix://{}", path.display())
 }
 
 /// Drive the full session script, then the two refusal scripts: a version 2

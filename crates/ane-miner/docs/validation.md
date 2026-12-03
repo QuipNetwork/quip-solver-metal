@@ -57,17 +57,17 @@ cargo test --manifest-path crates/ane-miner/Cargo.toml --locked --test protocol
 The four passing tests run the real `quip-ane-msa` binary:
 
 - `--capabilities` JSON matches `ane`, `msa`, width 1, 16,384 nodes, and 163,840 edges
-- `--version` contains `protocol 1`
+- `--version` contains `protocol 3`
 - `--check`, `--solve`, and `--capabilities` conflict
 - `--ane-worker` conflicts with those modes and `--quip-coordinator`
 
 Release `--capabilities` output:
 
 ```text
-{"backend":"ane","algorithm":"msa","supportedKinds":["ISING_SAMPLE"],"maxNodes":16384,"maxEdges":163840,"features":["streaming"],"protocolVersion":1,"streamWidth":1}
+{"supportedKinds":["ISING_SAMPLE","ISING_GENERATE"],"maxNodes":16384,"maxEdges":163840,"features":["streaming"],"protocolVersion":3,"streamWidth":1,"encodings":["COEFFICIENT_ENCODING_I32","COEFFICIENT_ENCODING_F64"],"generators":["GENERATOR_ALGORITHM_BLAKE3_CHACHA8_V1","GENERATOR_ALGORITHM_FAMILY_CHACHA8_V1"],"backend":"ane","algorithm":"msa","generatedFamilies":[{"familyId":"quip/charged-ice","revisions":[1]},{"familyId":"quip/defects-static","revisions":[1]},{"familyId":"quip/flow-static","revisions":[1]},{"familyId":"quip/ice-fields","revisions":[1]},{"familyId":"quip/ice-glass","revisions":[1]},{"familyId":"quip/polariton-static","revisions":[1]},{"familyId":"quip/twisted-ice-dimer","revisions":[1]},{"familyId":"quip/two-commodity-routing","revisions":[1]}]}
 ```
 
-Protocol 1 capabilities omit degree and coefficient limits.
+The capabilities omit degree and coefficient limits.
 A coordinator must use the documented limits.
 
 Format and Clippy after solver integration:
@@ -316,7 +316,7 @@ The session resumed after the fractional-coefficient rejects. It then scored
 the four jobs.
 
 Unit coefficients remain the only supported domain.
-Protocol 1 capabilities omit degree and coefficient limits.
+The capabilities omit degree and coefficient limits.
 Coordinator routing must use the documented limits.
 
 ### Debug phase budget
