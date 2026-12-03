@@ -4,7 +4,7 @@
 //! `--probe-capacity` on each binary: twelve cells, no device, no
 //! coordinator.
 
-use quip_solver_metal::capacity::{footprint, DeviceLimits, ModelShape, MsaLane};
+use quip_solver_metal::capacity::{footprint, DeviceLimits, ModelShape};
 use quip_solver_metal::sampler::Kernel;
 use serde_json::Value;
 use std::process::Command;
@@ -67,7 +67,6 @@ fn each_binary_prints_twelve_cells() {
             dense_precision: cell.precision,
             betas: 64,
             reads: if dense { 256 } else { 1_024 },
-            msa_lane: MsaLane::I32,
         };
         let routed = footprint(Kernel::Msa, &shape, &limits).unwrap();
         assert_eq!(routed.storage.name(Kernel::Msa), cell.tier, "{cell:?}");
