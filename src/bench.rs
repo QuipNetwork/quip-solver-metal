@@ -108,11 +108,12 @@ impl MsaPath {
         tuning
     }
 
-    /// Refuse an incompatible forced `--msa-path` before opening output or
-    /// running the GPU.
+    /// Refuse an incompatible forced `--msa-path` with cheap linear checks
+    /// before opening output or running the GPU. Forced dense pair scanning
+    /// runs later inside device preflight after sweep and memory admission.
     fn check_compatible(self, graph: &IsingGraph) -> Result<(), BenchError> {
         match self {
-            Self::Auto | Self::F32 => Ok(()),
+            Self::Auto | Self::F32 | Self::Dense => Ok(()),
             Self::WeightedI32 | Self::WeightedF32 => {
                 let name = self.cli_name();
                 let rep = crate::sampler::kernel_representation(graph, Kernel::Msa)
@@ -133,23 +134,13 @@ impl MsaPath {
                 }
                 Ok(())
             }
-            Self::Dense => {
-                let physical = crate::sampler::physical_graph(graph);
-                if !crate::topology::dense_candidate(&physical) {
-                    return Err(BenchError::Args(
-                        "--msa-path dense requires a model without repeated couplers or self-loops"
-                            .into(),
-                    ));
-                }
-                Ok(())
-            }
         }
     }
 
     /// Confirm the resolved pipeline matches a forced `--msa-path`.
     fn matches_resolved(self, storage: crate::capacity::Storage, pipeline: &str) -> bool {
         if pipeline.is_empty() {
-            return true;
+            return false;
         }
         match self {
             Self::Auto => true,
@@ -621,16 +612,32 @@ fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
         .checked_add(args.repeats)
         .ok_or_else(|| BenchError::Args("--warmup + --repeats overflows u64".into()))?;
     check_reads(kernel, args.reads)?;
-    let model = load_model(args)?;
-    let msa_path = args.msa_path.unwrap_or(MsaPath::Auto);
-    if kernel == Kernel::Msa {
-        msa_path.check_compatible(&model.graph)?;
-    }
     let sweeps = if args.sweeps.is_empty() {
         vec![1024]
     } else {
         args.sweeps.clone()
     };
+    let sweeps_per_beta = usize::try_from(args.sweeps_per_beta.max(1)).unwrap_or(1);
+    let num_reads = usize::try_from(args.reads).unwrap_or(usize::MAX);
+    for &num_sweeps in &sweeps {
+        let params = SampleParams {
+            num_reads,
+            num_sweeps: usize::try_from(num_sweeps).unwrap_or(usize::MAX),
+            sweeps_per_beta,
+            ..SampleParams::default()
+        };
+        crate::sampler::schedule_dims(&params).map_err(|e| BenchError::Args(e.to_string()))?;
+    }
+    let model = load_model(args)?;
+    if model.graph.num_nodes() == 0 {
+        return Err(BenchError::Args(
+            "benchmark model must have at least 1 node".into(),
+        ));
+    }
+    let msa_path = args.msa_path.unwrap_or(MsaPath::Auto);
+    if kernel == Kernel::Msa {
+        msa_path.check_compatible(&model.graph)?;
+    }
     let device = MetalDevice::open(args.device).map_err(|e| BenchError::Device(e.to_string()))?;
     let device_name = device.device.name().to_owned();
     let width = crate::streaming::stream_width(&device, kernel);
@@ -642,9 +649,24 @@ fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
             "--nonces {nonces} exceeds the device's stream width of {width}"
         )));
     }
+    let tuning = msa_path.tuning(args.msa_shared_spins);
+    for &num_sweeps in &sweeps {
+        let params = SampleParams {
+            num_reads,
+            num_sweeps: usize::try_from(num_sweeps).unwrap_or(usize::MAX),
+            sweeps_per_beta,
+            ..SampleParams::default()
+        };
+        crate::sampler::preflight_single(&device, &model.graph, &params, kernel, tuning).map_err(
+            |e| match e {
+                crate::sampler::SampleError::TooLarge(m) => BenchError::Args(m),
+                other => BenchError::Device(other.to_string()),
+            },
+        )?;
+    }
     std::fs::create_dir_all(&args.out).map_err(|e| BenchError::Io(e.to_string()))?;
     let load = Load {
-        tuning: msa_path.tuning(args.msa_shared_spins),
+        tuning,
         nonces,
         msa_path,
         total_runs,
@@ -720,6 +742,11 @@ fn run_cell(
             load.nonces,
         )
         .map_err(|e| BenchError::Device(e.to_string()))?;
+        if run.pipeline.is_empty() {
+            return Err(BenchError::Device(
+                "benchmark measurement produced no resolved pipeline".into(),
+            ));
+        }
         if args.kernel == BenchKernel::Msa
             && !load.msa_path.matches_resolved(run.storage, run.pipeline)
         {
@@ -777,11 +804,9 @@ fn run_cell(
                 "count",
                 Source::Tracing,
             ));
-            if !run.pipeline.is_empty() {
-                record
-                    .metrics
-                    .push(Metric::new("pipeline", 1.0, run.pipeline, Source::Tracing));
-            }
+            record
+                .metrics
+                .push(Metric::new("pipeline", 1.0, run.pipeline, Source::Tracing));
         }
         let line = serde_json::to_string(&record).map_err(|e| BenchError::Io(e.to_string()))?;
         writeln!(file, "{line}").map_err(io)?;
@@ -1057,6 +1082,71 @@ mod tests {
             matches!(&over_deg, BenchError::Args(m) if m.contains("weighted-f32")),
             "{over_deg}"
         );
+        // A valid zero-node `.qmodel` must be refused before measuring so no
+        // published cell can omit the resolved pipeline metric.
+        let empty_path = dir.path().join("empty.qmodel");
+        crate::model_file::write_model(
+            &empty_path,
+            &crate::model_file::RealModel {
+                graph: crate::IsingGraph::new(vec![], vec![], vec![]),
+                offset: 0.0,
+            },
+        )
+        .unwrap();
+        let empty_out = dir.path().join("empty-uncreated");
+        let empty_err = run_bench(&BenchAction::Run(parse(
+            &format!(
+                "--model {} --msa-path weighted-i32 --nonces 1 --sweeps 64 {one}",
+                empty_path.display()
+            ),
+            &empty_out,
+        )))
+        .unwrap_err();
+        assert!(
+            matches!(&empty_err, BenchError::Args(m) if m.contains("at least 1 node")),
+            "{empty_err}"
+        );
+        assert!(!empty_out.exists(), "empty model created output dir");
+        assert!(
+            !super::MsaPath::Auto.matches_resolved(crate::capacity::Storage::Threadgroup, ""),
+            "empty resolved pipeline must never be accepted"
+        );
+        // Forced-dense preflight must run cheap refusals (sweep cap, device
+        // admission) before `dense_candidate`, allocating zero pair-scan bits
+        // on refused inputs.
+        let dense_out = dir.path().join("dense-uncreated");
+        crate::topology::reset_pair_scan_count();
+        let over_sweeps = run_bench(&BenchAction::Run(parse(
+            &format!(
+                "--nodes 64 --degree 2 --msa-path dense --nonces 1 --sweeps {} {one}",
+                crate::sampler::MAX_SWEEPS + 1
+            ),
+            &dense_out,
+        )))
+        .unwrap_err();
+        assert!(matches!(&over_sweeps, BenchError::Args(_)), "{over_sweeps}");
+        assert_eq!(
+            crate::topology::pair_scan_count(),
+            0,
+            "over-cap sweeps must be refused before dense_candidate"
+        );
+        assert!(!dense_out.exists());
+
+        crate::topology::reset_pair_scan_count();
+        let huge_dense = run_bench(&BenchAction::Run(parse(
+            &format!(
+                "--nodes 100000 --degree 2 --precision int32 --msa-path dense --nonces 1 --sweeps 64 {one}"
+            ),
+            &dense_out,
+        )))
+        .unwrap_err();
+        assert!(matches!(&huge_dense, BenchError::Args(_)), "{huge_dense}");
+        assert_eq!(
+            crate::topology::pair_scan_count(),
+            0,
+            "oversized forced-dense model must be refused by device admission before dense_candidate"
+        );
+        assert!(!dense_out.exists());
         // One model plans its command buffers as the single-model path does,
         // with no second batch sharing the dispatch budget. Gibbs plans at a
         // fixed rate, so a second batch halves each chunk.

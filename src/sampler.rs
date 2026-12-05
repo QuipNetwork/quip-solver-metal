@@ -3302,18 +3302,12 @@ fn validate_batch_inner<'a>(
         i8_scale.is_some(),
         dense_i8_scale.is_some(),
     );
-    if dense == DenseMode::Forced {
-        if !crate::capacity::runnable_storages(kernel).contains(&Storage::Dense) {
-            return Err(SampleError::TooLarge(format!(
-                "the {kernel:?} kernel has no dense-matrix build"
-            )));
-        }
-        if !crate::topology::dense_candidate(first) {
-            return Err(SampleError::TooLarge(
-                "dense-matrix storage needs a model without a repeated coupler or a self-loop"
-                    .into(),
-            ));
-        }
+    if dense == DenseMode::Forced
+        && !crate::capacity::runnable_storages(kernel).contains(&Storage::Dense)
+    {
+        return Err(SampleError::TooLarge(format!(
+            "the {kernel:?} kernel has no dense-matrix build"
+        )));
     }
     let four_color = kernel == Kernel::Msa && msa_four_color();
     let footprint = admit_shape(
@@ -3328,6 +3322,11 @@ fn validate_batch_inner<'a>(
         in_flight,
         Some((first, four_color)),
     )?;
+    if dense == DenseMode::Forced && !crate::topology::dense_candidate(first) {
+        return Err(SampleError::TooLarge(
+            "dense-matrix storage needs a model without a repeated coupler or a self-loop".into(),
+        ));
+    }
     Ok(ValidBatch {
         first,
         n,
@@ -5268,6 +5267,45 @@ fn check_job_limits(params: &SampleParams, kernel: Kernel) -> Result<(), SampleE
         )));
     }
     let _ = schedule_dims(params)?;
+    Ok(())
+}
+
+/// Preflight a single benchmark model against sweep limits and device
+/// admission before allocating device buffers or opening output files.
+/// Under forced dense storage, cheap sweep and device-memory checks run
+/// before `topology::dense_candidate`'s quadratic pair scan.
+pub(crate) fn preflight_single(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    tuning: Tuning,
+) -> Result<(), SampleError> {
+    check_job_limits(params, kernel)?;
+    let has_loops = graph.edges.iter().any(|(u, v)| u == v);
+    if has_loops {
+        kernel_representation(graph, kernel).map_err(SampleError::TooLarge)?;
+    }
+    let physical = physical_graph(graph);
+    let dense = if tuning.force_dense {
+        DenseMode::Forced
+    } else if tuning.force_sparse {
+        DenseMode::Off
+    } else {
+        DenseMode::Auto
+    };
+    let _ = validate_batch_inner(
+        &[physical.as_ref()],
+        params,
+        kernel,
+        &device_limits(&device.device),
+        I8Storage::ALL,
+        tuning.node_cap,
+        dense,
+        1,
+        tuning.msa_float_lane,
+        tuning.msa_weighted_lane,
+    )?;
     Ok(())
 }
 
