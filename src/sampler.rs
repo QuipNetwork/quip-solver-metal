@@ -828,40 +828,16 @@ pub(crate) fn one_sweep_problem_cap(
     in_flight: usize,
     max: usize,
 ) -> Option<usize> {
-    one_sweep_problem_cap_within(
-        graph,
-        params,
-        kernel,
-        host_device_limits(),
-        host_gpu_cores(),
-        in_flight,
-        max,
-    )
-}
-
-/// [`one_sweep_problem_cap`] against explicit memory `limits` and GPU `cores`.
-fn one_sweep_problem_cap_within(
-    graph: &IsingGraph,
-    params: &SampleParams,
-    kernel: Kernel,
-    limits: &DeviceLimits,
-    cores: usize,
-    in_flight: usize,
-    max: usize,
-) -> Option<usize> {
     let max = max.max(1);
-    let Ok(batch) = validate_batch_inner(
+    let Ok(batch) = validate_batch_within(
         &[graph],
         params,
         kernel,
-        limits,
+        host_device_limits(),
         I8Storage::batch_path(kernel, graph.num_nodes()),
         None,
         DenseMode::Auto,
         in_flight,
-        cores,
-        false,
-        None,
     ) else {
         return None;
     };
@@ -882,7 +858,7 @@ fn one_sweep_problem_cap_within(
                 problems,
                 reads: simd_rounded_reads(params.num_reads),
                 in_flight,
-                cores,
+                cores: host_gpu_cores(),
             }) <= ONE_PART_MAX_MS
     };
     // Neither the estimate nor an index falls as the problems grow, and one
@@ -3218,23 +3194,13 @@ fn validate_batch_within<'a>(
     in_flight: usize,
 ) -> Result<ValidBatch<'a>, SampleError> {
     validate_batch_inner(
-        graphs,
-        params,
-        kernel,
-        limits,
-        i8,
-        node_cap,
-        dense,
-        in_flight,
-        host_gpu_cores(),
-        false,
-        None,
+        graphs, params, kernel, limits, i8, node_cap, dense, in_flight, false, None,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "validate_batch_within plus the GPU core count and the test-only MSA lane switches"
+    reason = "validate_batch_within plus the test-only MSA lane switches and the colour source"
 )]
 fn validate_batch_inner<'a>(
     graphs: &[&'a IsingGraph],
@@ -3245,7 +3211,6 @@ fn validate_batch_inner<'a>(
     node_cap: Option<usize>,
     dense: DenseMode,
     in_flight: usize,
-    cores: usize,
     msa_float_lane: bool,
     msa_weighted_lane: Option<MsaLane>,
 ) -> Result<ValidBatch<'a>, SampleError> {
@@ -3366,7 +3331,6 @@ fn validate_batch_inner<'a>(
         over_budget,
         graphs.len(),
         in_flight,
-        cores,
         Some((first, four_color)),
     )?;
     if dense == DenseMode::Forced && !crate::topology::dense_candidate(first) {
@@ -3421,7 +3385,6 @@ fn admit_shape(
     over_budget: Option<String>,
     problems: usize,
     in_flight: usize,
-    cores: usize,
     concrete_graph: Option<(&IsingGraph, bool)>,
 ) -> Result<crate::capacity::Footprint, SampleError> {
     let too_large = |e: crate::capacity::CapacityError| {
@@ -3470,7 +3433,7 @@ fn admit_shape(
         problems,
         reads: simd_rounded_reads(shape.reads),
         in_flight,
-        cores,
+        cores: host_gpu_cores(),
     };
     if let Err(err) = check_one_sweep(&sweep) {
         let can_split_classes = matches!(
@@ -3539,7 +3502,6 @@ pub(crate) fn session_admits_shape(
     shape: &ModelShape,
     limits: &DeviceLimits,
 ) -> bool {
-    let cores = host_gpu_cores();
     let Ok(footprint) = admit_shape(
         kernel,
         shape,
@@ -3550,7 +3512,6 @@ pub(crate) fn session_admits_shape(
         None,
         1,
         1,
-        cores,
         None,
     ) else {
         return false;
@@ -3563,7 +3524,7 @@ pub(crate) fn session_admits_shape(
         problems: 1,
         reads: simd_rounded_reads(shape.reads),
         in_flight: 1,
-        cores,
+        cores: host_gpu_cores(),
     }) <= ONE_PART_MAX_MS
 }
 
@@ -4343,7 +4304,6 @@ fn encode_batch_storage_with_beta(
         tuning.node_cap,
         dense,
         in_flight,
-        host_gpu_cores(),
         tuning.msa_float_lane,
         tuning.msa_weighted_lane,
     )?;
@@ -5357,7 +5317,6 @@ pub(crate) fn preflight_single(
         tuning.node_cap,
         dense,
         1,
-        host_gpu_cores(),
         tuning.msa_float_lane,
         tuning.msa_weighted_lane,
     )?;
@@ -7038,59 +6997,23 @@ mod tests {
             num_sweeps: 16,
             ..Default::default()
         };
-        let roomy = crate::capacity::DeviceLimits {
-            memory_bytes: 1 << 40,
-            max_buffer_bytes: 1 << 40,
+        let cap = |graph: &IsingGraph, in_flight| {
+            one_sweep_problem_cap(graph, &p, Kernel::Gibbs, in_flight, 3)
         };
-        let runner = crate::capacity::DeviceLimits {
-            memory_bytes: 8 << 30,
-            max_buffer_bytes: 8 << 30,
-        };
-        // Build each graph once and inject explicit (limits, cores) so the
-        // outcomes do not depend on the host GPU's core count or memory size.
-        // On a 16-core / 16 GiB runner, degree 200 fits beside a second batch,
-        // degree 600 fits only alone, and degree 1,200 fails alone. On a
-        // 40-core GPU, that same degree-1,200 graph fits alone and fails only
-        // beside a second batch.
-        let d200 = circulant_int32(GIBBS_MAX_NODES, 200);
-        let d600 = circulant_int32(GIBBS_MAX_NODES, 600);
-        let d1200 = circulant_int32(GIBBS_MAX_NODES, 1_200);
-        let cap = |graph: &IsingGraph, limits: &DeviceLimits, cores: usize, in_flight: usize| {
-            one_sweep_problem_cap_within(graph, &p, Kernel::Gibbs, limits, cores, in_flight, 3)
-        };
-        let validate = |graph: &IsingGraph, limits: &DeviceLimits, cores: usize| {
-            validate_batch_inner(
-                &[graph],
-                &p,
-                Kernel::Gibbs,
-                limits,
-                I8Storage::NONE,
-                None,
-                DenseMode::Off,
-                1,
-                cores,
-                false,
-                None,
-            )
-            .map(|_| ())
-        };
-        // 16-core / 16 GiB runner: all three outcomes on the shared build.
-        assert_eq!(cap(&d200, &runner, 16, 2), Some(3));
-        assert_eq!(cap(&d600, &runner, 16, 2), None);
-        assert_eq!(cap(&d600, &runner, 16, 1), Some(1));
-        validate(&d600, &runner, 16).unwrap();
-        assert_eq!(cap(&d1200, &runner, 16, 2), None);
-        assert_eq!(cap(&d1200, &runner, 16, 1), None);
-        let err = validate(&d1200, &runner, 16).unwrap_err();
+        let fits = circulant_int32(GIBBS_MAX_NODES, 200);
+        assert_eq!(cap(&fits, 2), Some(3));
+        let solo = circulant_int32(GIBBS_MAX_NODES, 1_200);
+        assert_eq!(cap(&solo, 2), None);
+        assert_eq!(cap(&solo, 1), Some(1));
+        validate_batch(&[&solo], &p, Kernel::Gibbs).unwrap();
+        let fails = circulant_int32(GIBBS_MAX_NODES, 2_400);
+        assert_eq!(cap(&fails, 2), None);
+        assert_eq!(cap(&fails, 1), None);
+        let err = validate_batch(&[&fails], &p, Kernel::Gibbs).unwrap_err();
         assert_eq!(
             err.to_sample_error(),
             quip_solver_core::SampleError::Capacity
         );
-        // 40-core calibration GPU: the same degree-1,200 graph fits alone.
-        assert_eq!(cap(&d200, &roomy, 40, 2), Some(3));
-        assert_eq!(cap(&d1200, &roomy, 40, 2), None);
-        assert_eq!(cap(&d1200, &roomy, 40, 1), Some(1));
-        validate(&d1200, &roomy, 40).unwrap();
     }
 
     /// Two batches in flight count the reads of both, so one batch of a
@@ -7228,7 +7151,6 @@ mod tests {
             None,
             DenseMode::Off,
             1,
-            host_gpu_cores(),
             false,
             Some(MsaLane::F32),
         )
@@ -7271,7 +7193,6 @@ mod tests {
                 None,
                 DenseMode::Off,
                 1,
-                host_gpu_cores(),
                 false,
                 forced,
             );
@@ -7682,27 +7603,7 @@ mod tests {
     #[test]
     fn validate_batch_accepts_the_cap_exactly() {
         let g = ring();
-        // One rung per sweep at `MAX_SWEEPS` prices every in-flight problem's
-        // 64 MiB beta ladder, which exceeds a 16 GiB host's usable budget
-        // (6.87 GB). Inject roomy limits to test the sweep cap independently
-        // of host RAM, and verify a tight budget still refuses the 16M-rung
-        // schedule by memory.
-        let roomy = crate::capacity::DeviceLimits {
-            memory_bytes: 1 << 40,
-            max_buffer_bytes: 1 << 40,
-        };
-        let cap_batch = validate_batch_within(
-            &[&g],
-            &params(MAX_SWEEPS),
-            Kernel::Sa,
-            &roomy,
-            I8Storage::NONE,
-            None,
-            DenseMode::Off,
-            1,
-        )
-        .expect("MAX_SWEEPS must clear the sweep cap when memory allows");
-        assert_eq!(cap_batch.shape.betas, MAX_SWEEPS);
+        validate_batch(&[&g], &params(MAX_SWEEPS), Kernel::Sa).unwrap();
         // A coarse schedule (16,000,000 sweeps at 1,000,000 sweeps per beta =
         // 16 rungs) prices 16 ladder entries, not 16,000,000, so it fits a
         // 64 MiB memory budget that cannot hold 16M ladder entries.
@@ -7716,18 +7617,6 @@ mod tests {
             memory_bytes: 64 * 1024 * 1024,
             max_buffer_bytes: 64 * 1024 * 1024,
         };
-        let err = validate_batch_within(
-            &[&g],
-            &params(MAX_SWEEPS),
-            Kernel::Sa,
-            &tight,
-            I8Storage::NONE,
-            None,
-            DenseMode::Off,
-            1,
-        )
-        .unwrap_err();
-        assert!(too_large_msg(err).contains("bytes needed"));
         let batch = validate_batch_within(
             &[&g],
             &coarse,

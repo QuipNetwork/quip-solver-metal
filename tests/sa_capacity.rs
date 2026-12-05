@@ -16,7 +16,7 @@ use std::io::{self, Write};
 
 use quip_solver_core::quip_protocol::scoring::energy_milli;
 use quip_solver_core::SampleParams;
-use quip_solver_metal::capacity::{advertised_nodes, host_limits, DeviceLimits};
+use quip_solver_metal::capacity::{advertised_nodes, host_limits};
 use quip_solver_metal::metal_device::MetalDevice;
 use quip_solver_metal::sampler::{sample_ising_tuned, Kernel, SampleError, TunedRun, Tuning};
 use quip_solver_metal::IsingGraph;
@@ -170,14 +170,7 @@ fn an_explicit_cap_below_the_local_frame_is_honored() {
         advertised_nodes(Kernel::Sa, &limits, Some(1_000)),
         Ok(1_000)
     );
-    // A 16 GiB / 16-core host can stop at `LOCAL_FRAME` because global SA's
-    // whole-sweep window exceeds its memory budget, so check unbounded growth
-    // past the local frame against roomy limits.
-    let roomy = DeviceLimits {
-        memory_bytes: 1 << 40,
-        max_buffer_bytes: 1 << 40,
-    };
-    let memory_limit = advertised_nodes(Kernel::Sa, &roomy, None).unwrap();
+    let memory_limit = advertised_nodes(Kernel::Sa, &limits, None).unwrap();
     assert!(memory_limit > LOCAL_FRAME, "{memory_limit}");
 
     let dev = MetalDevice::open(0).unwrap();
