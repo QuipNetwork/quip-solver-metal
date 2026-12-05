@@ -1072,8 +1072,7 @@ mod tests {
         let kernel = crate::Kernel::Gibbs;
         let alone = crate::sampler::sample_ising_tuned(&device, &ring, &gibbs, kernel, tuning)
             .unwrap()
-            .plan
-            .len();
+            .chunk_count;
         let load =
             crate::sampler::sample_load_tuned(&device, &ring, &gibbs, kernel, tuning, 1).unwrap();
         assert!(alone > 1, "one chunk cannot tell the budgets apart");

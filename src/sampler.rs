@@ -1512,14 +1512,53 @@ impl ChunkPlan {
         })
     }
 
-    fn iter(&self) -> impl Iterator<Item = Chunk> + '_ {
-        (0..self.len()).filter_map(|i| self.get(i))
+    fn iter(&self) -> ChunkPlanIter<'_> {
+        ChunkPlanIter {
+            plan: self,
+            index: 0,
+            end: self.len(),
+        }
     }
 
     fn to_vec(&self) -> Vec<Chunk> {
         self.iter().collect()
     }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Parts { pieces, .. } => pieces.capacity() * std::mem::size_of::<(i32, i32)>(),
+            Self::Windows { .. } | Self::Rungs { .. } => 0,
+            Self::Explicit(chunks) => chunks.capacity() * std::mem::size_of::<Chunk>(),
+        }
+    }
 }
+
+struct ChunkPlanIter<'a> {
+    plan: &'a ChunkPlan,
+    index: usize,
+    end: usize,
+}
+
+impl Iterator for ChunkPlanIter<'_> {
+    type Item = Chunk;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.end {
+            return None;
+        }
+        let chunk = self.plan.get(self.index);
+        self.index += 1;
+        chunk
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.end.saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ChunkPlanIter<'_> {}
 
 /// Split a beta schedule into a compact [`ChunkPlan`] whose dispatches each
 /// land near [`TARGET_DISPATCH_MS`].
@@ -2474,15 +2513,11 @@ impl EncodedBatch {
     }
 
     /// Submit one chunk after its predecessor retires, checking cancellation
+    /// and any prior command-buffer failure (active or already retired)
     /// immediately before commit. Preparing all command buffers up front can
     /// deadlock at Metal's queue limit of 64 outstanding command buffers.
     pub(crate) fn commit_next(&mut self, mut cancelled: impl FnMut() -> bool) -> bool {
-        if cancelled()
-            || self
-                .active_cmd
-                .as_ref()
-                .is_some_and(|cmd| cmd.status() != metal::MTLCommandBufferStatus::Completed)
-        {
+        if cancelled() || self.failed_status().is_some() {
             return false;
         }
         let Some(chunk) = self.plan.get(self.committed_chunks) else {
@@ -5167,17 +5202,15 @@ pub(crate) fn sample_ising_with_schedule(
     kernel: Kernel,
     resolved: &ResolvedMetalSchedule,
 ) -> Result<Vec<SamplerResult>, SampleError> {
-    run_planned_with_beta(
+    sample_planned_with_beta(
         device,
         graph,
         params,
         kernel,
         None,
         true,
-        Tuning::default(),
         Some(&resolved.beta_f32),
     )
-    .map(|run| run.reads)
 }
 
 /// The reads of [`sample_ising_tuned`] and how its anneal was split.
@@ -5186,6 +5219,9 @@ pub(crate) fn sample_ising_with_schedule(
 pub struct TunedRun {
     /// The reads, as [`sample_ising`] returns them.
     pub reads: Vec<SamplerResult>,
+    /// Number of command buffers in the plan, without requiring a materialized
+    /// chunk vector.
+    pub chunk_count: usize,
     /// The command buffers, in order.
     pub plan: Vec<Chunk>,
     /// GPU time of the longest command buffer, microseconds.
@@ -5393,7 +5429,9 @@ fn busy_us(mut spans: Vec<(f64, f64)>) -> u64 {
 }
 
 /// One problem through [`encode_batch_inner`], committed chunk by chunk and
-/// harvested. A zero-node graph returns empty reads without the GPU.
+/// harvested with O(1) host chunk bookkeeping (no materialized plan vector
+/// and no per-chunk timing vector). A zero-node graph returns empty reads
+/// without the GPU.
 fn sample_planned(
     device: &crate::metal_device::MetalDevice,
     graph: &IsingGraph,
@@ -5402,16 +5440,61 @@ fn sample_planned(
     plan: Option<&[(i32, i32)]>,
     wide_i8: bool,
 ) -> Result<Vec<SamplerResult>, SampleError> {
-    run_planned(
+    sample_planned_with_beta(device, graph, params, kernel, plan, wide_i8, None)
+}
+
+fn sample_planned_with_beta(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    plan: Option<&[(i32, i32)]>,
+    wide_i8: bool,
+    resolved_beta: Option<&[f32]>,
+) -> Result<Vec<SamplerResult>, SampleError> {
+    check_job_limits(params, kernel)?;
+    if graph.num_nodes() == 0 {
+        let reads = params.num_reads.max(1);
+        return Ok((0..reads)
+            .map(|_| SamplerResult {
+                spins: vec![],
+                energy_milli: 0,
+            })
+            .collect());
+    }
+
+    let mut batch = encode_batch_storage_with_beta(
         device,
-        graph,
-        params,
+        &[(graph, params)],
         kernel,
+        1,
         plan,
         wide_i8,
         Tuning::default(),
-    )
-    .map(|run| run.reads)
+        DenseMode::Auto,
+        resolved_beta,
+    )?;
+    while batch.commit_next(|| false) {
+        batch.wait_until_completed();
+    }
+
+    // A GPU-side failure (device reset, kernel fault, timeout) leaves d_samples
+    // in its allocated-zero state; without this check the unpack would turn
+    // those zeros into an all-`+1` config and score it as a real solution.
+    if let Some(status) = batch.failed_status() {
+        return Err(SampleError::Driver(format!(
+            "metal command buffer did not complete: status {status:?}"
+        )));
+    }
+
+    let mut per_problem = harvest_if_complete(&batch, &[graph])?;
+    let mut samples = per_problem.remove(0);
+    // The dispatch computes `simd_rounded_reads(num_reads)` samples to fill the
+    // final simdgroup; the caller asked for `num_reads`. Truncate here as
+    // `streaming::finish_batch` does on the batched path, so neither path can
+    // return more solutions than the job requested.
+    samples.truncate(params.num_reads.max(1));
+    Ok(samples)
 }
 
 /// [`sample_planned`] with `tuning`, returning the chunk plan and timings.
@@ -5424,23 +5507,6 @@ fn run_planned(
     wide_i8: bool,
     tuning: Tuning,
 ) -> Result<TunedRun, SampleError> {
-    run_planned_with_beta(device, graph, params, kernel, plan, wide_i8, tuning, None)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "run_planned plus an optional pre-resolved beta schedule"
-)]
-fn run_planned_with_beta(
-    device: &crate::metal_device::MetalDevice,
-    graph: &IsingGraph,
-    params: &SampleParams,
-    kernel: Kernel,
-    plan: Option<&[(i32, i32)]>,
-    wide_i8: bool,
-    tuning: Tuning,
-    resolved_beta: Option<&[f32]>,
-) -> Result<TunedRun, SampleError> {
     check_job_limits(params, kernel)?;
     if graph.num_nodes() == 0 {
         let reads = params.num_reads.max(1);
@@ -5451,6 +5517,7 @@ fn run_planned_with_beta(
                     energy_milli: 0,
                 })
                 .collect(),
+            chunk_count: 0,
             plan: Vec::new(),
             max_chunk_us: 0,
             chunk_us: Vec::new(),
@@ -5461,7 +5528,7 @@ fn run_planned_with_beta(
         });
     }
 
-    let mut batch = encode_batch_storage_with_beta(
+    let mut batch = encode_batch_storage(
         device,
         &[(graph, params)],
         kernel,
@@ -5470,7 +5537,6 @@ fn run_planned_with_beta(
         wide_i8,
         tuning,
         DenseMode::Auto,
-        resolved_beta,
     )?;
     batch.enable_chunk_timings();
     while batch.commit_next(|| false) {
@@ -5495,6 +5561,7 @@ fn run_planned_with_beta(
     samples.truncate(params.num_reads.max(1));
     Ok(TunedRun {
         reads: samples,
+        chunk_count: batch.chunk_count(),
         plan: batch.plan.to_vec(),
         max_chunk_us: batch.max_chunk_us(),
         chunk_us: batch.chunk_us(),
@@ -9068,6 +9135,14 @@ mod tests {
         };
         let compact = build_chunk_plan(Kernel::Msa, &big, 1, 1, 1.0, true, Some(1.0), &[500, 500]);
         assert_eq!(compact.len(), MAX_SWEEPS * 2);
+        let iter = compact.iter();
+        assert_eq!(iter.size_hint(), (MAX_SWEEPS * 2, Some(MAX_SWEEPS * 2)));
+        assert_eq!(iter.len(), MAX_SWEEPS * 2);
+        assert!(
+            compact.heap_bytes() <= 64,
+            "33.5M-chunk plan allocated {} bytes on the host",
+            compact.heap_bytes()
+        );
         let first = compact.get(0).unwrap();
         assert_eq!(
             (first.beta_start, first.part_start, first.part_count),
@@ -9078,6 +9153,70 @@ mod tests {
             (last.beta_start, last.part_start, last.part_count),
             (MAX_SWEEPS as i32 - 1, 1, 1)
         );
+
+        // Synchronous execution keeps per-chunk timing vectors disabled and
+        // retains only one active handle while retiring earlier chunks; and
+        // after retiring a failed command buffer (as `sample_load_tuned` does),
+        // `commit_next` must refuse to submit any further chunk.
+        if crate::metal_device::MetalDevice::device_count() > 0 {
+            let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+            let g = ring();
+            let p = SampleParams {
+                num_reads: 32,
+                num_sweeps: 4,
+                sweeps_per_beta: 1,
+                ..Default::default()
+            };
+            let chunks = [(0, 1), (1, 1), (2, 1), (3, 1)];
+            let mut sync_batch = encode_batch_storage(
+                &dev,
+                &[(&g, &p)],
+                Kernel::Msa,
+                1,
+                Some(&chunks),
+                true,
+                Tuning::default(),
+                DenseMode::Auto,
+            )
+            .unwrap();
+            while sync_batch.commit_next(|| false) {
+                sync_batch.wait_until_completed();
+            }
+            assert!(
+                sync_batch.chunk_timings.is_none(),
+                "synchronous execution must not allocate per-chunk timing vectors"
+            );
+            assert_eq!(sync_batch.committed_chunks(), 4);
+            assert_eq!(sync_batch.chunk_count(), 4);
+            assert!(sync_batch.gpu_time_us() >= sync_batch.max_chunk_us());
+
+            let mut batch = encode_batch_storage(
+                &dev,
+                &[(&g, &p)],
+                Kernel::Msa,
+                1,
+                Some(&chunks),
+                true,
+                Tuning::default(),
+                DenseMode::Auto,
+            )
+            .unwrap();
+            assert_eq!(batch.chunk_count(), 4);
+            assert!(batch.chunk_timings.is_none());
+            assert!(batch.commit_next(|| false));
+            batch.wait_until_completed();
+            let _ = batch.retire_active();
+            batch.retired_failed = Some(metal::MTLCommandBufferStatus::Error);
+            assert!(
+                !batch.commit_next(|| false),
+                "commit_next must stop after a retired command buffer error"
+            );
+            assert_eq!(batch.committed_chunks(), 1);
+            assert_eq!(
+                batch.failed_status(),
+                Some(metal::MTLCommandBufferStatus::Error)
+            );
+        }
     }
 
     /// Chunk boundaries fall on rung boundaries, and every carry-over (the
