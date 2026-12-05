@@ -1099,7 +1099,7 @@ mod tests {
                 kernel,
                 settings: &child_settings,
                 metal_width: 2,
-                budget: crate::sampler::LadderBudget::for_device_index(0),
+                budget: crate::sampler::LadderBudget::host_fallback(),
             }
             .run(incoming, out, child_cancel, &metal, &ane);
             done_tx.send(()).unwrap();

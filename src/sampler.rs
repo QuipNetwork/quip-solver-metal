@@ -1955,19 +1955,30 @@ impl LadderBudget {
         }
     }
 
-    /// Ladder budget of the Metal device at `device_index`, or host fallback
-    /// limits when no Metal device exists at that index.
-    pub(crate) fn for_device_index(device_index: usize) -> Self {
-        let devices = metal::Device::all();
-        if let Some(device) = devices.get(device_index) {
-            Self::of_device(device)
-        } else {
-            let limits = host_device_limits();
-            Self {
-                staging_bytes: limits.usable_bytes(),
-                max_buffer_bytes: limits.max_buffer_bytes,
-            }
+    pub(crate) fn host_fallback() -> Self {
+        let limits = host_device_limits();
+        Self {
+            staging_bytes: limits.usable_bytes(),
+            max_buffer_bytes: limits.max_buffer_bytes,
         }
+    }
+
+    /// Ladder budget of the Metal device at `device_index`, or host fallback
+    /// limits when no Metal device exists at that index. Queries
+    /// `MTLCopyAllDevices()` at most once per process so routing never
+    /// contends on repeated device enumeration.
+    pub(crate) fn for_device_index(device_index: usize) -> Self {
+        static DEVICE_BUDGETS: std::sync::OnceLock<Vec<LadderBudget>> = std::sync::OnceLock::new();
+        let budgets = DEVICE_BUDGETS.get_or_init(|| {
+            metal::Device::all()
+                .iter()
+                .map(|device| Self::of_device(device))
+                .collect()
+        });
+        budgets
+            .get(device_index)
+            .copied()
+            .unwrap_or_else(Self::host_fallback)
     }
 }
 
