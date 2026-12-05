@@ -54,8 +54,7 @@ impl FlowDevice {
         } else {
             crate::metal_device::try_new_buffer_with_data(
                 &self.device,
-                data.as_ptr().cast(),
-                bytes as u64,
+                data,
                 MTLResourceOptions::StorageModeShared,
             )
         };

@@ -396,7 +396,7 @@ impl Sampler for AneSampler {
         graph: &IsingGraph,
         params: &SampleParams,
     ) -> Option<quip_solver_core::BetaLadder> {
-        Some(crate::msa::beta_ladder(graph, params))
+        crate::msa::beta_ladder(graph, params).ok()
     }
 
     fn sample(

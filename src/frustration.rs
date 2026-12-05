@@ -173,7 +173,12 @@ impl FrustrationBank {
                     .into(),
             ));
         }
-        let capacity = capacity.div_ceil(GROUP * WIDTH) * GROUP * WIDTH;
+        let capacity = capacity
+            .div_ceil(GROUP * WIDTH)
+            .checked_mul(GROUP * WIDTH)
+            .ok_or_else(|| {
+                crate::sampler::SampleError::TooLarge("frustration bank capacity overflows".into())
+            })?;
         // Shortest diagonals first, so neighbouring threads pair the same
         // number of paths.
         let mut order: Vec<&Vec<[u32; 2]>> = cycles.diagonals.iter().collect();
@@ -190,6 +195,19 @@ impl FrustrationBank {
             .map(|&[a, b, c]| [a as u16, b as u16, c as u16, 0])
             .collect();
         let groups = (capacity / GROUP) as u64;
+        let keys_bytes = (capacity as u64).checked_mul(32).ok_or_else(|| {
+            crate::sampler::SampleError::TooLarge("frustration keys buffer overflows".into())
+        })?;
+        let signs_bytes = groups
+            .checked_mul(num_edges as u64)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| {
+                crate::sampler::SampleError::TooLarge("frustration signs buffer overflows".into())
+            })?;
+        let counts_bytes = (capacity as u64).checked_mul(8).ok_or_else(|| {
+            crate::sampler::SampleError::TooLarge("frustration counts buffer overflows".into())
+        })?;
+        use crate::sampler::checked_buffer;
         Ok(Self {
             draw_pipeline: device
                 .pipeline(crate::metal_device::PipelineId::MsaFrustrationDraw)?
@@ -197,12 +215,12 @@ impl FrustrationBank {
             count_pipeline: device
                 .pipeline(crate::metal_device::PipelineId::MsaFrustrationCount)?
                 .clone(),
-            diagonal_starts: device.new_buffer_from_slice(&diagonal_starts),
-            paths: device.new_buffer_from_slice(&paths),
-            triangles: device.new_buffer_from_slice(&triangles),
-            keys: device.new_zeroed_buffer(capacity as u64 * 32),
-            signs: device.new_zeroed_buffer(groups * num_edges as u64 * 4),
-            counts: device.new_zeroed_buffer(capacity as u64 * 8),
+            diagonal_starts: checked_buffer(device.try_buffer_from_slice(&diagonal_starts))?,
+            paths: checked_buffer(device.try_buffer_from_slice(&paths))?,
+            triangles: checked_buffer(device.try_buffer_from_slice(&triangles))?,
+            keys: checked_buffer(device.try_zeroed_buffer(keys_bytes.max(4)))?,
+            signs: checked_buffer(device.try_zeroed_buffer(signs_bytes.max(4)))?,
+            counts: checked_buffer(device.try_zeroed_buffer(counts_bytes.max(4)))?,
             num_diagonals: cycles.diagonals.len() as u32,
             num_triangles: cycles.triangles.len() as u32,
             num_edges: num_edges as u32,
@@ -558,6 +576,19 @@ mod tests {
             let (t, q) = cycles.counts(&j);
             assert_eq!(*got, [t, q], "model {i}");
         }
+        // Oversized frustration buffers return the typed capacity error
+        // instead of wrapping a nil `MTLBuffer`.
+        let draw = crate::screen::Draw {
+            first_word: 4577,
+            allowed_j: vec![-1, 1],
+        };
+        let over_capacity = usize::try_from(device.device.max_buffer_length() / 32)
+            .unwrap_or(usize::MAX)
+            .saturating_add(GROUP * WIDTH);
+        assert!(matches!(
+            FrustrationBank::new(&device, &cycles, edges.len(), &draw, over_capacity),
+            Err(crate::sampler::SampleError::TooLarge(_))
+        ));
     }
 
     /// The prefilter keeps exactly the salts that pass stage F on the host,

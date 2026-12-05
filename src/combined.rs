@@ -179,7 +179,7 @@ impl Sampler for CombinedSampler {
                 .unwrap_or_else(|poison| poison.into_inner()),
         );
         if !eligible[0] && eligible[1] {
-            Some(quip_solver_ane::beta_ladder(graph, params))
+            quip_solver_ane::beta_ladder(graph, params).ok()
         } else {
             Some(crate::sampler::beta_ladder(graph, params))
         }

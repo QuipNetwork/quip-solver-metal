@@ -75,27 +75,20 @@ pub(crate) fn schedule(graph: &IsingGraph, params: &SampleParams) -> Result<Vec<
 
 /// The beta ladder ANE executes for `(graph, params)`. ANE keeps a final
 /// partial rung (`div_ceil`) instead of Metal's floor-based rung count.
-#[must_use]
-pub fn beta_ladder(graph: &IsingGraph, params: &SampleParams) -> quip_solver_core::BetaLadder {
-    let betas = match schedule(graph, params) {
-        Ok(rungs) => rungs.into_iter().map(|rung| rung.beta).collect(),
-        Err(_) => {
-            let sweeps_per = params.sweeps_per_beta.max(1);
-            let rung_count = if params.num_sweeps == 0 {
-                0
-            } else {
-                params.num_sweeps.div_ceil(sweeps_per)
-            };
-            let (hot, cold) = params
-                .beta_range
-                .unwrap_or_else(|| default_ising_beta_range(graph));
-            params.schedule.build(hot, cold, rung_count)
-        }
-    };
-    quip_solver_core::BetaLadder {
+/// Propagates `schedule()` validation errors so invalid sweep counts cannot
+/// trigger an unbounded allocation.
+pub fn beta_ladder(
+    graph: &IsingGraph,
+    params: &SampleParams,
+) -> Result<quip_solver_core::BetaLadder, quip_solver_core::SampleError> {
+    let rungs = schedule(graph, params).map_err(|err| match err {
+        AneError::Capacity(_) => quip_solver_core::SampleError::Capacity,
+        AneError::Runtime(detail) => quip_solver_core::SampleError::DeviceFault(detail),
+    })?;
+    Ok(quip_solver_core::BetaLadder {
         kind: params.schedule,
-        betas,
-    }
+        betas: rungs.into_iter().map(|rung| rung.beta).collect(),
+    })
 }
 
 pub(crate) fn initial_spins(nodes: usize, lanes: usize, seed: u64) -> Vec<i8> {
@@ -513,7 +506,20 @@ mod tests {
                 ..SampleParams::default()
             };
             assert!(schedule(&graph, &invalid).is_err());
+            assert!(matches!(
+                beta_ladder(&graph, &invalid),
+                Err(quip_solver_core::SampleError::Capacity)
+            ));
         }
+        let oversized = SampleParams {
+            num_sweeps: usize::MAX,
+            sweeps_per_beta: 1,
+            ..SampleParams::default()
+        };
+        assert!(matches!(
+            beta_ladder(&graph, &oversized),
+            Err(quip_solver_core::SampleError::Capacity)
+        ));
     }
 
     #[test]

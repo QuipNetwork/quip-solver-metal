@@ -788,12 +788,7 @@ impl MetalDevice {
         if byte_len == 0 {
             return self.try_zeroed_buffer(4);
         }
-        try_new_buffer_with_data(
-            &self.device,
-            data.as_ptr().cast(),
-            byte_len,
-            MTLResourceOptions::StorageModeShared,
-        )
+        try_new_buffer_with_data(&self.device, data, MTLResourceOptions::StorageModeShared)
     }
 }
 
@@ -820,26 +815,29 @@ pub(crate) fn try_new_buffer(
     (!raw.is_null()).then(|| unsafe { metal::Buffer::from_ptr(raw) })
 }
 
-/// Allocate an `MTLBuffer` initialized from `len` bytes at `data`, returning
-/// `None` when Metal returns `nil` instead of constructing a null
-/// `metal::Buffer` wrapper.
+/// Allocate an `MTLBuffer` initialized from `data`, returning `None` when
+/// `data` has zero byte length or Metal returns `nil` instead of constructing
+/// a null `metal::Buffer` wrapper.
 #[expect(
     unexpected_cfgs,
     reason = "objc 0.2 msg_send! expands to cfg(cargo-clippy) the compiler no longer recognizes"
 )]
-pub(crate) fn try_new_buffer_with_data(
+pub(crate) fn try_new_buffer_with_data<T: Copy>(
     device: &metal::DeviceRef,
-    data: *const std::ffi::c_void,
-    len: u64,
+    data: &[T],
     options: MTLResourceOptions,
 ) -> Option<metal::Buffer> {
+    let len = std::mem::size_of_val(data);
+    if len == 0 {
+        return None;
+    }
     use metal::foreign_types::ForeignType;
     use objc::{msg_send, sel, sel_impl};
-    // SAFETY: `newBufferWithBytes:length:options:` reads `len` bytes from
-    // `data` and returns a +1 `id<MTLBuffer>` or nil. Callers pass valid
-    // non-empty slice pointers with matching byte lengths.
+    // SAFETY: `data` is a valid non-empty slice of `Copy` elements with exact
+    // byte length `len`, and `newBufferWithBytes:length:options:` reads `len`
+    // bytes from `data.as_ptr()` and returns a +1 `id<MTLBuffer>` or nil.
     let raw: *mut metal::MTLBuffer = unsafe {
-        msg_send![device, newBufferWithBytes: data
+        msg_send![device, newBufferWithBytes: data.as_ptr().cast::<std::ffi::c_void>()
                                       length: len as metal::NSUInteger
                                      options: options.bits()]
     };
@@ -1216,6 +1214,19 @@ mod tests {
             crate::sampler::checked_buffer(dev.try_zeroed_buffer(over)),
             Err(crate::sampler::SampleError::TooLarge(_))
         ));
+        assert!(try_new_buffer_with_data::<u32>(
+            &dev.device,
+            &[],
+            MTLResourceOptions::StorageModeShared
+        )
+        .is_none());
+        let copied = try_new_buffer_with_data(
+            &dev.device,
+            &[1u32, 2, 3, 4],
+            MTLResourceOptions::StorageModeShared,
+        )
+        .expect("small slice copy succeeds");
+        assert_eq!(copied.length(), 16);
     }
 
     #[test]
