@@ -489,18 +489,24 @@ fn the_wrapper_returns_exact_energies_never_above_the_raw_best() {
     let spins: Vec<Vec<i8>> = direct.iter().map(|r| r.spins.clone()).collect();
     assert_eq!(spins, expected.reads);
 
-    // Adding a constant self-loop keeps descent active and shifts every energy
-    // by the loop constant.
-    let mut looped_edges = graph.edges.to_vec();
-    looped_edges.push((0, 0));
-    let mut looped_j = graph.j.to_vec();
-    looped_j.push(2.5);
-    let looped = IsingGraph::new(graph.h.clone(), looped_j, looped_edges);
-    let looped_direct = sampler.sample(&looped, &params).unwrap();
-    let looped_spins: Vec<Vec<i8>> = looped_direct.iter().map(|r| r.spins.clone()).collect();
-    assert_eq!(looped_spins, expected.reads);
-    for (got, base) in looped_direct.iter().zip(&direct) {
-        assert_eq!(got.energy_milli, base.energy_milli + 2_500);
+    // Adding a constant self-loop — exact-milli or off-grid finite — keeps
+    // descent active and shifts every energy by the consensus loop offset.
+    for (loop_j, expected_delta) in [(2.5, 2_500), (0.0004, 0), (0.0006, 1)] {
+        let mut looped_edges = graph.edges.to_vec();
+        looped_edges.push((0, 0));
+        let mut looped_j = graph.j.to_vec();
+        looped_j.push(loop_j);
+        let looped = IsingGraph::new(graph.h.clone(), looped_j, looped_edges);
+        let looped_direct = sampler.sample(&looped, &params).unwrap();
+        let looped_spins: Vec<Vec<i8>> = looped_direct.iter().map(|r| r.spins.clone()).collect();
+        assert_eq!(looped_spins, expected.reads, "loop_j={loop_j}");
+        for (got, base) in looped_direct.iter().zip(&direct) {
+            assert_eq!(
+                got.energy_milli,
+                base.energy_milli + expected_delta,
+                "loop_j={loop_j}"
+            );
+        }
     }
 
     // The stream path gives the same reads.

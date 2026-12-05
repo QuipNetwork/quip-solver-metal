@@ -196,13 +196,14 @@ fn finish(
         }
     };
     let offset = plan.loop_offset();
+    let add_offset = |base: i64| -> i64 {
+        let total = i128::from(base) + offset;
+        i64::try_from(total).unwrap_or(if total < 0 { i64::MIN } else { i64::MAX })
+    };
     let mut reads = Vec::with_capacity(out.reads.len());
     for spins in out.reads {
         let energy = energy_milli(&spins, &graph.h, &graph.j, &graph.edges);
-        let Some(expected) = plan.ising().energy(&spins).checked_add(offset) else {
-            skip("the descent energy plus self-loop offset overflows i64");
-            return Ok(raw);
-        };
+        let expected = add_offset(plan.ising().energy(&spins));
         if energy != expected {
             skip("the descent rescore differs from the exact energy");
             return Ok(raw);
@@ -214,10 +215,7 @@ fn finish(
     }
     let report = out.report;
     let best = reads.iter().map(|r| r.energy_milli).min();
-    let Some(report_final) = report.final_best.checked_add(offset) else {
-        skip("the descended best plus self-loop offset overflows i64");
-        return Ok(raw);
-    };
+    let report_final = add_offset(report.final_best);
     if best != Some(report_final) || report.final_best > report.raw_best {
         skip("the descended best is above the raw best or differs from the report");
         return Ok(raw);

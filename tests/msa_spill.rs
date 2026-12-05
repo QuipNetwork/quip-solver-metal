@@ -123,7 +123,9 @@ fn a_spilled_run_matches_an_all_threadgroup_run() {
             planning_rate: Some(ONE_CHUNK),
             ..Tuning::default()
         };
-        // K = nodes: every word in threadgroup memory.
+        // Reference run with default shared-spin cap (6,016 words): every word
+        // stays in threadgroup memory for the 5,000-node rows, while the
+        // 6,200-node row exceeds the cap and compares two spill configurations.
         let all = run(&dev, &graph, &p, whole);
         assert_eq!(all.plan.len(), 1, "{path:?} n={nodes} degree {degree}");
         assert_eq!(all.reads.len(), 64);

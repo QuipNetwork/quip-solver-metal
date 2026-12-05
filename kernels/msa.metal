@@ -167,9 +167,10 @@ inline uint sit_out_node(uint word_seed, int beta_idx, int sweep, int n) {
     return mulhi(splitmix32(z), uint(n));
 }
 
-// One geometric draw M with P(M >= m) = exp(-2 beta m), capped at `max_field`:
-// the threshold of one lane of the dense-matrix unit kernel
-// (`kernels/msa_dense.metal`), drawn from that lane's own hash.
+// One geometric draw M approximating P(M >= m) = exp(-2 beta m) from a 32-bit
+// uniform and single-precision `log`, capped at `max_field`: the threshold of
+// one lane of the dense-matrix unit kernel (`kernels/msa_dense.metal`), drawn
+// from that lane's own hash.
 inline int geometric_draw(uint u, float two_beta, int max_field) {
     if (two_beta <= 0.0f) {
         return max_field;

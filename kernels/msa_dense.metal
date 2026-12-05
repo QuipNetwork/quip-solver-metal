@@ -273,8 +273,9 @@ kernel void msa_matrix_anneal(
                     }
                     // Metropolis by threshold: flip where L <= (d + M) / 2,
                     // with an independent geometric draw per lane capped at
-                    // this node's bond count `d` so any degree up to 2^24 is
-                    // exact.
+                    // this node's bond count `d` so the degree cutoff holds
+                    // for any degree up to 2^24 (the 32-bit uniform and float
+                    // logarithm remain approximate).
                     int m = geometric_draw(lane_hash(draw, int(lane)), two_beta, d);
                     int limit = (d + m) >> 1;
                     accept = limit >= d || satisfied <= limit;
