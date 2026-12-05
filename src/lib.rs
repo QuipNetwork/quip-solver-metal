@@ -1447,10 +1447,21 @@ mod tests {
             assert_eq!(identity.max_edges as usize, edges, "{kernel:?}");
             assert_eq!(super::advertised_edges(kernel), edges, "{kernel:?}");
             assert!(session_admits(kernel, nodes, edges, limits), "{kernel:?}");
-            // The kernel arrays no longer bound the identity.
+            // The kernel arrays no longer bound the identity when memory
+            // allows. A smaller host (for example 16 GiB RAM with 16 GPU
+            // cores) can still stop at `SA_MAX_NODES` because global SA's
+            // whole-sweep window exceeds its memory budget, so check against
+            // roomy limits.
+            let roomy = crate::capacity::DeviceLimits {
+                memory_bytes: 1 << 40,
+                max_buffer_bytes: 1 << 40,
+            };
+            let roomy_identity =
+                super::identity(kernel, identity.adapt, identity.limits, &roomy, None).unwrap();
             assert!(
-                nodes > crate::sampler::kernel_max_nodes(kernel),
-                "{kernel:?}: {nodes}"
+                roomy_identity.max_nodes as usize > crate::sampler::kernel_max_nodes(kernel),
+                "{kernel:?}: {}",
+                roomy_identity.max_nodes
             );
             // `--max-nodes` lowers the node limit only.
             let capped =
