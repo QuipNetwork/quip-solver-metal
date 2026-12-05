@@ -45,6 +45,27 @@ pub(crate) struct CombinedSampler {
     leases_started: AtomicBool,
     /// The Metal stream's no-completion watchdog.
     stall: crate::streaming::StallPolicy,
+    /// Selected Metal device's ladder budget `(recommended_working_set, max_buffer_length)`,
+    /// shared between Float32 routing and upload.
+    ladder_budget: OnceLock<crate::sampler::LadderBudget>,
+    /// Resolved ladder from the most recent synchronous `sample()` call so
+    /// `Sampler::beta_ladder` reports the executed schedule without re-reading
+    /// live settings or rebuilding a ladder.
+    last_solve: Mutex<Option<crate::sampler::ExecutedSolve>>,
+}
+
+enum ResolvedSolve {
+    Metal(crate::sampler::ResolvedMetalSchedule),
+    Ane(quip_solver_core::BetaLadder),
+}
+
+impl ResolvedSolve {
+    fn into_ladder(self) -> quip_solver_core::BetaLadder {
+        match self {
+            Self::Metal(schedule) => schedule.ladder,
+            Self::Ane(ladder) => ladder,
+        }
+    }
 }
 
 impl CombinedSampler {
@@ -65,6 +86,58 @@ impl CombinedSampler {
             edge_facts: Mutex::new(EdgeFactsCache::default()),
             leases_started: AtomicBool::new(false),
             stall: crate::streaming::StallPolicy::default(),
+            ladder_budget: OnceLock::new(),
+            last_solve: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn ladder_budget(&self) -> crate::sampler::LadderBudget {
+        if let Some(Ok(metal)) = self.metal.get() {
+            return crate::sampler::LadderBudget::of_device(&metal.device.device);
+        }
+        *self
+            .ladder_budget
+            .get_or_init(|| crate::sampler::LadderBudget::for_device_index(self.device))
+    }
+
+    /// Resolve the executing engine and beta schedule once from the
+    /// loop-stripped physical graph and the selected device's ladder budget.
+    fn resolve_solve(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Result<ResolvedSolve, SampleError> {
+        let cfg = settings(&self.settings);
+        let budget = self.ladder_budget();
+        let physical = crate::sampler::physical_graph(graph);
+        let (eligible, metal_schedule) = {
+            let mut facts = self
+                .edge_facts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            resolve_eligibility(
+                self.kernel,
+                graph,
+                &physical,
+                params,
+                cfg,
+                budget,
+                &mut facts,
+            )
+        };
+        if eligible[0] {
+            let schedule = match metal_schedule {
+                Some(resolved) => resolved,
+                None => crate::sampler::resolve_metal_schedule(&physical, params, budget, false)
+                    .map_err(|e| e.to_sample_error())?,
+            };
+            Ok(ResolvedSolve::Metal(schedule))
+        } else if eligible[1] {
+            let ladder = quip_solver_ane::beta_ladder(&physical, params)?;
+            Ok(ResolvedSolve::Ane(ladder))
+        } else {
+            unavailable(self.kernel, cfg);
+            Err(configuration_error(self.kernel, cfg).unwrap_or(SampleError::Capacity))
         }
     }
 
@@ -167,22 +240,18 @@ impl Sampler for CombinedSampler {
         graph: &IsingGraph,
         params: &SampleParams,
     ) -> Option<quip_solver_core::BetaLadder> {
-        let cfg = settings(&self.settings);
-        let eligible = eligibility(
-            self.kernel,
-            graph,
-            params,
-            cfg,
-            &mut self
-                .edge_facts
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        );
-        if !eligible[0] && eligible[1] {
-            quip_solver_ane::beta_ladder(graph, params).ok()
-        } else {
-            Some(crate::sampler::beta_ladder(graph, params))
+        if let Some(executed) = self
+            .last_solve
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .filter(|last| last.matches(graph, params))
+        {
+            return Some(executed.ladder.clone());
         }
+        self.resolve_solve(graph, params)
+            .ok()
+            .map(ResolvedSolve::into_ladder)
     }
 
     fn sample_lease(
@@ -201,24 +270,43 @@ impl Sampler for CombinedSampler {
         graph: &IsingGraph,
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
-        let cfg = settings(&self.settings);
-        let eligible = eligibility(
-            self.kernel,
-            graph,
-            params,
-            cfg,
-            &mut self
-                .edge_facts
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        );
-        if eligible[0] {
-            self.metal()?.sample(graph, params)
-        } else if eligible[1] {
-            self.ane(&|| false)?.sample(graph, params)
-        } else {
-            unavailable(self.kernel, cfg);
-            Err(configuration_error(self.kernel, cfg).unwrap_or(SampleError::Capacity))
+        let resolved = match self.resolve_solve(graph, params) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                *self
+                    .last_solve
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = None;
+                return Err(err);
+            }
+        };
+        let (result, ladder) = match resolved {
+            ResolvedSolve::Metal(schedule) => {
+                let res = self
+                    .metal()
+                    .and_then(|metal| metal.sample_with_schedule(graph, params, &schedule));
+                (res, schedule.ladder)
+            }
+            ResolvedSolve::Ane(ladder) => {
+                let res = self
+                    .ane(&|| false)
+                    .and_then(|ane| ane.sample(graph, params));
+                (res, ladder)
+            }
+        };
+        let mut last = self
+            .last_solve
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match result {
+            Ok(reads) => {
+                *last = Some(crate::sampler::ExecutedSolve::new(graph, params, ladder));
+                Ok(reads)
+            }
+            Err(err) => {
+                *last = None;
+                Err(err)
+            }
         }
     }
 
@@ -232,6 +320,7 @@ impl Sampler for CombinedSampler {
             kernel: self.kernel,
             settings: &self.settings,
             metal_width: crate::streaming::declared_stream_width(self.kernel),
+            budget: self.ladder_budget(),
         }
         .run(jobs, out, cancel, &MetalEngine(self), &AneEngine(self));
     }
@@ -395,15 +484,20 @@ impl EdgeFactsCache {
 
 /// Linear input scan only. Dense ANE tile preparation belongs to its worker.
 /// Structural edge checks come from `edge_facts`; value checks run per job.
-fn eligibility(
+/// Returns `[metal_eligible, ane_eligible]` and, when Float32 eligibility
+/// resolved Metal's schedule against `budget`, carries that schedule so
+/// callers reuse it without rebuilding the ladder.
+fn resolve_eligibility(
     kernel: Kernel,
     graph: &IsingGraph,
+    physical: &IsingGraph,
     params: &SampleParams,
     cfg: Settings,
+    budget: crate::sampler::LadderBudget,
     edge_facts: &mut EdgeFactsCache,
-) -> [bool; 2] {
+) -> ([bool; 2], Option<crate::sampler::ResolvedMetalSchedule>) {
     if configuration_error(kernel, cfg).is_some() {
-        return [false, false];
+        return ([false, false], None);
     }
     let n = graph.h.len();
     // An MSA model past the unit kernel's nodes runs on the batch path's
@@ -417,34 +511,20 @@ fn eligibility(
         && n <= crate::capacity::MAX_NODES
         && graph.edges.len() <= crate::advertised_edges(kernel)
         && schedule.is_some();
+    let mut metal_schedule = None;
     metal &= crate::sampler::kernel_representation(graph, kernel).is_ok_and(|rep| {
         if !metal || rep != crate::representation::Representation::Float32 {
             return true;
         }
-        let Some(sched) = schedule else {
+        let Ok(resolved) = crate::sampler::resolve_metal_schedule(physical, params, budget, false)
+        else {
             return false;
         };
-        let limits = crate::sampler::host_device_limits();
-        if crate::capacity::check_ladders(
-            1,
-            sched.rungs,
-            false,
-            limits.usable_bytes(),
-            limits.max_buffer_bytes,
-        )
-        .is_err()
-        {
+        if crate::sampler::check_float_schedule(physical, &resolved.beta_f32).is_err() {
             return false;
         }
-        let physical = crate::sampler::physical_graph(graph);
-        let (beta, _) = crate::sampler::build_beta_schedule(
-            &physical,
-            params.num_sweeps,
-            sched.sweeps_per_beta,
-            params.beta_range,
-            params.schedule,
-        );
-        crate::sampler::check_float_schedule(&physical, &beta).is_ok()
+        metal_schedule = Some(resolved);
+        true
     });
     let mut ane = cfg.enable_ane
         && kernel == Kernel::Msa
@@ -455,7 +535,7 @@ fn eligibility(
         && params.num_sweeps <= 65_536
         && params.sweeps_per_beta > 0;
     if !metal && !ane {
-        return [false, false];
+        return ([false, false], None);
     }
     if let Some((hot, cold)) = params.beta_range {
         ane &= hot.is_finite() && cold.is_finite() && hot > 0.0 && cold >= hot;
@@ -465,7 +545,7 @@ fn eligibility(
         .iter()
         .all(|&value| value == -1.0 || value == 0.0 || value == 1.0);
     if kernel != Kernel::Msa {
-        return [metal, false];
+        return ([metal, false], metal.then_some(metal_schedule).flatten());
     }
     let facts = edge_facts.get(n, &graph.edges);
     // A model past the unit lane's degree or nodes runs on the batch path:
@@ -502,7 +582,28 @@ fn eligibility(
             }
         }
     }
-    [metal, ane]
+    ([metal, ane], metal.then_some(metal_schedule).flatten())
+}
+
+#[cfg(test)]
+fn eligibility(
+    kernel: Kernel,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    cfg: Settings,
+    edge_facts: &mut EdgeFactsCache,
+) -> [bool; 2] {
+    let physical = crate::sampler::physical_graph(graph);
+    resolve_eligibility(
+        kernel,
+        graph,
+        &physical,
+        params,
+        cfg,
+        crate::sampler::LadderBudget::for_device_index(0),
+        edge_facts,
+    )
+    .0
 }
 
 /// An MSA model past the unit kernel's threadgroup frame.
@@ -614,6 +715,7 @@ struct Router<'a> {
     kernel: Kernel,
     settings: &'a Mutex<Settings>,
     metal_width: usize,
+    budget: crate::sampler::LadderBudget,
 }
 
 impl Router<'_> {
@@ -753,11 +855,14 @@ impl Router<'_> {
                     let eligible = match queued.eligibility {
                         Some((previous, eligible)) if previous == cfg => eligible,
                         _ => {
-                            let eligible = eligibility(
+                            let physical = crate::sampler::physical_graph(&job.graph);
+                            let (eligible, _) = resolve_eligibility(
                                 self.kernel,
                                 &job.graph,
+                                &physical,
                                 &job.params,
                                 cfg,
+                                self.budget,
                                 &mut edge_facts,
                             );
                             queued.eligibility = Some((cfg, eligible));
@@ -994,6 +1099,7 @@ mod tests {
                 kernel,
                 settings: &child_settings,
                 metal_width: 2,
+                budget: crate::sampler::LadderBudget::for_device_index(0),
             }
             .run(incoming, out, child_cancel, &metal, &ane);
             done_tx.send(()).unwrap();
@@ -1652,6 +1758,66 @@ mod tests {
             eligibility(Kernel::Sa, &pm1, &params, cfg, &mut facts),
             [true, false]
         );
+
+        // Float32 routing and GPU upload apply the exact same selected-device
+        // ladder budget (recommended working set and max buffer length) before
+        // building any ladder.
+        let physical = crate::sampler::physical_graph(&off_step);
+        let exact_buf = params.num_sweeps * std::mem::size_of::<f32>();
+        let exact_staging =
+            crate::capacity::ladder_staging_bytes(1, params.num_sweeps, false).unwrap();
+        let under_buf = crate::sampler::LadderBudget {
+            staging_bytes: exact_staging,
+            max_buffer_bytes: exact_buf - 1,
+        };
+        let under_ws = crate::sampler::LadderBudget {
+            staging_bytes: exact_staging - 1,
+            max_buffer_bytes: exact_buf,
+        };
+        let exact_fit = crate::sampler::LadderBudget {
+            staging_bytes: exact_staging,
+            max_buffer_bytes: exact_buf,
+        };
+        for tight in [under_buf, under_ws] {
+            let (router_ok, sched) = resolve_eligibility(
+                Kernel::Msa,
+                &off_step,
+                &physical,
+                &params,
+                cfg,
+                tight,
+                &mut facts,
+            );
+            assert_eq!(router_ok, [false, false]);
+            assert!(sched.is_none());
+            assert!(
+                crate::sampler::resolve_metal_schedule(&physical, &params, tight, false).is_err(),
+                "upload ladder check must refuse the same budget as Float32 routing"
+            );
+        }
+        let (router_ok, sched) = resolve_eligibility(
+            Kernel::Msa,
+            &off_step,
+            &physical,
+            &params,
+            cfg,
+            exact_fit,
+            &mut facts,
+        );
+        assert_eq!(router_ok, [true, false]);
+        assert!(sched.is_some());
+        assert!(
+            crate::sampler::resolve_metal_schedule(&physical, &params, exact_fit, false).is_ok()
+        );
+        if crate::metal_device::MetalDevice::device_count() > 0 {
+            let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+            let sampler = CombinedSampler::new(Kernel::Msa, 0, 100, false);
+            assert_eq!(
+                sampler.ladder_budget(),
+                crate::sampler::LadderBudget::of_device(&dev.device),
+                "Float32 router and upload must share the selected device's working-set and max-buffer budget"
+            );
+        }
     }
 
     #[test]

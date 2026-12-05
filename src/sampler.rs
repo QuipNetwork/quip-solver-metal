@@ -1897,14 +1897,139 @@ pub(crate) fn build_beta_schedule(
     (sched, sweeps_per)
 }
 
-/// The beta ladder Metal runs for `(graph, params)`, in `f64` units resolved
-/// from the loop-stripped physical graph (matching [`build_beta_schedule`]
-/// before its `f32` narrowing for GPU upload).
-pub(crate) fn beta_ladder(
-    graph: &IsingGraph,
+/// Ladder staging budget `(recommended_working_set, max_buffer_length)` of a
+/// Metal device. Both Float32 routing (`combined`) and GPU upload (`sampler`)
+/// apply this exact budget to `capacity::check_ladders` before building any
+/// ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LadderBudget {
+    pub(crate) staging_bytes: usize,
+    pub(crate) max_buffer_bytes: usize,
+}
+
+impl LadderBudget {
+    pub(crate) fn of_device(device: &metal::DeviceRef) -> Self {
+        Self {
+            staging_bytes: usize::try_from(device.recommended_max_working_set_size())
+                .unwrap_or(usize::MAX),
+            max_buffer_bytes: usize::try_from(device.max_buffer_length()).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// Ladder budget of the Metal device at `device_index`, or host fallback
+    /// limits when no Metal device exists at that index.
+    pub(crate) fn for_device_index(device_index: usize) -> Self {
+        let devices = metal::Device::all();
+        if let Some(device) = devices.get(device_index) {
+            Self::of_device(device)
+        } else {
+            let limits = host_device_limits();
+            Self {
+                staging_bytes: limits.usable_bytes(),
+                max_buffer_bytes: limits.max_buffer_bytes,
+            }
+        }
+    }
+}
+
+/// A Metal beta schedule resolved once from the loop-stripped physical graph.
+/// Carries the exact `f64` reported ladder and the `f32` narrowed schedule
+/// used by Float32 eligibility and GPU upload so no step rebuilds a ladder.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedMetalSchedule {
+    pub(crate) ladder: quip_solver_core::BetaLadder,
+    pub(crate) beta_f32: Vec<f32>,
+}
+
+/// Resolve a Metal schedule once from a loop-stripped `physical` graph after
+/// checking `budget` so no ladder is allocated for an over-budget request.
+pub(crate) fn resolve_metal_schedule(
+    physical: &IsingGraph,
     params: &SampleParams,
-) -> quip_solver_core::BetaLadder {
-    quip_solver_core::BetaLadder::from_params(&physical_graph(graph), params)
+    budget: LadderBudget,
+    accept_table: bool,
+) -> Result<ResolvedMetalSchedule, SampleError> {
+    let dims = schedule_dims(params)?;
+    crate::capacity::check_ladders(
+        1,
+        dims.rungs,
+        accept_table,
+        budget.staging_bytes,
+        budget.max_buffer_bytes,
+    )
+    .map_err(|e| SampleError::TooLarge(format!("1 ladders of {} rungs: {e}", dims.rungs)))?;
+    let (hot, cold) = params
+        .beta_range
+        .unwrap_or_else(|| default_ising_beta_range(physical));
+    let betas = params.schedule.build(hot, cold, dims.rungs);
+    let beta_f32: Vec<f32> = betas.iter().map(|&b| b as f32).collect();
+    Ok(ResolvedMetalSchedule {
+        ladder: quip_solver_core::BetaLadder {
+            kind: params.schedule,
+            betas,
+        },
+        beta_f32,
+    })
+}
+
+/// Resolved ladder of a completed synchronous solve, keyed by the exact
+/// `(graph, params)` that ran so `Sampler::beta_ladder` reports the executed
+/// ladder without re-reading live settings or rebuilding it.
+#[derive(Clone, Debug)]
+pub(crate) struct ExecutedSolve {
+    h_bits: Vec<u64>,
+    j_bits: Vec<u64>,
+    edges: Vec<(usize, usize)>,
+    num_reads: usize,
+    num_sweeps: usize,
+    sweeps_per_beta: usize,
+    beta_range_bits: Option<(u64, u64)>,
+    schedule: BetaSchedule,
+    seed: u64,
+    pub(crate) ladder: quip_solver_core::BetaLadder,
+}
+
+impl ExecutedSolve {
+    pub(crate) fn new(
+        graph: &IsingGraph,
+        params: &SampleParams,
+        ladder: quip_solver_core::BetaLadder,
+    ) -> Self {
+        Self {
+            h_bits: graph.h.iter().map(|v| v.to_bits()).collect(),
+            j_bits: graph.j.iter().map(|v| v.to_bits()).collect(),
+            edges: graph.edges.to_vec(),
+            num_reads: params.num_reads,
+            num_sweeps: params.num_sweeps,
+            sweeps_per_beta: params.sweeps_per_beta,
+            beta_range_bits: params.beta_range.map(|(a, b)| (a.to_bits(), b.to_bits())),
+            schedule: params.schedule,
+            seed: params.seed,
+            ladder,
+        }
+    }
+
+    pub(crate) fn matches(&self, graph: &IsingGraph, params: &SampleParams) -> bool {
+        self.num_reads == params.num_reads
+            && self.num_sweeps == params.num_sweeps
+            && self.sweeps_per_beta == params.sweeps_per_beta
+            && self.beta_range_bits == params.beta_range.map(|(a, b)| (a.to_bits(), b.to_bits()))
+            && self.schedule == params.schedule
+            && self.seed == params.seed
+            && self.edges.as_slice() == graph.edges.as_ref()
+            && self.h_bits.len() == graph.h.len()
+            && self.j_bits.len() == graph.j.len()
+            && self
+                .h_bits
+                .iter()
+                .zip(graph.h.iter())
+                .all(|(&a, &b)| a == b.to_bits())
+            && self
+                .j_bits
+                .iter()
+                .zip(graph.j.iter())
+                .all(|(&a, &b)| a == b.to_bits())
+    }
 }
 
 /// The kernels' `uint` seed argument, mixed from all 64 bits of a host seed.
@@ -4030,6 +4155,34 @@ fn encode_batch_storage(
     tuning: Tuning,
     dense: DenseMode,
 ) -> Result<EncodedBatch, SampleError> {
+    encode_batch_storage_with_beta(
+        device,
+        problems,
+        kernel,
+        in_flight,
+        plan_override,
+        wide_i8,
+        tuning,
+        dense,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encode_batch_storage plus an optional pre-resolved single-job beta schedule"
+)]
+fn encode_batch_storage_with_beta(
+    device: &crate::metal_device::MetalDevice,
+    problems: &[(&IsingGraph, &SampleParams)],
+    kernel: Kernel,
+    in_flight: usize,
+    plan_override: Option<&[(i32, i32)]>,
+    wide_i8: bool,
+    tuning: Tuning,
+    dense: DenseMode,
+    resolved_beta: Option<&[f32]>,
+) -> Result<EncodedBatch, SampleError> {
     let Some(&(_, params)) = problems.first() else {
         return Err(SampleError::Driver(
             "encode_batch needs at least one graph".into(),
@@ -4147,9 +4300,7 @@ fn encode_batch_storage(
     // `r` is entry `p * rungs + r` of the beta buffer and of the wide rungs.
     let sweeps_per = schedule.sweeps_per_beta;
     let rungs = schedule.rungs;
-    let staging_budget =
-        usize::try_from(device.device.recommended_max_working_set_size()).unwrap_or(usize::MAX);
-    let max_buffer = usize::try_from(device.device.max_buffer_length()).unwrap_or(usize::MAX);
+    let budget = LadderBudget::of_device(&device.device);
     // The admission chose the lane of a sparse weighted multi-spin batch and
     // priced it. A matrix batch stays on the integer table.
     let weighted_f32 = weighted_lane == MsaLane::F32;
@@ -4159,24 +4310,34 @@ fn encode_batch_storage(
         num_problems,
         rungs,
         accept_table,
-        staging_budget,
-        max_buffer,
+        budget.staging_bytes,
+        budget.max_buffer_bytes,
     )
     .map_err(|e| SampleError::TooLarge(format!("{num_problems} ladders of {rungs} rungs: {e}")))?;
-    let mut beta = Vec::with_capacity(num_problems * rungs);
-    for (graph, &(_, own)) in graphs.iter().zip(problems) {
-        let (ladder, _) = build_beta_schedule(
-            graph,
-            params.num_sweeps,
-            sweeps_per,
-            own.beta_range,
-            own.schedule,
-        );
+    let mut beta = if let Some(pre) = resolved_beta {
+        debug_assert_eq!(num_problems, 1);
+        debug_assert_eq!(pre.len(), rungs);
         if float {
-            check_float_schedule(graph, &ladder)?;
+            check_float_schedule(graphs[0], pre)?;
         }
-        beta.extend(ladder);
-    }
+        pre.to_vec()
+    } else {
+        let mut beta = Vec::with_capacity(num_problems * rungs);
+        for (graph, &(_, own)) in graphs.iter().zip(problems) {
+            let (ladder, _) = build_beta_schedule(
+                graph,
+                params.num_sweeps,
+                sweeps_per,
+                own.beta_range,
+                own.schedule,
+            );
+            if float {
+                check_float_schedule(graph, &ladder)?;
+            }
+            beta.extend(ladder);
+        }
+        beta
+    };
     // Every batch kernel maps a zero seed to 1 itself.
     let seeds: Vec<u32> = problems.iter().map(|(_, p)| kernel_seed(p.seed)).collect();
     let num_betas = i32::try_from(rungs)
@@ -4997,6 +5158,28 @@ pub fn sample_ising(
     sample_planned(device, graph, params, kernel, None, true)
 }
 
+/// [`sample_ising`] carrying a pre-resolved schedule so upload reuses the
+/// exact `f32` ladder resolved before sampling without rebuilding it.
+pub(crate) fn sample_ising_with_schedule(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    resolved: &ResolvedMetalSchedule,
+) -> Result<Vec<SamplerResult>, SampleError> {
+    run_planned_with_beta(
+        device,
+        graph,
+        params,
+        kernel,
+        None,
+        true,
+        Tuning::default(),
+        Some(&resolved.beta_f32),
+    )
+    .map(|run| run.reads)
+}
+
 /// The reads of [`sample_ising_tuned`] and how its anneal was split.
 #[doc(hidden)]
 #[derive(Debug)]
@@ -5241,6 +5424,23 @@ fn run_planned(
     wide_i8: bool,
     tuning: Tuning,
 ) -> Result<TunedRun, SampleError> {
+    run_planned_with_beta(device, graph, params, kernel, plan, wide_i8, tuning, None)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run_planned plus an optional pre-resolved beta schedule"
+)]
+fn run_planned_with_beta(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    plan: Option<&[(i32, i32)]>,
+    wide_i8: bool,
+    tuning: Tuning,
+    resolved_beta: Option<&[f32]>,
+) -> Result<TunedRun, SampleError> {
     check_job_limits(params, kernel)?;
     if graph.num_nodes() == 0 {
         let reads = params.num_reads.max(1);
@@ -5261,7 +5461,7 @@ fn run_planned(
         });
     }
 
-    let mut batch = encode_batch_storage(
+    let mut batch = encode_batch_storage_with_beta(
         device,
         &[(graph, params)],
         kernel,
@@ -5270,6 +5470,7 @@ fn run_planned(
         wide_i8,
         tuning,
         DenseMode::Auto,
+        resolved_beta,
     )?;
     batch.enable_chunk_timings();
     while batch.commit_next(|| false) {

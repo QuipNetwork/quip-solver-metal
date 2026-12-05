@@ -522,6 +522,10 @@ pub struct MetalSampler {
     /// The no-completion watchdog of the batched stream and the MSA
     /// fallback batches.
     stall: streaming::StallPolicy,
+    /// Resolved ladder from the most recent synchronous `sample()` call so
+    /// `Sampler::beta_ladder` reports the exact schedule that ran without
+    /// rebuilding it.
+    last_solve: std::sync::Mutex<Option<sampler::ExecutedSolve>>,
 }
 
 /// Stores a value into a flag when dropped, on every exit path.
@@ -602,6 +606,47 @@ impl MetalSampler {
             lease_round: std::sync::atomic::AtomicU64::new(0),
             prefilter: std::sync::Mutex::new(None),
             stall: streaming::StallPolicy::default(),
+            last_solve: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Run one synchronous solve with a schedule already resolved from the
+    /// loop-stripped physical graph, caching its ladder for reporting.
+    pub(crate) fn sample_with_schedule(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+        resolved: &sampler::ResolvedMetalSchedule,
+    ) -> Result<Vec<SamplerResult>, quip_solver_core::SampleError> {
+        let result =
+            sampler::sample_ising_with_schedule(&self.device, graph, params, self.kernel, resolved)
+                .map_err(|e| {
+                    // `kind` carries the local `sampler::SampleError` variant (Debug),
+                    // so a kernel compile failure and a device reset stay
+                    // distinguishable in the log even though both map to
+                    // `DeviceFault` below — see `sampler::SampleError::to_sample_error`.
+                    // A capacity refusal is the one case that maps elsewhere
+                    // (`Capacity`).
+                    tracing::error!(error = %e, kind = ?e, "metal sample failed");
+                    e.to_sample_error()
+                });
+        let mut last = self
+            .last_solve
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match result {
+            Ok(reads) => {
+                *last = Some(sampler::ExecutedSolve::new(
+                    graph,
+                    params,
+                    resolved.ladder.clone(),
+                ));
+                Ok(reads)
+            }
+            Err(err) => {
+                *last = None;
+                Err(err)
+            }
         }
     }
 
@@ -829,7 +874,20 @@ impl quip_solver_core::Sampler for MetalSampler {
         graph: &IsingGraph,
         params: &SampleParams,
     ) -> Option<quip_solver_core::BetaLadder> {
-        Some(sampler::beta_ladder(graph, params))
+        if let Some(executed) = self
+            .last_solve
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .filter(|last| last.matches(graph, params))
+        {
+            return Some(executed.ladder.clone());
+        }
+        let physical = sampler::physical_graph(graph);
+        let budget = sampler::LadderBudget::of_device(&self.device.device);
+        sampler::resolve_metal_schedule(&physical, params, budget, false)
+            .ok()
+            .map(|resolved| resolved.ladder)
     }
 
     fn sample_lease(
@@ -980,16 +1038,18 @@ impl quip_solver_core::Sampler for MetalSampler {
         graph: &IsingGraph,
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, quip_solver_core::SampleError> {
-        sample_ising(&self.device, graph, params, self.kernel).map_err(|e| {
-            // `kind` carries the local `sampler::SampleError` variant (Debug),
-            // so a kernel compile failure and a device reset stay
-            // distinguishable in the log even though both map to
-            // `DeviceFault` below — see `sampler::SampleError::to_sample_error`.
-            // A capacity refusal is the one case that maps elsewhere
-            // (`Capacity`).
-            tracing::error!(error = %e, kind = ?e, "metal sample failed");
-            e.to_sample_error()
-        })
+        let physical = sampler::physical_graph(graph);
+        let budget = sampler::LadderBudget::of_device(&self.device.device);
+        let resolved =
+            sampler::resolve_metal_schedule(&physical, params, budget, false).map_err(|e| {
+                *self
+                    .last_solve
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = None;
+                tracing::error!(error = %e, kind = ?e, "metal schedule resolution failed");
+                e.to_sample_error()
+            })?;
+        self.sample_with_schedule(graph, params, &resolved)
     }
 
     fn sample_stream(
@@ -1895,5 +1955,20 @@ mod tests {
             ane_only.beta_ladder(&graph, &partial).unwrap().betas.len(),
             3
         );
+
+        // A solve resolves the engine and schedule once before sampling, and
+        // reporting returns that executed ladder even if live settings change
+        // between `sample` and `beta_ladder`.
+        if crate::metal_device::MetalDevice::device_count() > 0 {
+            let live = crate::combined::CombinedSampler::new(Kernel::Msa, 0, 100, false);
+            let _ = live.sample(&graph, &partial).unwrap();
+            live.apply_config("enable_metal = false\nenable_ane = true\n");
+            let reported = live.beta_ladder(&graph, &partial).unwrap();
+            assert_eq!(
+                reported.betas.len(),
+                2,
+                "beta_ladder must report the 2-rung Metal schedule that executed, not the new live ANE setting"
+            );
+        }
     }
 }
