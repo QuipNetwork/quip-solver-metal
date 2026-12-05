@@ -1806,9 +1806,7 @@ mod tests {
         );
         assert_eq!(router_ok, [true, false]);
         assert!(sched.is_some());
-        assert!(
-            crate::sampler::resolve_metal_schedule(&physical, &params, exact_fit, false).is_ok()
-        );
+        crate::sampler::resolve_metal_schedule(&physical, &params, exact_fit, false).unwrap();
         if crate::metal_device::MetalDevice::device_count() > 0 {
             let dev = crate::metal_device::MetalDevice::open(0).unwrap();
             let sampler = CombinedSampler::new(Kernel::Msa, 0, 100, false);

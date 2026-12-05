@@ -5299,7 +5299,10 @@ pub(crate) fn preflight_single(
         params,
         kernel,
         &device_limits(&device.device),
-        I8Storage::ALL,
+        I8Storage {
+            csr: true,
+            dense: true,
+        },
         tuning.node_cap,
         dense,
         1,
