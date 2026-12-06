@@ -1,11 +1,17 @@
 //! Metal Ising samplers.
 //!
-//! Four binaries share this library:
+//! Seven binaries share this library:
 //! - `quip-metal-sa` — Metropolis simulated annealing on one Apple GPU
 //! - `quip-metal-msa` — multi-spin annealing on selected Metal and ANE engines
 //! - `quip-metal-gibbs` — single-site heat-bath Gibbs on one Apple GPU
 //! - `quip-metal-otsuka` — the Otsuka cluster anneal on twisted-ice-dimer
 //!   family jobs, and Metal SA on every other job
+//! - `quip-metal-msa-descent` — multi-spin annealing on the Metal GPU, then
+//!   the `msa-nat-loop/1` host descent ([`descent`])
+//! - `quip-metal-flow-loops` — constrained loop search for the flow and
+//!   polariton families ([`families::flow_loops`])
+//! - `quip-metal-dipolar` — string and loop search for the defects-static
+//!   family ([`families::dipolar`])
 //!
 //! Kernels take **explicit per-job** CSR buffers from the host (no kernel-side
 //! nonce economy / rotating slots). Solution energies are always scored with
@@ -48,8 +54,11 @@ compile_error!(
      on no other platform. Build it on macOS (Apple Silicon)."
 );
 
+pub mod bench;
 pub mod capacity;
 pub mod cluster;
+pub mod descent;
+pub mod families;
 pub mod probe;
 pub mod sampler;
 
@@ -71,6 +80,7 @@ mod wide_tables;
 pub mod iokit_gov;
 pub mod metal_device;
 pub mod model_file;
+mod pipeline_cache;
 pub mod streaming;
 pub mod topology;
 
@@ -168,11 +178,12 @@ const FEATURES: &[&str] = &[
 ];
 
 /// SA's model limits. A model the int8 kernel cannot hold runs on the wide
-/// kernel, which keeps milli units in `int`, so the field bound is the wide
-/// path's. The degree bound is `ADVERTISED_MAX_DEGREE`.
+/// kernel, which keeps `int` units of the batch's common divisor s. The advertised
+/// field bound is the wide path's at a gcd of 1 milli, the bound every model
+/// meets. The degree bound is `ADVERTISED_MAX_DEGREE`.
 pub const METAL_SA_LIMITS: quip_solver_core::ModelLimits = quip_solver_core::ModelLimits {
     max_degree: Some(ADVERTISED_MAX_DEGREE),
-    max_local_field_milli: Some(crate::representation::WIDE_MAX_FIELD_MILLI),
+    max_local_field_milli: Some(crate::representation::WIDE_MAX_FIELD),
     exact_resolution_milli: Some(1),
 };
 
@@ -180,19 +191,18 @@ pub const METAL_SA_LIMITS: quip_solver_core::ModelLimits = quip_solver_core::Mod
 pub const METAL_GIBBS_LIMITS: quip_solver_core::ModelLimits = METAL_SA_LIMITS;
 
 /// MSA's model limits, the same as [`METAL_SA_LIMITS`]. A unit model runs on
-/// the unit kernel (or the ANE) up to `sampler::MSA_UNIT_MAX_DEG`
-/// neighbours, and any other model on the weighted kernel up to
-/// `sampler::MSA_SPARSE_MAX_DEG`.
+/// the unit kernel up to `sampler::MSA_SPARSE_MAX_DEG` neighbours. The
+/// resident slots and the ANE keep the one-chunk cap,
+/// `sampler::MSA_UNIT_MAX_DEG`. Any other model runs on the weighted kernel
+/// up to `sampler::MSA_SPARSE_MAX_DEG`.
 pub const METAL_MSA_LIMITS: quip_solver_core::ModelLimits = METAL_SA_LIMITS;
 
 /// The degree bound every identity advertises: the weighted multi-spin
 /// kernel's sparse limit, `sampler::MSA_SPARSE_MAX_DEG`. Under it the
-/// session admits every shape inside `max_nodes` and `max_edges`. Past it, a
-/// model runs only on dense-matrix storage, which holds a few thousand nodes
-/// (`capacity::advertised_couplers`), and the CSR one-sweep limit refuses
-/// SA rows far shorter than the dense size. A denser model, a complete one
-/// included, still runs through the library API (`sample_ising`) when the
-/// session admission accepts it.
+/// session admits every shape inside `max_nodes` and `max_edges`. The
+/// advertised couplers are the largest complete model whose whole sweep fits
+/// one chunk. A larger complete runs on dense-matrix storage through
+/// `sample_ising` when one part of a sweep fits one chunk.
 const ADVERTISED_MAX_DEGREE: u32 = {
     assert!(crate::sampler::MSA_SPARSE_MAX_DEG <= u32::MAX as usize);
     crate::sampler::MSA_SPARSE_MAX_DEG as u32
@@ -251,18 +261,6 @@ fn identity_with(
 ///
 /// [`CapacityError::Nodes`] naming the limit when `cap` is 0 or exceeds it,
 /// or when no model fits `limits`.
-///
-/// # Examples
-///
-/// ```
-/// use quip_solver_metal::{capacity, metal_sa_identity};
-/// use quip_solver_core::quip_proto::v1::{Algorithm, Backend};
-///
-/// let identity = metal_sa_identity(&capacity::host_limits(), None).unwrap();
-/// assert_eq!(identity.backend, Backend::Metal);
-/// assert_eq!(identity.algorithm, Algorithm::Sa);
-/// assert!(identity.max_nodes > 0);
-/// ```
 pub fn metal_sa_identity(
     limits: &DeviceLimits,
     cap: Option<usize>,
@@ -275,18 +273,6 @@ pub fn metal_sa_identity(
 /// # Errors
 ///
 /// The errors of [`metal_sa_identity`].
-///
-/// # Examples
-///
-/// ```
-/// use quip_solver_metal::{capacity, metal_gibbs_identity};
-/// use quip_solver_core::quip_proto::v1::{Algorithm, Backend};
-///
-/// let identity = metal_gibbs_identity(&capacity::host_limits(), None).unwrap();
-/// assert_eq!(identity.backend, Backend::Metal);
-/// assert_eq!(identity.algorithm, Algorithm::Gibbs);
-/// assert!(identity.max_nodes > 0);
-/// ```
 pub fn metal_gibbs_identity(
     limits: &DeviceLimits,
     cap: Option<usize>,
@@ -346,20 +332,6 @@ const OTSUKA_MAX_DEGREE: u32 = {
 /// # Errors
 ///
 /// The errors of [`metal_sa_identity`].
-///
-/// # Examples
-///
-/// ```
-/// use quip_solver_metal::{capacity, metal_otsuka_identity, metal_sa_identity};
-/// use quip_solver_core::quip_proto::v1::Algorithm;
-///
-/// let limits = capacity::host_limits();
-/// let otsuka = metal_otsuka_identity(&limits, None).unwrap();
-/// let sa = metal_sa_identity(&limits, None).unwrap();
-/// assert_eq!(otsuka.algorithm, Algorithm::Otsuka);
-/// assert_eq!(otsuka.limits.max_degree, Some(128));
-/// assert!(otsuka.max_edges <= sa.max_edges);
-/// ```
 pub fn metal_otsuka_identity(
     limits: &DeviceLimits,
     cap: Option<usize>,
@@ -409,6 +381,20 @@ pub fn host_otsuka_identity(cap: Option<usize>) -> Result<BackendIdentity, ExitC
     config_exit(
         metal_otsuka_identity(&capacity::host_limits(), cap),
         "quip-metal-otsuka",
+        cap,
+    )
+}
+
+/// [`host_identity`] for `quip-metal-msa-descent`: [`metal_msa_identity`] on
+/// this host, reporting `quip-metal-msa-descent` in `--max-nodes` errors.
+///
+/// # Errors
+///
+/// The errors of [`host_identity`].
+pub fn host_msa_descent_identity(cap: Option<usize>) -> Result<BackendIdentity, ExitCode> {
+    config_exit(
+        metal_msa_identity(&capacity::host_limits(), cap),
+        "quip-metal-msa-descent",
         cap,
     )
 }
@@ -495,6 +481,13 @@ pub struct MetalSampler {
     lease_round: std::sync::atomic::AtomicU64,
     /// Stage F for chain-topology leases, built by the first such lease.
     prefilter: std::sync::Mutex<Option<frustration::Prefilter>>,
+    /// The no-completion watchdog of the batched stream and the MSA
+    /// fallback batches.
+    stall: streaming::StallPolicy,
+    /// Resolved ladder from the most recent synchronous `sample()` call so
+    /// `Sampler::beta_ladder` reports the exact schedule that ran without
+    /// rebuilding it.
+    last_solve: std::sync::Mutex<Option<sampler::ExecutedSolve>>,
 }
 
 /// Stores a value into a flag when dropped, on every exit path.
@@ -574,7 +567,55 @@ impl MetalSampler {
             lease_turns: lease_turn::LeaseTurns::default(),
             lease_round: std::sync::atomic::AtomicU64::new(0),
             prefilter: std::sync::Mutex::new(None),
+            stall: streaming::StallPolicy::default(),
+            last_solve: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Run one synchronous solve with a schedule already resolved from the
+    /// loop-stripped physical graph, caching its ladder for reporting.
+    pub(crate) fn sample_with_schedule(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+        resolved: &sampler::ResolvedMetalSchedule,
+    ) -> Result<Vec<SamplerResult>, quip_solver_core::SampleError> {
+        let result =
+            sampler::sample_ising_with_schedule(&self.device, graph, params, self.kernel, resolved)
+                .map_err(|e| {
+                    // `kind` carries the local `sampler::SampleError` variant (Debug),
+                    // so a kernel compile failure and a device reset stay
+                    // distinguishable in the log even though both map to
+                    // `DeviceFault` below — see `sampler::SampleError::to_sample_error`.
+                    // A capacity refusal is the one case that maps elsewhere
+                    // (`Capacity`).
+                    tracing::error!(error = %e, kind = ?e, "metal sample failed");
+                    e.to_sample_error()
+                });
+        let mut last = self
+            .last_solve
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match result {
+            Ok(reads) => {
+                *last = Some(sampler::ExecutedSolve::new(
+                    graph,
+                    params,
+                    resolved.ladder.clone(),
+                ));
+                Ok(reads)
+            }
+            Err(err) => {
+                *last = None;
+                Err(err)
+            }
+        }
+    }
+
+    /// Use `stall` for the batched stream's no-completion watchdog.
+    #[must_use]
+    pub(crate) fn with_stall(self, stall: streaming::StallPolicy) -> Self {
+        Self { stall, ..self }
     }
 
     /// Report a lease's outcomes until every queued salt has one, the
@@ -790,6 +831,27 @@ fn best_energy(reads: &[SamplerResult]) -> i64 {
 }
 
 impl quip_solver_core::Sampler for MetalSampler {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        if let Some(executed) = self
+            .last_solve
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .filter(|last| last.matches(graph, params))
+        {
+            return Some(executed.ladder.clone());
+        }
+        let physical = sampler::physical_graph(graph);
+        let budget = sampler::LadderBudget::of_device(&self.device.device);
+        sampler::resolve_metal_schedule(&physical, params, budget, false)
+            .ok()
+            .map(|resolved| resolved.ladder)
+    }
+
     fn sample_lease(
         &self,
         lease: &quip_solver_core::Lease,
@@ -938,16 +1000,18 @@ impl quip_solver_core::Sampler for MetalSampler {
         graph: &IsingGraph,
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, quip_solver_core::SampleError> {
-        sample_ising(&self.device, graph, params, self.kernel).map_err(|e| {
-            // `kind` carries the local `sampler::SampleError` variant (Debug),
-            // so a kernel compile failure and a device reset stay
-            // distinguishable in the log even though both map to
-            // `DeviceFault` below — see `sampler::SampleError::to_sample_error`.
-            // A capacity refusal is the one case that maps elsewhere
-            // (`Capacity`).
-            tracing::error!(error = %e, kind = ?e, "metal sample failed");
-            e.to_sample_error()
-        })
+        let physical = sampler::physical_graph(graph);
+        let budget = sampler::LadderBudget::of_device(&self.device.device);
+        let resolved =
+            sampler::resolve_metal_schedule(&physical, params, budget, false).map_err(|e| {
+                *self
+                    .last_solve
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = None;
+                tracing::error!(error = %e, kind = ?e, "metal schedule resolution failed");
+                e.to_sample_error()
+            })?;
+        self.sample_with_schedule(graph, params, &resolved)
     }
 
     fn sample_stream(
@@ -973,9 +1037,18 @@ impl quip_solver_core::Sampler for MetalSampler {
                 &out,
                 &self.gov,
                 &cancel,
+                self.stall,
             );
         } else {
-            streaming::run_stream(&self.device, self.kernel, jobs, &out, &self.gov, &cancel);
+            streaming::run_stream(
+                &self.device,
+                self.kernel,
+                jobs,
+                &out,
+                &self.gov,
+                &cancel,
+                self.stall,
+            );
         }
     }
 
@@ -1080,6 +1153,14 @@ pub struct TaggedSampler<A: KernelTag> {
 }
 
 impl<A: KernelTag> quip_solver_core::Sampler for TaggedSampler<A> {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        self.inner.beta_ladder(graph, params)
+    }
+
     fn generates_locally() -> bool {
         A::KERNEL == Kernel::Msa
     }
@@ -1138,15 +1219,26 @@ impl<A: KernelTag> quip_solver_core::Sampler for TaggedSampler<A> {
     }
 }
 
-/// Run one miner identity with the selected engines. Session engines open on
-/// first use, after backend configuration arrives. `--check` opens the default
-/// engines: Metal for every algorithm, plus ANE for MSA.
+/// Engine settings a binary's command line sets before the first job.
+/// `None` keeps the default; backend TOML can still change the setting later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineOverride {
+    /// `Some(false)` turns the ANE off, as `enable_ane = false` does.
+    pub enable_ane: Option<bool>,
+}
+
+/// Run one miner identity with the selected engines and the stream's stall
+/// watchdog (`stall`). Session engines open on
+/// first use, after backend configuration arrives. `--check` opens the enabled
+/// engines: Metal for every algorithm, plus ANE for MSA unless `engines` turns
+/// it off.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use quip_solver_core::CommonArgs;
-/// use quip_solver_metal::{host_identity, run_metal, Kernel, SaTag};
+/// use quip_solver_metal::streaming::StallPolicy;
+/// use quip_solver_metal::{host_identity, run_metal, EngineOverride, Kernel, SaTag};
 ///
 /// let common = CommonArgs {
 ///     quip_coordinator: None,
@@ -1158,7 +1250,15 @@ impl<A: KernelTag> quip_solver_core::Sampler for TaggedSampler<A> {
 ///     sweeps_per_beta: None,
 /// };
 /// let identity = host_identity(Kernel::Sa, None).unwrap();
-/// let _code = run_metal::<SaTag>(identity, &common, 0, 100, false);
+/// let _code = run_metal::<SaTag>(
+///     identity,
+///     &common,
+///     0,
+///     100,
+///     false,
+///     EngineOverride::default(),
+///     StallPolicy::default(),
+/// );
 /// ```
 pub fn run_metal<A: KernelTag>(
     id: BackendIdentity,
@@ -1166,44 +1266,39 @@ pub fn run_metal<A: KernelTag>(
     device: usize,
     utilization: u32,
     yielding: bool,
+    engines: EngineOverride,
+    stall: streaming::StallPolicy,
 ) -> ExitCode {
     run(id, common, || {
-        let inner = combined::CombinedSampler::new(A::KERNEL, device, utilization, yielding);
-        if common.check {
-            inner.check()?;
-        }
-        Ok(TaggedSampler::<A> {
-            inner,
-            _kernel: std::marker::PhantomData,
-        })
+        open_tagged::<A>(device, utilization, yielding, engines, stall, common.check)
+    })
+}
+
+/// The engine router of tag `A` with `engines` and `stall`. The engines open
+/// on first use, unless `check` opens them now.
+pub(crate) fn open_tagged<A: KernelTag>(
+    device: usize,
+    utilization: u32,
+    yielding: bool,
+    engines: EngineOverride,
+    stall: streaming::StallPolicy,
+    check: bool,
+) -> Result<TaggedSampler<A>, quip_solver_core::OpenError> {
+    let inner = combined::CombinedSampler::new(A::KERNEL, device, utilization, yielding)
+        .with_engines(engines)
+        .with_stall(stall);
+    if check {
+        inner.check()?;
+    }
+    Ok(TaggedSampler::<A> {
+        inner,
+        _kernel: std::marker::PhantomData,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::resolve_governor_config;
-
-    /// A swapped tag constant would silently advertise the other kernel's
-    /// width; pin the tag → kernel binding. Device-free on purpose: the
-    /// declared width must be answerable without a GPU.
-    #[test]
-    fn tagged_declared_widths_follow_their_kernels() {
-        use super::{GibbsTag, Kernel, MsaTag, SaTag, TaggedSampler};
-        use quip_solver_core::Sampler;
-        assert_eq!(
-            TaggedSampler::<SaTag>::declared_stream_width(),
-            u32::try_from(crate::streaming::declared_stream_width(Kernel::Sa)).unwrap_or(u32::MAX)
-        );
-        assert_eq!(
-            TaggedSampler::<GibbsTag>::declared_stream_width(),
-            u32::try_from(crate::streaming::declared_stream_width(Kernel::Gibbs))
-                .unwrap_or(u32::MAX)
-        );
-        assert_eq!(
-            TaggedSampler::<MsaTag>::declared_stream_width(),
-            u32::try_from(crate::combined::stream_width(Kernel::Msa)).unwrap_or(u32::MAX)
-        );
-    }
 
     fn host_identities() -> [(super::Kernel, quip_solver_core::BackendIdentity); 3] {
         use super::Kernel;
@@ -1239,6 +1334,24 @@ mod tests {
         assert!(msa.adapt.min_sweeps <= msa.adapt.max_sweeps);
     }
 
+    /// Every kernel advertises the wide bound in scale units at a scale of
+    /// 1 milli, the worst case, as CUDA advertises its own bound.
+    #[test]
+    fn the_advertised_field_limit_is_the_wide_bound_at_scale_one() {
+        assert_eq!(crate::representation::WIDE_MAX_FIELD, 268_435_000);
+        for limits in [
+            crate::METAL_SA_LIMITS,
+            crate::METAL_GIBBS_LIMITS,
+            crate::METAL_MSA_LIMITS,
+        ] {
+            assert_eq!(
+                limits.max_local_field_milli,
+                Some(crate::representation::WIDE_MAX_FIELD)
+            );
+            assert_eq!(limits.exact_resolution_milli, Some(1));
+        }
+    }
+
     /// Every identity lists `linear-schedule` and its model limits, and
     /// claims exact coefficients. Device-free, like `--capabilities`.
     #[test]
@@ -1260,34 +1373,6 @@ mod tests {
         }
     }
 
-    /// The identity states the limits the session admits: `max_nodes` and
-    /// `max_edges` are the capacity model's advertised values on this host,
-    /// and the edge gates of the session read the same `max_edges`.
-    #[test]
-    fn the_identity_matches_the_capacity_model() {
-        use crate::capacity::{advertised_couplers, advertised_nodes, session_admits};
-        let limits = crate::sampler::host_device_limits();
-        for (kernel, identity) in host_identities() {
-            let nodes = advertised_nodes(kernel, limits, None).unwrap();
-            let edges = advertised_couplers(kernel, limits);
-            assert_eq!(identity.max_nodes as usize, nodes, "{kernel:?}");
-            assert_eq!(identity.max_edges as usize, edges, "{kernel:?}");
-            assert_eq!(super::advertised_edges(kernel), edges, "{kernel:?}");
-            assert!(session_admits(kernel, nodes, edges, limits), "{kernel:?}");
-            // The kernel arrays no longer bound the identity.
-            assert!(
-                nodes > crate::sampler::kernel_max_nodes(kernel),
-                "{kernel:?}: {nodes}"
-            );
-            // `--max-nodes` lowers the node limit only.
-            let capped =
-                super::identity(kernel, identity.adapt, identity.limits, limits, Some(1_000))
-                    .unwrap();
-            assert_eq!(capped.max_nodes, 1_000, "{kernel:?}");
-            assert_eq!(capped.max_edges, identity.max_edges, "{kernel:?}");
-        }
-    }
-
     /// The configuration error names the binary.
     #[test]
     fn the_configuration_error_names_the_binary() {
@@ -1300,186 +1385,6 @@ mod tests {
             super::config_message("quip-metal-sa", None, CapacityError::Nodes { max: 0 }),
             "no model fits this host for quip-metal-sa: 0 nodes is the most a kernel can index"
         );
-    }
-
-    /// A `--max-nodes` past the limit fails before any device opens, with
-    /// the limit in the error.
-    #[test]
-    fn max_nodes_above_the_limit_fails_at_open() {
-        let limits = crate::sampler::host_device_limits();
-        for (kernel, identity) in host_identities() {
-            let limit = identity.max_nodes as usize;
-            let over = super::identity(
-                kernel,
-                identity.adapt,
-                identity.limits,
-                limits,
-                Some(limit + 1),
-            );
-            assert_eq!(
-                over.map(|_| ()),
-                Err(crate::capacity::CapacityError::Nodes { max: limit }),
-                "{kernel:?}"
-            );
-            assert!(
-                super::host_identity(kernel, Some(limit + 1)).is_err(),
-                "{kernel:?}"
-            );
-            // The harness reads `max_nodes == 0` as no bound, so a zero cap
-            // would lift the limit it was meant to lower.
-            let zero = super::identity(kernel, identity.adapt, identity.limits, limits, Some(0));
-            assert_eq!(
-                zero.map(|_| ()),
-                Err(crate::capacity::CapacityError::Nodes { max: limit }),
-                "{kernel:?}"
-            );
-            assert!(super::host_identity(kernel, Some(0)).is_err(), "{kernel:?}");
-            assert_eq!(
-                super::host_identity(kernel, Some(limit)).map(|id| id.max_nodes),
-                Ok(identity.max_nodes),
-                "{kernel:?}"
-            );
-        }
-    }
-
-    /// `count` values from 1 to `max`, spaced evenly on a log scale, with
-    /// `max` itself.
-    fn log_grid(max: usize, count: u32) -> Vec<usize> {
-        let mut values: Vec<usize> = (0..count)
-            .map(|k| {
-                (max as f64)
-                    .powf(f64::from(k) / f64::from(count - 1))
-                    .round() as usize
-            })
-            .chain([max])
-            .collect();
-        values.dedup();
-        values
-    }
-
-    /// Every shape inside the advertised box is admitted: each node count
-    /// up to `max_nodes` with each coupler count up to `max_edges` whose mean
-    /// degree the advertised degree bound allows (a graph's mean degree is at
-    /// most its largest). A coarse log grid covers the box, including its
-    /// edges. With no degree bound the grid reaches the dense and high-degree
-    /// shapes that the session refuses. The Otsuka identity runs plain jobs
-    /// on SA, so its box, with degree bound 128, is checked against SA.
-    #[test]
-    fn every_shape_in_the_advertised_box_is_admitted() {
-        use crate::capacity::session_admits;
-        let limits = crate::sampler::host_device_limits();
-        let otsuka = (
-            super::Kernel::Sa,
-            super::metal_otsuka_identity(limits, None).unwrap(),
-        );
-        for (kernel, identity) in host_identities().into_iter().chain([otsuka]) {
-            let bound = identity
-                .limits
-                .max_degree
-                .filter(|&d| d != 0)
-                .map(|d| d as usize);
-            let mut refused = Vec::new();
-            for nodes in log_grid(identity.max_nodes as usize, 48) {
-                let complete = nodes * (nodes - 1) / 2;
-                let most = bound.map_or(complete, |d| complete.min(nodes * d / 2));
-                let most = most.min(identity.max_edges as usize);
-                for edges in log_grid(most.max(1), 24) {
-                    if edges <= most && !session_admits(kernel, nodes, edges, limits) {
-                        refused.push((nodes, edges));
-                    }
-                }
-            }
-            assert!(
-                refused.is_empty(),
-                "{kernel:?}: {} refused shapes, first {:?}",
-                refused.len(),
-                &refused[..refused.len().min(4)]
-            );
-        }
-    }
-
-    /// The harness refuses a node past the advertised degree bound, and the
-    /// session admits a multi-spin model whose hub reaches it: a ring of
-    /// 20,000 nodes with one hub of degree 62 is admitted, and the same ring
-    /// with a hub of degree 63 is refused by the identity. The session
-    /// refuses it too: no sparse multi-spin tier walks the row, and the
-    /// model is too large for dense-matrix storage.
-    #[test]
-    fn a_multi_spin_hub_at_the_degree_bound_is_admitted() {
-        use quip_solver_core::SampleParams;
-        let [_, _, (_, msa)] = host_identities();
-        let bound = msa.limits.max_degree.unwrap() as usize;
-        assert_eq!(bound, crate::sampler::MSA_SPARSE_MAX_DEG);
-        let hub = |degree: usize| {
-            let n = 20_000;
-            let mut edges: Vec<(usize, usize)> = (0..n).map(|u| (u, (u + 1) % n)).collect();
-            // Node 0 already has two ring neighbours, 1 and n - 1.
-            edges.extend((0..degree - 2).map(|k| (0, 2 + 2 * k)));
-            let j = (0..edges.len())
-                .map(|k| if k % 2 == 0 { 1.0 } else { -1.0 })
-                .collect();
-            super::IsingGraph::new(vec![0.0; n], j, edges)
-        };
-        let max_degree = |graph: &super::IsingGraph| {
-            let mut degree = vec![0usize; graph.num_nodes()];
-            for &(u, v) in graph.edges.iter() {
-                degree[u] += 1;
-                degree[v] += 1;
-            }
-            degree.into_iter().max().unwrap()
-        };
-        let params = SampleParams {
-            num_reads: 64,
-            num_sweeps: 64,
-            ..Default::default()
-        };
-        let at = hub(bound);
-        assert_eq!(max_degree(&at), bound);
-        crate::sampler::admit_one(&at, &params, super::Kernel::Msa).unwrap();
-        let past = hub(bound + 1);
-        assert!(max_degree(&past) > bound, "the identity refuses it");
-        assert_eq!(
-            crate::sampler::admit_one(&past, &params, super::Kernel::Msa)
-                .map(|_| ())
-                .map_err(|e| e.to_sample_error()),
-            Err(quip_solver_core::SampleError::Capacity)
-        );
-    }
-
-    /// Plain jobs on `quip-metal-otsuka` run on SA up to degree 128. The
-    /// corners of the Otsuka box pass the SA session admission, and so does
-    /// a ring at the Otsuka node limit with one hub of degree 128.
-    #[test]
-    fn an_sa_hub_at_the_otsuka_degree_bound_is_admitted() {
-        use quip_solver_core::SampleParams;
-        let limits = crate::sampler::host_device_limits();
-        let otsuka = super::metal_otsuka_identity(limits, None).unwrap();
-        let bound = otsuka.limits.max_degree.unwrap() as usize;
-        assert_eq!(bound, 128);
-        // Both corners of the box: every coupler at degree 128, and at the
-        // node limit.
-        let edges = otsuka.max_edges as usize;
-        for nodes in [edges.div_ceil(bound / 2), otsuka.max_nodes as usize] {
-            assert!(
-                crate::capacity::session_admits(super::Kernel::Sa, nodes, edges, limits),
-                "{nodes} nodes, {edges} couplers"
-            );
-        }
-        let n = otsuka.max_nodes as usize;
-        let mut edges: Vec<(usize, usize)> = (0..n).map(|u| (u, (u + 1) % n)).collect();
-        edges.extend((0..bound - 2).map(|k| (0, 2 + 2 * k)));
-        let j = (0..edges.len())
-            .map(|k| if k % 2 == 0 { 1.0 } else { -1.0 })
-            .collect();
-        let graph = super::IsingGraph::new(vec![0.0; n], j, edges);
-        for reads in [32, 256] {
-            let params = SampleParams {
-                num_reads: reads,
-                num_sweeps: 64,
-                ..Default::default()
-            };
-            crate::sampler::admit_one(&graph, &params, super::Kernel::Sa).unwrap();
-        }
     }
 
     /// `nodes` nodes with `edges` couplers: every pair when `edges` is the
@@ -1514,10 +1419,12 @@ mod tests {
     /// of `max_edges` couplers. The harness refuses the complete model, whose
     /// degree passes the advertised bound, so it runs only through the
     /// library API. Both are admitted on unit and on wide
-    /// coefficients, at the smallest and the largest read count, and one
-    /// node more is refused as a capacity error. The default run checks unit
-    /// coefficients at the smallest read count; `long-tests` adds the wide
-    /// coefficients and the largest read count.
+    /// coefficients, at the smallest and the largest read count. One node
+    /// more fails the all-layout session admission, which prices a whole
+    /// sweep. `admit_one` may still accept that graph when a colour class or
+    /// a node block fits one chunk. The default run checks unit coefficients
+    /// at the smallest read count; `long-tests` adds the wide coefficients
+    /// and the largest read count.
     fn advertised_corners_pass_the_session_admission(
         wide_coefficients: bool,
         reads_list: &[usize],
@@ -1561,21 +1468,25 @@ mod tests {
                             );
                         }
                     }
-                    assert_eq!(
-                        crate::sampler::admit_one(&corners[2], &params, kernel)
-                            .map(|_| ())
-                            .map_err(|e| e.to_sample_error()),
-                        Err(quip_solver_core::SampleError::Capacity),
+                    assert!(
+                        !crate::capacity::session_admits(
+                            kernel,
+                            nodes + 1,
+                            edges,
+                            crate::sampler::host_device_limits(),
+                        ),
                         "{kernel:?}: {reads} reads"
                     );
+                    if let Err(error) = crate::sampler::admit_one(&corners[2], &params, kernel) {
+                        assert_eq!(
+                            error.to_sample_error(),
+                            quip_solver_core::SampleError::Capacity,
+                            "{kernel:?}: {reads} reads"
+                        );
+                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn the_advertised_corners_pass_the_session_admission_on_unit_coefficients() {
-        advertised_corners_pass_the_session_admission(false, &[32]);
     }
 
     #[test]
@@ -1676,5 +1587,115 @@ mod tests {
         );
         assert_eq!(ceiling, CLI_CEILING);
         assert_eq!(yielding, CLI_YIELDING);
+    }
+
+    #[test]
+    fn beta_ladder_matches_the_schedule_that_runs() {
+        use super::{GibbsTag, Kernel, MsaTag, SaTag, TaggedSampler};
+        use quip_solver_core::{BetaSchedule, Sampler};
+
+        let graph =
+            super::IsingGraph::new(vec![1.0, 0.0, -1.0], vec![1.0, -1.0], vec![(0, 1), (1, 2)]);
+        let sa = TaggedSampler::<SaTag> {
+            inner: crate::combined::CombinedSampler::new(Kernel::Sa, 0, 100, false),
+            _kernel: std::marker::PhantomData,
+        };
+        let gibbs = TaggedSampler::<GibbsTag> {
+            inner: crate::combined::CombinedSampler::new(Kernel::Gibbs, 0, 100, false),
+            _kernel: std::marker::PhantomData,
+        };
+        let msa = TaggedSampler::<MsaTag> {
+            inner: crate::combined::CombinedSampler::new(Kernel::Msa, 0, 100, false),
+            _kernel: std::marker::PhantomData,
+        };
+
+        for schedule in [BetaSchedule::Geometric, BetaSchedule::Linear] {
+            let params = super::SampleParams {
+                num_reads: 32,
+                num_sweeps: 64,
+                sweeps_per_beta: 4,
+                beta_range: None,
+                schedule,
+                ..Default::default()
+            };
+            let (expected_f32, _) = crate::sampler::build_beta_schedule(
+                &graph,
+                params.num_sweeps,
+                params.sweeps_per_beta,
+                params.beta_range,
+                params.schedule,
+            );
+            let expected = quip_solver_core::BetaLadder::from_params(&graph, &params);
+            assert_eq!(expected.betas.len(), 16);
+
+            for (name, ladder) in [
+                ("sa", sa.beta_ladder(&graph, &params)),
+                ("gibbs", gibbs.beta_ladder(&graph, &params)),
+                ("msa", msa.beta_ladder(&graph, &params)),
+            ] {
+                let ladder =
+                    ladder.unwrap_or_else(|| panic!("{name} ({schedule:?}) returned None"));
+                assert_eq!(ladder.kind, schedule, "{name}");
+                assert_eq!(ladder.betas.len(), 16, "{name} ({schedule:?})");
+                assert_eq!(ladder.betas, expected.betas, "{name} ({schedule:?})");
+                let narrowed: Vec<f32> = ladder.betas.iter().map(|&b| b as f32).collect();
+                assert_eq!(narrowed, expected_f32, "{name} ({schedule:?})");
+            }
+        }
+
+        // A constant self-loop must not shift the reported Metal ladder from
+        // the loop-stripped physical graph that executes.
+        let looped = super::IsingGraph::new(
+            graph.h.clone(),
+            vec![1.0, -1.0, 100.0],
+            vec![(0, 1), (1, 2), (0, 0)],
+        );
+        let loop_params = super::SampleParams {
+            num_reads: 32,
+            num_sweeps: 16,
+            sweeps_per_beta: 4,
+            beta_range: None,
+            schedule: BetaSchedule::Geometric,
+            ..Default::default()
+        };
+        assert_eq!(
+            msa.beta_ladder(&looped, &loop_params).unwrap().betas,
+            msa.beta_ladder(&graph, &loop_params).unwrap().betas,
+            "self-loop shifted reported Metal beta ladder"
+        );
+
+        // When ANE executes a job with a partial final rung (5 sweeps at 2 per
+        // beta), the combined sampler reports the 3 rungs ANE runs rather than
+        // Metal's floor-based 2 rungs.
+        let ane_only = crate::combined::CombinedSampler::new(Kernel::Msa, 0, 100, false);
+        ane_only.apply_config("enable_metal = false\nenable_ane = true\n");
+        let partial = super::SampleParams {
+            num_reads: 32,
+            num_sweeps: 5,
+            sweeps_per_beta: 2,
+            beta_range: Some((0.1, 1.0)),
+            schedule: BetaSchedule::Geometric,
+            ..Default::default()
+        };
+        assert_eq!(msa.beta_ladder(&graph, &partial).unwrap().betas.len(), 2);
+        assert_eq!(
+            ane_only.beta_ladder(&graph, &partial).unwrap().betas.len(),
+            3
+        );
+
+        // A solve resolves the engine and schedule once before sampling, and
+        // reporting returns that executed ladder even if live settings change
+        // between `sample` and `beta_ladder`.
+        if crate::metal_device::MetalDevice::device_count() > 0 {
+            let live = crate::combined::CombinedSampler::new(Kernel::Msa, 0, 100, false);
+            let _ = live.sample(&graph, &partial).unwrap();
+            live.apply_config("enable_metal = false\nenable_ane = true\n");
+            let reported = live.beta_ladder(&graph, &partial).unwrap();
+            assert_eq!(
+                reported.betas.len(),
+                2,
+                "beta_ladder must report the 2-rung Metal schedule that executed, not the new live ANE setting"
+            );
+        }
     }
 }

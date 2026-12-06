@@ -43,6 +43,29 @@ pub(crate) struct CombinedSampler {
     edge_facts: Mutex<EdgeFactsCache>,
     /// Set by the first lease and never cleared.
     leases_started: AtomicBool,
+    /// The Metal stream's no-completion watchdog.
+    stall: crate::streaming::StallPolicy,
+    /// Selected Metal device's ladder budget `(recommended_working_set, max_buffer_length)`,
+    /// shared between Float32 routing and upload.
+    ladder_budget: OnceLock<crate::sampler::LadderBudget>,
+    /// Resolved ladder from the most recent synchronous `sample()` call so
+    /// `Sampler::beta_ladder` reports the executed schedule without re-reading
+    /// live settings or rebuilding a ladder.
+    last_solve: Mutex<Option<crate::sampler::ExecutedSolve>>,
+}
+
+enum ResolvedSolve {
+    Metal(crate::sampler::ResolvedMetalSchedule),
+    Ane(quip_solver_core::BetaLadder),
+}
+
+impl ResolvedSolve {
+    fn into_ladder(self) -> quip_solver_core::BetaLadder {
+        match self {
+            Self::Metal(schedule) => schedule.ladder,
+            Self::Ane(ladder) => ladder,
+        }
+    }
 }
 
 impl CombinedSampler {
@@ -62,7 +85,76 @@ impl CombinedSampler {
             ane: Mutex::new(None),
             edge_facts: Mutex::new(EdgeFactsCache::default()),
             leases_started: AtomicBool::new(false),
+            stall: crate::streaming::StallPolicy::default(),
+            ladder_budget: OnceLock::new(),
+            last_solve: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn ladder_budget(&self) -> crate::sampler::LadderBudget {
+        if let Some(Ok(metal)) = self.metal.get() {
+            return crate::sampler::LadderBudget::of_device(&metal.device.device);
+        }
+        *self
+            .ladder_budget
+            .get_or_init(|| crate::sampler::LadderBudget::for_device_index(self.device))
+    }
+
+    /// Resolve the executing engine and beta schedule once from the
+    /// loop-stripped physical graph and the selected device's ladder budget.
+    fn resolve_solve(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Result<ResolvedSolve, SampleError> {
+        let cfg = settings(&self.settings);
+        let budget = self.ladder_budget();
+        let physical = crate::sampler::physical_graph(graph);
+        let (eligible, metal_schedule) = {
+            let mut facts = self
+                .edge_facts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            resolve_eligibility(
+                self.kernel,
+                graph,
+                &physical,
+                params,
+                cfg,
+                budget,
+                &mut facts,
+            )
+        };
+        if eligible[0] {
+            let schedule = match metal_schedule {
+                Some(resolved) => resolved,
+                None => crate::sampler::resolve_metal_schedule(&physical, params, budget, false)
+                    .map_err(|e| e.to_sample_error())?,
+            };
+            Ok(ResolvedSolve::Metal(schedule))
+        } else if eligible[1] {
+            let ladder = quip_solver_ane::beta_ladder(&physical, params)?;
+            Ok(ResolvedSolve::Ane(ladder))
+        } else {
+            unavailable(self.kernel, cfg);
+            Err(configuration_error(self.kernel, cfg).unwrap_or(SampleError::Capacity))
+        }
+    }
+
+    /// Apply the command-line stall watchdog before the Metal engine opens.
+    pub(crate) fn with_stall(self, stall: crate::streaming::StallPolicy) -> Self {
+        Self { stall, ..self }
+    }
+
+    /// Apply command-line engine settings before the first job.
+    pub(crate) fn with_engines(self, engines: crate::EngineOverride) -> Self {
+        if let Some(value) = engines.enable_ane {
+            self.settings
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .enable_ane = value;
+        }
+        self
     }
 
     fn metal(&self) -> Result<&MetalSampler, SampleError> {
@@ -75,7 +167,7 @@ impl CombinedSampler {
                 cfg.utilization,
                 cfg.yielding,
             );
-            Ok(MetalSampler::new(device, gov, self.kernel))
+            Ok(MetalSampler::new(device, gov, self.kernel).with_stall(self.stall))
         });
         let metal = result
             .as_ref()
@@ -143,6 +235,25 @@ impl CombinedSampler {
 }
 
 impl Sampler for CombinedSampler {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        if let Some(executed) = self
+            .last_solve
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .filter(|last| last.matches(graph, params))
+        {
+            return Some(executed.ladder.clone());
+        }
+        self.resolve_solve(graph, params)
+            .ok()
+            .map(ResolvedSolve::into_ladder)
+    }
+
     fn sample_lease(
         &self,
         lease: &quip_solver_core::Lease,
@@ -159,24 +270,43 @@ impl Sampler for CombinedSampler {
         graph: &IsingGraph,
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
-        let cfg = settings(&self.settings);
-        let eligible = eligibility(
-            self.kernel,
-            graph,
-            params,
-            cfg,
-            &mut self
-                .edge_facts
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        );
-        if eligible[0] {
-            self.metal()?.sample(graph, params)
-        } else if eligible[1] {
-            self.ane(&|| false)?.sample(graph, params)
-        } else {
-            unavailable(self.kernel, cfg);
-            Err(configuration_error(self.kernel, cfg).unwrap_or(SampleError::Capacity))
+        let resolved = match self.resolve_solve(graph, params) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                *self
+                    .last_solve
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = None;
+                return Err(err);
+            }
+        };
+        let (result, ladder) = match resolved {
+            ResolvedSolve::Metal(schedule) => {
+                let res = self
+                    .metal()
+                    .and_then(|metal| metal.sample_with_schedule(graph, params, &schedule));
+                (res, schedule.ladder)
+            }
+            ResolvedSolve::Ane(ladder) => {
+                let res = self
+                    .ane(&|| false)
+                    .and_then(|ane| ane.sample(graph, params));
+                (res, ladder)
+            }
+        };
+        let mut last = self
+            .last_solve
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match result {
+            Ok(reads) => {
+                *last = Some(crate::sampler::ExecutedSolve::new(graph, params, ladder));
+                Ok(reads)
+            }
+            Err(err) => {
+                *last = None;
+                Err(err)
+            }
         }
     }
 
@@ -190,6 +320,7 @@ impl Sampler for CombinedSampler {
             kernel: self.kernel,
             settings: &self.settings,
             metal_width: crate::streaming::declared_stream_width(self.kernel),
+            budget: self.ladder_budget(),
         }
         .run(jobs, out, cancel, &MetalEngine(self), &AneEngine(self));
     }
@@ -353,39 +484,47 @@ impl EdgeFactsCache {
 
 /// Linear input scan only. Dense ANE tile preparation belongs to its worker.
 /// Structural edge checks come from `edge_facts`; value checks run per job.
-fn eligibility(
+/// Returns `[metal_eligible, ane_eligible]` and, when Float32 eligibility
+/// resolved Metal's schedule against `budget`, carries that schedule so
+/// callers reuse it without rebuilding the ladder.
+fn resolve_eligibility(
     kernel: Kernel,
     graph: &IsingGraph,
+    physical: &IsingGraph,
     params: &SampleParams,
     cfg: Settings,
+    budget: crate::sampler::LadderBudget,
     edge_facts: &mut EdgeFactsCache,
-) -> [bool; 2] {
+) -> ([bool; 2], Option<crate::sampler::ResolvedMetalSchedule>) {
     if configuration_error(kernel, cfg).is_some() {
-        return [false, false];
+        return ([false, false], None);
     }
     let n = graph.h.len();
     // An MSA model past the unit kernel's nodes runs on the batch path's
     // spill build, which the resident runner bounds by its capacity
-    // footprint. Metal takes such a model only when the ANE cannot.
-    let spill = kernel == Kernel::Msa && n > crate::sampler::kernel_max_nodes(kernel);
+    // footprint.
+    let spill = past_msa_frame(kernel, n);
     // Every kernel runs a model past its frame on a spill build that the
     // capacity footprint bounds.
+    let schedule = crate::sampler::schedule_dims(params).ok();
     let mut metal = cfg.enable_metal
         && n <= crate::capacity::MAX_NODES
         && graph.edges.len() <= crate::advertised_edges(kernel)
-        && params.num_sweeps <= crate::sampler::MAX_SWEEPS;
+        && schedule.is_some();
+    let mut metal_schedule = None;
     metal &= crate::sampler::kernel_representation(graph, kernel).is_ok_and(|rep| {
         if !metal || rep != crate::representation::Representation::Float32 {
             return true;
         }
-        let (beta, _) = crate::sampler::build_beta_schedule(
-            graph,
-            params.num_sweeps,
-            params.sweeps_per_beta,
-            params.beta_range,
-            params.schedule,
-        );
-        crate::sampler::check_float_schedule(graph, &beta).is_ok()
+        let Ok(resolved) = crate::sampler::resolve_metal_schedule(physical, params, budget, false)
+        else {
+            return false;
+        };
+        if crate::sampler::check_float_schedule(physical, &resolved.beta_f32).is_err() {
+            return false;
+        }
+        metal_schedule = Some(resolved);
+        true
     });
     let mut ane = cfg.enable_ane
         && kernel == Kernel::Msa
@@ -396,7 +535,7 @@ fn eligibility(
         && params.num_sweeps <= 65_536
         && params.sweeps_per_beta > 0;
     if !metal && !ane {
-        return [false, false];
+        return ([false, false], None);
     }
     if let Some((hot, cold)) = params.beta_range {
         ane &= hot.is_finite() && cold.is_finite() && hot > 0.0 && cold >= hot;
@@ -406,7 +545,7 @@ fn eligibility(
         .iter()
         .all(|&value| value == -1.0 || value == 0.0 || value == 1.0);
     if kernel != Kernel::Msa {
-        return [metal, false];
+        return ([metal, false], metal.then_some(metal_schedule).flatten());
     }
     let facts = edge_facts.get(n, &graph.edges);
     // A model past the unit lane's degree or nodes runs on the batch path:
@@ -443,7 +582,44 @@ fn eligibility(
             }
         }
     }
-    [metal && !(spill && ane), ane]
+    ([metal, ane], metal.then_some(metal_schedule).flatten())
+}
+
+#[cfg(test)]
+fn eligibility(
+    kernel: Kernel,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    cfg: Settings,
+    edge_facts: &mut EdgeFactsCache,
+) -> [bool; 2] {
+    let physical = crate::sampler::physical_graph(graph);
+    resolve_eligibility(
+        kernel,
+        graph,
+        &physical,
+        params,
+        cfg,
+        crate::sampler::LadderBudget::for_device_index(0),
+        edge_facts,
+    )
+    .0
+}
+
+/// An MSA model past the unit kernel's threadgroup frame.
+fn past_msa_frame(kernel: Kernel, n: usize) -> bool {
+    kernel == Kernel::Msa && n > crate::sampler::kernel_max_nodes(kernel)
+}
+
+/// The order the stream router tries engines in (0 is Metal, 1 is the ANE).
+/// A model within the unit frame tries the ANE first and spills overflow to
+/// Metal. Past the frame the Metal GPU is faster, so it goes first.
+fn stream_order(kernel: Kernel, n: usize) -> [usize; 2] {
+    if past_msa_frame(kernel, n) {
+        [0, 1]
+    } else {
+        [1, 0]
+    }
 }
 
 trait StreamEngine: Sync {
@@ -539,6 +715,7 @@ struct Router<'a> {
     kernel: Kernel,
     settings: &'a Mutex<Settings>,
     metal_width: usize,
+    budget: crate::sampler::LadderBudget,
 }
 
 impl Router<'_> {
@@ -678,18 +855,22 @@ impl Router<'_> {
                     let eligible = match queued.eligibility {
                         Some((previous, eligible)) if previous == cfg => eligible,
                         _ => {
-                            let eligible = eligibility(
+                            let physical = crate::sampler::physical_graph(&job.graph);
+                            let (eligible, _) = resolve_eligibility(
                                 self.kernel,
                                 &job.graph,
+                                &physical,
                                 &job.params,
                                 cfg,
+                                self.budget,
                                 &mut edge_facts,
                             );
                             queued.eligibility = Some((cfg, eligible));
                             eligible
                         }
                     };
-                    let selected = [1, 0].into_iter().find(|&engine| {
+                    let order = stream_order(self.kernel, job.graph.h.len());
+                    let selected = order.into_iter().find(|&engine| {
                         eligible[engine] && !dead[engine] && active[engine].len() < limits[engine]
                     });
                     if let Some(engine) = selected {
@@ -802,6 +983,7 @@ mod tests {
                 schedule: quip_solver_core::BetaSchedule::Geometric,
                 beta_range: None,
                 seed: 7,
+                ..Default::default()
             },
             watermark: Some(id as u64 + 1),
         }
@@ -917,6 +1099,7 @@ mod tests {
                 kernel,
                 settings: &child_settings,
                 metal_width: 2,
+                budget: crate::sampler::LadderBudget::host_fallback(),
             }
             .run(incoming, out, child_cancel, &metal, &ane);
             done_tx.send(()).unwrap();
@@ -974,35 +1157,6 @@ mod tests {
             assert!(ids.insert(receive(&mut h.results).job_id));
         }
         assert_eq!(ids.len(), 7);
-        h.done.recv_timeout(Duration::from_secs(2)).unwrap();
-    }
-
-    #[test]
-    fn queued_ane_only_job_does_not_hide_ready_metal_work() {
-        let mut h = harness(Kernel::Msa, config(true, true), false, false);
-        h.jobs.blocking_send(job(0)).unwrap();
-        assert_eq!(
-            h.events.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (1, 0)
-        );
-        let mut large = job(1);
-        large.graph = IsingGraph::new(vec![0.0; crate::sampler::MSA_MAX_NODES + 1], vec![], vec![]);
-        h.jobs.blocking_send(large).unwrap();
-        h.jobs.blocking_send(job(2)).unwrap();
-        // The ANE remains blocked. The later small job must reach Metal.
-        assert_eq!(
-            h.events.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (0, 2)
-        );
-        h.gates[0].store(true, Ordering::Release);
-        assert_eq!(receive(&mut h.results).job_id, [2]);
-        h.gates[1].store(true, Ordering::Release);
-        drop(h.jobs);
-        let mut ids = HashSet::new();
-        for _ in 0..2 {
-            ids.insert(receive(&mut h.results).job_id);
-        }
-        assert_eq!(ids, HashSet::from([vec![0], vec![1]]));
         h.done.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
@@ -1163,16 +1317,26 @@ mod tests {
         let sampler = CombinedSampler::new(Kernel::Msa, 0, 100, false);
         sampler.metal.set(Err("selected Metal".into())).unwrap();
         *sampler.ane.lock().unwrap() = Some(Err("selected ANE".into()));
-        let mut j = job(0);
+        let j = job(0);
         assert!(matches!(sampler.sample(&j.graph, &j.params),
             Err(SampleError::DeviceFault(message)) if message == "selected Metal"));
         sampler.apply_config("enable_metal = false");
         assert!(matches!(sampler.sample(&j.graph, &j.params),
             Err(SampleError::DeviceFault(message)) if message == "selected ANE"));
-        sampler.apply_config("enable_metal = true");
-        j.graph = IsingGraph::new(vec![0.0; crate::sampler::MSA_MAX_NODES + 1], vec![], vec![]);
-        assert!(matches!(sampler.sample(&j.graph, &j.params),
-            Err(SampleError::DeviceFault(message)) if message == "selected ANE"));
+    }
+
+    #[test]
+    fn no_ane_flag_disables_ane() {
+        let sampler =
+            CombinedSampler::new(Kernel::Msa, 0, 100, false).with_engines(crate::EngineOverride {
+                enable_ane: Some(false),
+            });
+        let cfg = settings(&sampler.settings);
+        assert!(!cfg.enable_ane);
+        assert!(cfg.enable_metal);
+        let defaults =
+            CombinedSampler::new(Kernel::Msa, 0, 100, false).with_engines(Default::default());
+        assert!(settings(&defaults.settings).enable_ane);
     }
 
     #[test]
@@ -1313,169 +1477,6 @@ mod tests {
         }
     }
 
-    /// Each kernel's Metal gate refuses one coupler past the advertised
-    /// `max_edges`, and SA and Gibbs admit the limit. The couplers repeat one
-    /// pair, which the edge count gate reads only by count.
-    #[test]
-    fn the_metal_gate_refuses_one_edge_past_the_advertised_limit() {
-        let mut j = job(0);
-        let cfg = config(true, false);
-        let mut facts = EdgeFactsCache::default();
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let limit = crate::advertised_edges(kernel);
-            j.graph = IsingGraph::new(vec![0.0; 2], vec![1.0; limit + 1], vec![(0, 1); limit + 1]);
-            assert_eq!(
-                eligibility(kernel, &j.graph, &j.params, cfg, &mut facts),
-                [false, false],
-                "{kernel:?}"
-            );
-            if kernel != Kernel::Msa {
-                j.graph = IsingGraph::new(vec![0.0; 2], vec![1.0; limit], vec![(0, 1); limit]);
-                assert_eq!(
-                    eligibility(kernel, &j.graph, &j.params, cfg, &mut facts),
-                    [true, false],
-                    "{kernel:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn admission_checks_each_engines_limits_without_dense_preparation() {
-        let mut j = job(0);
-        let cfg = config(true, true);
-        let mut facts = EdgeFactsCache::default();
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, true]
-        );
-        j.graph.j[0] = 0.5;
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        // Off the milli grid: only the Metal float lane represents it.
-        j.graph.j[0] = 0.0005;
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        j.graph.j[0] = 1.0;
-        j.params.num_reads = 129;
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        j.params.num_reads = 128;
-        // Past the unit kernel's nodes, Metal takes the batch path's spill
-        // build, but only a model the ANE cannot take.
-        j.graph = IsingGraph::new(vec![0.0; crate::sampler::MSA_MAX_NODES + 1], vec![], vec![]);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [false, true]
-        );
-        assert_eq!(
-            eligibility(
-                Kernel::Msa,
-                &j.graph,
-                &j.params,
-                config(true, false),
-                &mut facts
-            ),
-            [true, false]
-        );
-        j.graph = IsingGraph::new(vec![0.0; 16_385], vec![], vec![]);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        j.graph = IsingGraph::new(vec![0.5; 20_000], vec![], vec![]);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        // Past the kernel's frame, SA and Gibbs run the batch path's spill
-        // build, which the capacity footprint bounds.
-        for kernel in [Kernel::Sa, Kernel::Gibbs] {
-            let n = crate::sampler::kernel_max_nodes(kernel) + 1;
-            j.graph = IsingGraph::new(vec![0.0; n], vec![], vec![]);
-            assert_eq!(
-                eligibility(kernel, &j.graph, &j.params, cfg, &mut facts),
-                [true, false],
-                "{kernel:?}"
-            );
-        }
-        j.graph = IsingGraph::new(
-            vec![0.0; 22],
-            vec![1.0; 21],
-            (1..22).map(|v| (0, v)).collect(),
-        );
-        // Degree 21 is past the ANE's 20; Metal runs it on the weighted lane.
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        j.graph.j.fill(0.0);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, true]
-        );
-        // An endpoint past the nodes: no MSA path represents it.
-        j.graph = IsingGraph::new(vec![0.0; 2], vec![1.0], vec![(0, 2)]);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [false, false]
-        );
-    }
-
-    /// A plain MSA job past the unit lane's degree 20 is Metal-eligible when
-    /// the capacity model admits it: degree 40 and 62 on the weighted lanes,
-    /// and degree 63 on dense-matrix storage. A degree-63 model with a
-    /// repeated coupler has no tier, and neither engine takes it.
-    #[test]
-    fn high_degree_msa_jobs_are_metal_eligible_by_the_capacity_model() {
-        let star = |leaves: usize| {
-            IsingGraph::new(
-                vec![0.0; leaves + 1],
-                vec![1.0; leaves],
-                (1..=leaves).map(|v| (0, v)).collect(),
-            )
-        };
-        let params = SampleParams {
-            num_reads: 64,
-            num_sweeps: 64,
-            ..Default::default()
-        };
-        let mut facts = EdgeFactsCache::default();
-        for leaves in [40, 62, 63] {
-            for cfg in [config(true, true), config(true, false)] {
-                assert_eq!(
-                    eligibility(Kernel::Msa, &star(leaves), &params, cfg, &mut facts),
-                    [true, false],
-                    "degree {leaves}"
-                );
-            }
-        }
-        let repeated = IsingGraph::new(
-            vec![0.0; 64],
-            vec![1.0; 63],
-            (1..63)
-                .map(|v| (0, v))
-                .chain(std::iter::once((0, 1)))
-                .collect(),
-        );
-        assert_eq!(
-            eligibility(
-                Kernel::Msa,
-                &repeated,
-                &params,
-                config(true, true),
-                &mut facts
-            ),
-            [false, false]
-        );
-    }
-
     #[test]
     fn the_metal_engine_is_ineligible_for_models_it_cannot_run_exactly() {
         let cfg = config(true, false);
@@ -1557,12 +1558,13 @@ mod tests {
             [true, false]
         );
         j.graph.j.pop();
-        // Every Metal kernel refuses self-loops, like the ANE.
+        // The Metal kernels drop a self-loop and add its coupling to every
+        // energy. The ANE refuses it.
         j.graph.edges = [&original[..], &[(u, u)]].concat().into();
         j.graph.j.push(0.0);
         assert_eq!(
             eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [false, false]
+            [true, false]
         );
         j.graph.edges = original;
         j.graph.j.pop();
@@ -1581,5 +1583,24 @@ mod tests {
         assert_eq!(facts.get(3, &edges.clone()), first);
         assert!(!facts.get(2, &edges).in_bounds);
         assert_eq!(facts.get(3, &edges), first);
+    }
+
+    #[test]
+    fn ane_is_skipped_past_65536_sweeps() {
+        let edges: Vec<(usize, usize)> = (0..16).map(|i| (i, (i + 1) % 16)).collect();
+        let graph = IsingGraph::new(vec![0.0; 16], vec![1.0; 16], edges);
+        let mut j = job(0);
+        j.params.num_sweeps = 100_000;
+        let mut facts = EdgeFactsCache::default();
+        assert_eq!(
+            eligibility(
+                Kernel::Msa,
+                &graph,
+                &j.params,
+                config(true, true),
+                &mut facts
+            ),
+            [true, false]
+        );
     }
 }

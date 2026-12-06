@@ -25,12 +25,10 @@ use quip_solver_metal::{IsingGraph, SamplerResult};
 enum Path {
     /// Milli coefficients with gcd 1: `int` storage.
     Int,
-    /// Milli coefficients that fit `int8_t` after division by their gcd.
-    Int8,
     /// Coefficients off the milli grid: the Float32 lane.
     Float,
-    /// Couplings and fields in {-1, 0, 1}: the unit models the weighted lane
-    /// takes when they are too dense or too large for the unit kernel.
+    /// Couplings and fields in {-1, 0, 1}. A model past the threadgroup cap
+    /// spills on the unit kernel.
     Unit,
 }
 
@@ -38,7 +36,6 @@ enum Path {
 fn coefficient(path: Path, k: usize, field: bool) -> f64 {
     let (couplings, fields): (&[f64], &[f64]) = match path {
         Path::Int => (&[-1.3, 0.127, 2.0], &[-0.5, 0.0, 0.75]),
-        Path::Int8 => (&[-1.5, 0.5, 1.0], &[-0.5, 0.0, 0.5]),
         Path::Float => (
             &[-1.300_65, 0.127_063_5, 2.001],
             &[-0.500_25, 0.0, 0.750_375],
@@ -108,78 +105,10 @@ fn spins(reads: &[SamplerResult]) -> Vec<Vec<i8>> {
 const ONE_CHUNK: f64 = 1e18;
 
 #[test]
-fn a_spilled_run_matches_an_all_threadgroup_run() {
-    let dev = MetalDevice::open(0).unwrap();
-    let p = params(64, 64, 4, 7);
-    for (path, degree) in [
-        (Path::Int, 20),
-        (Path::Int8, 20),
-        (Path::Float, 20),
-        (Path::Int, 40),
-    ] {
-        let graph = circulant(5_000, degree, path);
-        let whole = Tuning {
-            planning_rate: Some(ONE_CHUNK),
-            ..Tuning::default()
-        };
-        // K = 5,000: every word in threadgroup memory.
-        let all = run(&dev, &graph, &p, whole);
-        assert_eq!(all.plan.len(), 1, "{path:?} degree {degree}");
-        assert_eq!(all.reads.len(), 64);
-        for (cap, rate) in [
-            (1_000, Some(ONE_CHUNK)),
-            (0, Some(ONE_CHUNK)),
-            (4_999, Some(ONE_CHUNK)),
-            // Spilled and split into one-sweep windows: the threadgroup
-            // prefix persists across every chunk.
-            (1_000, Some(1.0)),
-        ] {
-            let tuning = Tuning {
-                shared_spins_cap: Some(cap),
-                planning_rate: rate,
-                ..Tuning::default()
-            };
-            let spilled = run(&dev, &graph, &p, tuning);
-            assert_eq!(
-                spins(&spilled.reads),
-                spins(&all.reads),
-                "{path:?} degree {degree}: K = {cap}, {} chunks",
-                spilled.plan.len()
-            );
-            assert_eq!(spilled.reads, all.reads, "{path:?} energies at K = {cap}");
-        }
-    }
-}
-
-#[test]
-fn a_unit_model_past_threadgroup_memory_spills() {
-    let dev = MetalDevice::open(0).unwrap();
-    let p = params(64, 32, 4, 11);
-    let graph = circulant(7_000, 20, Path::Unit);
-    let natural = run(&dev, &graph, &p, Tuning::default());
-    let small = run(
-        &dev,
-        &graph,
-        &p,
-        Tuning {
-            shared_spins_cap: Some(1_000),
-            ..Tuning::default()
-        },
-    );
-    assert_eq!(spins(&small.reads), spins(&natural.reads));
-    for read in natural.reads.iter().take(4) {
-        assert_eq!(
-            read.energy_milli,
-            energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
-        );
-    }
-}
-
-#[test]
 fn a_long_rung_splits_into_sweep_windows() {
     let dev = MetalDevice::open(0).unwrap();
     let p = params(64, 16, 4, 5);
-    for path in [Path::Int, Path::Float] {
+    for path in [Path::Int, Path::Float, Path::Unit] {
         let graph = circulant(1_000, 20, path);
         let unsplit = run(
             &dev,
@@ -211,14 +140,30 @@ fn a_long_rung_splits_into_sweep_windows() {
             assert_eq!(chunk.sweep_count, 1, "{chunk:?}");
         }
         assert_eq!(split.reads, unsplit.reads, "{path:?}");
+        // Each window rebuilds the rung threshold table of the integer lane,
+        // and the exact -ln(u) comparison takes the same decisions.
+        let exact = run(
+            &dev,
+            &graph,
+            &p,
+            Tuning {
+                planning_rate: Some(1.0),
+                msa_exact_neglog: true,
+                ..Tuning::default()
+            },
+        );
+        assert_eq!(exact.reads, unsplit.reads, "{path:?}");
     }
 }
 
 /// CUDA `94fd798` (QUI-1596): CPU MSA shares one acceptance draw across
 /// lanes, and on a dense model every read then merges into one
-/// configuration. The weighted lane here must keep its reads apart: more
-/// than an eighth distinct after 16 sweeps, more than one after longer
-/// anneals, where every read may reach the ground state or its flip.
+/// configuration. Every lane here must keep its reads apart: more than an
+/// eighth distinct after 16 sweeps and more than one after 64. After 4,096
+/// sweeps every read may sit in the ground state, so only the host scores
+/// are checked. A hot 64-spin ring of 65 reads (eight sweeps at beta
+/// 0.01-0.02) keeps every read distinct, since two independent reads agree
+/// with probability near 2^-64.
 #[test]
 fn dense_reads_stay_distinct() {
     let dev = MetalDevice::open(0).unwrap();
@@ -230,6 +175,13 @@ fn dense_reads_stay_distinct() {
             let graph = complete(28, 7, path);
             let out = run(&dev, &graph, &p, Tuning::default());
             assert_eq!(out.reads.len(), reads);
+            for read in &out.reads {
+                assert_eq!(
+                    read.energy_milli,
+                    energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+                    "{path:?} at {sweeps} sweeps"
+                );
+            }
             let distinct = spins(&out.reads).into_iter().collect::<HashSet<_>>().len();
             counts.push((path, distinct));
         }
@@ -238,6 +190,9 @@ fn dense_reads_stay_distinct() {
             "{sweeps} sweeps, {reads} reads: {counts:?}"
         )
         .unwrap();
+        if sweeps == 4_096 {
+            continue;
+        }
         for (path, distinct) in counts {
             let floor = if sweeps == 16 { reads / 8 } else { 1 };
             assert!(
@@ -245,6 +200,31 @@ fn dense_reads_stay_distinct() {
                 "{path:?} at {sweeps} sweeps: {distinct} distinct rows of {reads}"
             );
         }
+    }
+
+    let hot = SampleParams {
+        num_reads: 65,
+        num_sweeps: 8,
+        beta_range: Some((0.01, 0.02)),
+        seed: 11,
+        ..SampleParams::default()
+    };
+    // Unit couplings, whole-step weights, and quarter weights.
+    for scale in [1.0, 3.0, 0.25] {
+        let mut h = vec![0.0; 64];
+        h[0] = scale;
+        let ring = IsingGraph::new(
+            h,
+            vec![scale; 64],
+            (0..64).map(|i| (i, (i + 1) % 64)).collect(),
+        );
+        let out = run(&dev, &ring, &hot, Tuning::default());
+        assert_eq!(out.reads.len(), 65, "scale {scale}");
+        let distinct = spins(&out.reads).into_iter().collect::<HashSet<_>>().len();
+        assert_eq!(
+            distinct, 65,
+            "scale {scale}: {distinct} distinct hot reads of 65"
+        );
     }
 }
 

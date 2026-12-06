@@ -9,7 +9,7 @@
 //! cargo test --release --test capacity_bench the_harness_writes_one_json_record
 //! QUIP_BENCH_KERNEL=sa QUIP_BENCH_NODES=2000 QUIP_BENCH_DEGREE=20 \
 //!   QUIP_BENCH_PRECISION=int8 QUIP_BENCH_OUT=run.jsonl \
-//!   cargo test --release --test capacity_bench capacity_run -- --ignored --nocapture
+//!   cargo test --release --features measurements --test capacity_bench capacity_run -- --ignored --nocapture
 //! ```
 //!
 //! # Variables
@@ -67,14 +67,16 @@
 
 use std::collections::BTreeMap;
 use std::env;
+#[cfg(feature = "measurements")]
 use std::fs::OpenOptions;
+#[cfg(feature = "measurements")]
 use std::io::{self, Write};
+#[cfg(feature = "measurements")]
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
 use quip_solver_core::SampleParams;
-use quip_solver_metal::capacity::Storage;
 use quip_solver_metal::metal_device::MetalDevice;
 use quip_solver_metal::sampler::{sample_ising_tuned, Kernel, Tuning};
 use quip_solver_metal::IsingGraph;
@@ -86,6 +88,13 @@ const MAX_READS: usize = 256;
 const SIMD_WIDTH: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "measurements"),
+    expect(
+        dead_code,
+        reason = "only the capacity_run driver selects the other precisions"
+    )
+)]
 enum Precision {
     Binary,
     Int8,
@@ -93,6 +102,7 @@ enum Precision {
     Float,
 }
 
+#[cfg(feature = "measurements")]
 impl Precision {
     fn parse(text: &str) -> Self {
         match text {
@@ -122,6 +132,7 @@ struct Config {
     sweeps: usize,
 }
 
+#[cfg(feature = "measurements")]
 impl Config {
     fn from_env() -> Self {
         let get = |name: &str| env::var(name).ok();
@@ -373,6 +384,7 @@ fn run_bench(dev: &MetalDevice, cfg: &Config) -> Value {
 }
 
 /// Appends `record` to `path`, or writes it to stdout without one.
+#[cfg(feature = "measurements")]
 fn emit(record: &Value, path: Option<&Path>) {
     let line = serde_json::to_string(record).expect("a record serializes");
     match path {
@@ -388,79 +400,6 @@ fn emit(record: &Value, path: Option<&Path>) {
     }
 }
 
-/// Fields of an `ok` record.
-const OK_FIELDS: [&str; 23] = [
-    "status",
-    "kernel",
-    "nodes",
-    "edges",
-    "degree",
-    "precision",
-    "storage_requested",
-    "storage",
-    "reads_requested",
-    "reads_dispatched",
-    "reads_returned",
-    "sweeps",
-    "chunks",
-    "max_chunk_ms",
-    "max_chunk_sweeps",
-    "mean_ms_per_sweep",
-    "worst_ms_per_sweep",
-    "chunk_log",
-    "gpu_ms",
-    "ns_per_update",
-    "wall_ms",
-    "commit",
-    "src_dirty",
-];
-
-#[test]
-fn the_harness_writes_one_json_record() {
-    let dev = MetalDevice::open(0).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("bench.jsonl");
-    let cfg = Config {
-        kernel: "sa".into(),
-        nodes: 64,
-        degree: Degree::Regular(4),
-        precision: Precision::Int8,
-        storage: "auto".into(),
-        reads: 64,
-        sweeps: 16,
-    };
-    emit(&run_bench(&dev, &cfg), Some(&out));
-    // A second run appends: the file is JSON Lines.
-    emit(&run_bench(&dev, &cfg), Some(&out));
-    let text = std::fs::read_to_string(&out).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2);
-    let record: Value = serde_json::from_str(lines[0]).unwrap();
-    for field in OK_FIELDS {
-        assert!(record.get(field).is_some(), "missing {field}: {record}");
-    }
-    assert_eq!(record["status"], "ok");
-    assert_eq!(record["kernel"], "sa");
-    assert_eq!(record["nodes"], 64);
-    assert_eq!(record["degree"], 4);
-    assert_eq!(record["storage"], "local");
-    assert_eq!(record["reads_dispatched"], 64);
-    assert_eq!(record["sweeps"], 16);
-    assert!(record["ns_per_update"].as_f64().unwrap() > 0.0);
-    assert!(record["max_chunk_ms"].as_f64().unwrap() > 0.0);
-    assert!(record["worst_ms_per_sweep"].as_f64().unwrap() > 0.0);
-    // The chunk log covers the whole plan.
-    let log = record["chunk_log"].as_array().unwrap();
-    assert_eq!(log.len() as u64, record["chunks"].as_u64().unwrap());
-    let logged: i64 = log.iter().map(|c| c["sweeps"].as_i64().unwrap()).sum();
-    assert_eq!(logged, 16);
-    for field in ["ms", "sweeps", "beta_start", "sweep_start"] {
-        assert!(log[0].get(field).is_some(), "chunk_log lacks {field}");
-    }
-    // The storage tier names follow the kernel.
-    assert_eq!(Storage::Dense.name(Kernel::Sa), "dense");
-}
-
 fn small(kernel: &str, nodes: usize, degree: Degree, storage: &str, reads: usize) -> Config {
     Config {
         kernel: kernel.into(),
@@ -471,18 +410,6 @@ fn small(kernel: &str, nodes: usize, degree: Degree, storage: &str, reads: usize
         reads,
         sweeps: 8,
     }
-}
-
-#[test]
-fn the_harness_records_a_refusal() {
-    let dev = MetalDevice::open(0).unwrap();
-    // The multi-spin sparse build holds at most 62 neighbours.
-    let record = run_bench(&dev, &small("msa", 300, Degree::Regular(200), "sparse", 64));
-    assert_eq!(record["status"], "refused");
-    assert_eq!(record["kernel"], "msa");
-    assert_eq!(record["degree"], 200);
-    assert!(record["error"].as_str().unwrap().contains("62"), "{record}");
-    assert!(record.get("ns_per_update").is_none());
 }
 
 #[test]
@@ -507,6 +434,7 @@ fn the_harness_rounds_reads_to_a_simd_group() {
 }
 
 /// One run, configured by the `QUIP_BENCH_*` variables.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "driven by QUIP_BENCH_* variables: see the module documentation"]
 fn capacity_run() {

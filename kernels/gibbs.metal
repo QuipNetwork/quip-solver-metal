@@ -19,7 +19,7 @@ typedef unsigned int uint;
 #if defined(QUIP_WIDE)
 typedef int coef_t;
 typedef int field_t;
-#define WIDE_ROW 2048
+#define NEGLOG_LEN 65536
 #elif defined(QUIP_FLOAT)
 // Real-valued models: float coefficients, float field, float heat-bath.
 // The host scores float samples from the original f64 graph.
@@ -32,15 +32,16 @@ typedef float field_t;
 #endif
 
 // Storage type of the `h` and `J` buffers. The QUIP_WIDE_I8 build (always with
-// QUIP_WIDE) holds each as `int8_t` and multiplies by the model's integer
-// scale, passed in buffer 26, as it reads, so every field stays milli `int`
-// and the reads equal the plain wide build's.
+// QUIP_WIDE) holds each as `int8_t` in scale units (the milli value divided
+// by the batch's common divisor s) and widens it to `int` as it reads, so
+// every field stays an `int` in scale units and the reads equal the plain
+// wide build's.
 #if defined(QUIP_WIDE_I8)
 typedef int8_t stored_t;
-#define COEF(v, s) (int(v) * (s))
+#define COEF(v) (int(v))
 #else
 typedef coef_t stored_t;
-#define COEF(v, s) (v)
+#define COEF(v) (v)
 #endif
 
 // QUIP_GIBBS_SPILL (the chromatic kernel only) keeps the first `shared_spins`
@@ -137,20 +138,19 @@ inline field_t compute_effective_field(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
 
     // Start with linear bias
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
 
     // Sum over neighbors: h_eff += sum_j(J_ij * x_j)
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = get_spin_packed(neighbor, packed_state);
         h_eff += field_t(Jij) * field_t(neighbor_spin);
     }
@@ -188,18 +188,17 @@ inline field_t compute_effective_field_shared(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
 
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
 
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = get_spin_shared(neighbor, shared_state);
         h_eff += field_t(Jij) * field_t(neighbor_spin);
     }
@@ -258,12 +257,27 @@ inline int8_t metropolis_update(
 }
 
 #ifdef QUIP_WIDE
-// Heat-bath from an integer field: `+1` exactly when `h_eff <= row[r]`.
+// Heat-bath rule: set +1 when f < -cut, set -1 when f > cut, and otherwise
+// set +1 when 2 * long(f) * beta_fixed < -table[r] with r = rng & (NEGLOG_LEN - 1).
+// |f| <= cut guarantees |2 * long(f) * beta_fixed| <= |table[0]|, far below i64::MAX
+// (Metal has no 64-bit multiply overflow trap).
 // The host binds update_mode 0 (heat-bath) for every Gibbs dispatch, so the
 // wide build has no Metropolis arm.
-inline int8_t gibbs_sample_wide(int h_eff, device const int* row, thread RngState &rng_state) {
+inline int8_t gibbs_sample_wide(
+    int h_eff,
+    long beta_fixed,
+    int cut,
+    device const long* table,
+    thread RngState &rng_state
+) {
+    if (h_eff < -cut) {
+        return 1;
+    }
+    if (h_eff > cut) {
+        return -1;
+    }
     uint rand_val = xoshiro128starstar(rng_state);
-    return (h_eff <= row[rand_val & (WIDE_ROW - 1)]) ? 1 : -1;
+    return (2L * long(h_eff) * beta_fixed < -table[rand_val & uint(NEGLOG_LEN - 1)]) ? 1 : -1;
 }
 #endif
 
@@ -283,7 +297,7 @@ kernel void block_gibbs_sampler(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                 // [num_problems] RNG seed of each problem
 
     // Beta schedule
     device const float* beta_schedule [[buffer(9)]],
@@ -318,10 +332,7 @@ kernel void block_gibbs_sampler(
     device uint* persistent_rng [[buffer(24)]],            // [num_threads * 4] xoshiro128** state
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(25)]],            // [num_betas * WIDE_ROW] heat-bath thresholds
-#endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(26)]],               // milli value of one stored unit
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] logit(u) table and (beta_fixed, cut) per problem and rung
 #endif
 
     // Thread info
@@ -329,9 +340,6 @@ kernel void block_gibbs_sampler(
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     // Compute global thread ID
     uint thread_id = threadgroup_pos.x * threads_per_group.x + thread_pos_in_group.x;
 
@@ -341,6 +349,11 @@ kernel void block_gibbs_sampler(
 
     // Determine which problem this thread is working on
     uint problem_id = thread_id / num_reads;
+    // This problem's own seed: a job's reads do not depend on its neighbours.
+    uint base_seed = seeds[problem_id];
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // Get CSR offsets for this specific problem
     int row_ptr_start = row_ptr_offsets[problem_id];
@@ -366,7 +379,10 @@ kernel void block_gibbs_sampler(
     if (beta_start == 0) {
         // ── First chunk: random initialization ──────────────
         // Initialize RNG with unique seed per thread (xoshiro128** with splitmix32 seeding)
-        rng_state = seed_rng((base_seed ? base_seed : 1u) ^ (thread_id * 2654435761u));
+        // The read's index within its problem, so the problem's slot in
+        // the batch does not change its stream.
+        uint read = thread_id - problem_id * uint(num_reads);
+        rng_state = seed_rng((base_seed ? base_seed : 1u) ^ (read * 2654435761u));
 
         // Generate random initial state (bit-packed)
         for (int byte_idx = 0; byte_idx < packed_size; byte_idx++) {
@@ -398,9 +414,11 @@ kernel void block_gibbs_sampler(
     int chunk_end = min(beta_start + beta_count, num_beta_values);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* row = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
 #endif
 
         for (int sweep = 0; sweep < sweeps_per_beta_val; sweep++) {
@@ -418,13 +436,13 @@ kernel void block_gibbs_sampler(
                     // Compute effective field: h_eff = h[var] + sum_j(J[var,j] * x[j])
                     field_t h_eff = compute_effective_field(
                         var, packed_state,
-                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals, coef_scale
+                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals
                     );
 
                     // Update spin based on mode
                     int8_t new_spin;
 #ifdef QUIP_WIDE
-                    new_spin = gibbs_sample_wide(h_eff, row, rng_state);
+                    new_spin = gibbs_sample_wide(h_eff, beta_fixed, cut, wide_accept, rng_state);
 #else
                     if (update_mode == 0) {
                         // Gibbs: Sample from conditional distribution
@@ -530,18 +548,17 @@ inline field_t compute_effective_field_unpacked(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
 
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
 
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = state[neighbor];
         h_eff += field_t(Jij) * field_t(neighbor_spin);
     }
@@ -583,18 +600,17 @@ inline field_t compute_effective_field_spill(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
 
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
 
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = get_spin_spill(neighbor, state, spill, shared_spins);
         h_eff += field_t(Jij) * field_t(neighbor_spin);
     }
@@ -615,7 +631,7 @@ kernel void block_gibbs_parallel(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                 // [num_problems] RNG seed of each problem
 
     // Beta schedule
     device const float* beta_schedule [[buffer(9)]],
@@ -651,18 +667,15 @@ kernel void block_gibbs_parallel(
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * group_size * 4]
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(25)]],            // [num_betas * WIDE_ROW] heat-bath thresholds
-#endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(26)]],               // milli value of one stored unit
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] logit(u) table and (beta_fixed, cut) per problem and rung
 #endif
 
     // A window [sweep_start, sweep_start + sweep_count) of every rung in this
     // chunk, so a rung too long for one dispatch splits across several.
-    constant int& sweep_start [[buffer(27)]],
-    constant int& sweep_count [[buffer(28)]],
+    constant int& sweep_start [[buffer(26)]],
+    constant int& sweep_count [[buffer(27)]],
 #ifdef QUIP_GIBBS_SPILL
-    constant int& shared_spins [[buffer(29)]],             // spins kept in threadgroup memory
+    constant int& shared_spins [[buffer(28)]],             // spins kept in threadgroup memory
 #endif
 
     // Thread info
@@ -670,9 +683,6 @@ kernel void block_gibbs_parallel(
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     // Each threadgroup handles one sample
     uint sample_id = threadgroup_pos.x;
     uint thread_in_group = thread_pos_in_group.x;
@@ -684,6 +694,11 @@ kernel void block_gibbs_parallel(
 
     // Determine which problem this sample belongs to
     uint problem_id = sample_id / num_reads;
+    // This problem's own seed: a job's reads do not depend on its neighbours.
+    uint base_seed = seeds[problem_id];
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // Get CSR offsets for this problem
     int row_ptr_start = row_ptr_offsets[problem_id];
@@ -717,7 +732,8 @@ kernel void block_gibbs_parallel(
         // ── First chunk: random initialization ──────────────
         // Initialize RNG with unique seed per thread (xoshiro128** with splitmix32 seeding)
         rng_state = seed_rng(
-            (base_seed ? base_seed : 1u) ^ (sample_id * 2654435761u) ^ (thread_in_group * 2246822519u)
+            (base_seed ? base_seed : 1u) ^ ((sample_id - problem_id * uint(num_reads)) * 2654435761u)
+            ^ (thread_in_group * 2246822519u)
         );
 
         // Collaboratively generate random initial state (unpacked)
@@ -757,9 +773,11 @@ kernel void block_gibbs_parallel(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* row = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
 #endif
 
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
@@ -777,19 +795,19 @@ kernel void block_gibbs_parallel(
 #ifdef QUIP_GIBBS_SPILL
                     field_t h_eff = compute_effective_field_spill(
                         var, shared_state, spill, shared_spins,
-                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals, coef_scale
+                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals
                     );
 #else
                     field_t h_eff = compute_effective_field_unpacked(
                         var, shared_state,
-                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals, coef_scale
+                        my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals
                     );
 #endif
 
                     // Update spin based on mode
                     int8_t new_spin;
 #ifdef QUIP_WIDE
-                    new_spin = gibbs_sample_wide(h_eff, row, rng_state);
+                    new_spin = gibbs_sample_wide(h_eff, beta_fixed, cut, wide_accept, rng_state);
 #else
                     if (update_mode == 0) {
                         // Gibbs sampling

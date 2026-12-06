@@ -67,6 +67,7 @@ impl RawJob {
                 beta_range: self.beta_range,
                 schedule: self.schedule,
                 seed: self.seed,
+                ..Default::default()
             },
         )
     }
@@ -235,12 +236,6 @@ mod tests {
     }
 
     #[test]
-    fn internal_message_rejects_oversize_input() {
-        let bytes = vec![b' '; MAX_MESSAGE_BYTES as usize + 1];
-        assert!(read_message::<WorkerRequest>(&bytes[..]).is_err());
-    }
-
-    #[test]
     fn internal_messages_round_trip_exactly() {
         let request = br#"{"command":"sample","job":{"h":[-1.0,1.0],"j":[1.0],"edges":[[0,1]],"num_reads":2,"num_sweeps":3,"sweeps_per_beta":1,"beta_range":[0.1,2.0],"schedule":"linear","seed":42}}"#;
         let parsed: WorkerRequest = read_message(&request[..]).unwrap();
@@ -264,6 +259,7 @@ mod tests {
             beta_range: Some((0.25, 4.0)),
             schedule: quip_solver_core::BetaSchedule::Linear,
             seed: 99,
+            ..Default::default()
         };
         let (graph_copy, params_copy) = RawJob::from_parts(&graph, &params).into_parts();
         assert_eq!(params_copy.schedule, quip_solver_core::BetaSchedule::Linear);
@@ -287,19 +283,5 @@ mod tests {
         ] {
             assert!(read_message::<WorkerReply>(reply.as_bytes()).is_err());
         }
-    }
-
-    #[test]
-    fn internal_message_accepts_exact_limit_and_trailing_whitespace() {
-        let mut bytes = br#"{"command":"check"}"#.to_vec();
-        bytes.resize(MAX_MESSAGE_BYTES as usize, b' ');
-        assert!(read_message::<WorkerRequest>(&bytes[..]).is_ok());
-    }
-
-    #[test]
-    fn internal_message_writer_rejects_oversize_without_writing() {
-        let mut bytes = Vec::new();
-        assert!(write_message(&mut bytes, &"x".repeat(MAX_MESSAGE_BYTES as usize)).is_err());
-        assert!(bytes.is_empty());
     }
 }

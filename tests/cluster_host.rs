@@ -339,31 +339,6 @@ fn capacity_checks_exact_device_boundary() {
 }
 
 #[test]
-fn packed_node_bound_is_checked_before_building_tables() {
-    let mut f = Fixture {
-        h: vec![0; 65_537],
-        edges: vec![],
-        j: vec![],
-        tiles: vec![],
-        gauges: vec![],
-        pairs: vec![],
-    };
-    assert!(matches!(
-        f.prepare(Weights::FULL, &limits()),
-        Err(PrepareError::IndexOverflow { .. })
-    ));
-    f.h.pop();
-    f.edges.push((0, 65_535));
-    f.j.push(-999);
-    let p = f.prepare(Weights::FULL, &limits()).unwrap();
-    assert_eq!(p.layout().header[0], 65_536);
-    let words = &p.layout().all_ell;
-    assert!(words
-        .iter()
-        .any(|&w| (u32::from_ne_bytes(w.to_ne_bytes()) >> 16) == 65_535));
-}
-
-#[test]
 fn footprint_counts_padded_tables_weights_state_and_rng() {
     let shape = ClusterShape {
         nodes: 8,

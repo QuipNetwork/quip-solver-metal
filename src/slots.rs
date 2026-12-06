@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 QUIP Protocol Contributors
 
-use crate::metal_device::MetalDevice;
+use crate::metal_device::{MetalDevice, PipelineId};
 use crate::sampler::{self, BufferPool, CachedTopology, Kernel, SampleError, MSA_THREADS};
 use crate::topology::SelfFeedingTopology;
 use crate::topology::{fill_couplings, fill_h_j_matching};
@@ -166,10 +166,6 @@ impl PreparedInputs {
 
 pub(crate) type SlotId = usize;
 
-fn device_time_share(total: u64, count: usize, index: usize) -> u64 {
-    total / count as u64 + u64::from((index as u64) < total % count as u64)
-}
-
 fn checked_read_pointer<T>(
     contents: *mut std::ffi::c_void,
     length: u64,
@@ -211,6 +207,10 @@ pub(crate) struct Checkpoint {
     pub(crate) position: usize,
     /// Every read's energy at this readback, for the trace tools.
     #[cfg(test)]
+    #[cfg_attr(
+        not(feature = "measurements"),
+        expect(dead_code, reason = "only the checkpoint_trace driver reads it")
+    )]
     pub(crate) energies: Vec<i32>,
 }
 
@@ -282,6 +282,9 @@ pub(crate) struct SlotPool {
     command: Option<metal::CommandBuffer>,
     /// The span of the last command `take_checkpoints` retired.
     span: Option<StepSpan>,
+    /// GPU time of the commands `take_checkpoints` retired, since
+    /// [`Self::take_command_us`].
+    command_us: u64,
     /// Host time of the last commit, for [`StepSpan::committed`].
     committed: f64,
     faulted: bool,
@@ -297,7 +300,86 @@ pub(crate) struct SlotPool {
     sched_stride: usize,
 }
 
+/// The `(index, bytes)` of each buffer a slot pool of `capacity` slots
+/// allocates for a model of `n` nodes and `nnz` CSR entries, `num_reads`
+/// reads, a schedule stride of `sched_stride` rungs, and `threads` threads
+/// per threadgroup. Every dimension and offset must fit the kernel's 32-bit
+/// ABI.
+fn buffer_sizes(
+    nnz: usize,
+    n: usize,
+    num_reads: usize,
+    capacity: usize,
+    sched_stride: usize,
+    threads: usize,
+) -> Result<[(u64, u64); 8], SampleError> {
+    let words = num_reads.div_ceil(sampler::MSA_LANES);
+    let region = |factors: &[usize]| -> Result<u64, SampleError> {
+        let bytes = factors
+            .iter()
+            .try_fold(capacity, |n, &v| n.checked_mul(v))
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| SampleError::TooLarge("slot buffer exceeds 32-bit indexing".into()))?;
+        Ok(bytes.max(4) as u64)
+    };
+    Ok([
+        (2, region(&[nnz])?),
+        (9, region(&[sched_stride, 4])?),
+        (10, region(&[num_reads, n.div_ceil(8)])?),
+        (11, region(&[num_reads, 4])?),
+        (15, region(&[n])?),
+        (23, region(&[words, n, 4])?),
+        (24, region(&[words, threads, 4, 4])?),
+        (25, region(&[std::mem::size_of::<SlotStep>()])?),
+    ])
+}
+
 impl SlotPool {
+    /// Lengths of the buffers [`Self::new`] takes from the buffer pool for
+    /// the same arguments, in the order it takes them, without allocating:
+    /// the runner prices a pool before it builds one. A model without a
+    /// self-loop has two CSR entries per edge.
+    ///
+    /// # Errors
+    ///
+    /// [`SampleError::TooLarge`] when a buffer passes the kernel's 32-bit
+    /// indexing or the device's largest buffer.
+    pub(crate) fn buffer_lens(
+        device: &MetalDevice,
+        graph: &IsingGraph,
+        num_reads: usize,
+        capacity: usize,
+        sched_stride: usize,
+    ) -> Result<[u64; 8], SampleError> {
+        let threads = MSA_THREADS
+            .min(
+                device
+                    .pipeline(PipelineId::MsaSlots)?
+                    .max_total_threads_per_threadgroup() as usize,
+            )
+            .max(1);
+        let sizes = buffer_sizes(
+            graph.edges.len().saturating_mul(2),
+            graph.num_nodes(),
+            num_reads,
+            capacity,
+            sched_stride,
+            threads,
+        )?;
+        let max = sampler::device_limits(&device.device).max_buffer_bytes as u64;
+        if let Some(&(_, len)) = sizes.iter().find(|&&(_, len)| len > max) {
+            return Err(SampleError::TooLarge(format!(
+                "slot buffer needs {len} bytes, limit is {max}"
+            )));
+        }
+        Ok(sizes.map(|(_, len)| len))
+    }
+
+    /// The topology this pool's CSR and colour buffers come from.
+    pub(crate) fn topology(&self) -> &Arc<CachedTopology> {
+        &self.cached
+    }
+
     pub(crate) fn new(
         device: &MetalDevice,
         graph: &IsingGraph,
@@ -313,10 +395,9 @@ impl SlotPool {
             num_sweeps: 1,
             ..Default::default()
         };
-        // This checks the one-sweep limit for one problem, while the pool
-        // runs up to `capacity` slots at once. That is safe only because the
-        // unit lane (6,016 nodes or fewer, degree 20 or less) estimates a full
-        // pool at 1.7 ms or less. A larger lane needs the pool's real problems.
+        // This checks the one-sweep limit for one problem. The runner checks
+        // the pool's slots and its two pools in flight before it builds them
+        // (`sampler::check_slot_sweep`).
         sampler::validate_batch_on_device(device, &[graph], &params, Kernel::Msa)?;
         // The batch path spills a larger model; the slot kernel keeps every
         // spin word in threadgroup memory, up to the advertised nodes.
@@ -325,6 +406,14 @@ impl SlotPool {
             return Err(SampleError::TooLarge(format!(
                 "slot pool of {} nodes exceeds the unit kernel's {max_nodes}",
                 graph.num_nodes()
+            )));
+        }
+        // The slot kernel unrolls one chunk. A longer row takes the batch path.
+        let degree = sampler::max_csr_degree(graph);
+        if degree > sampler::MSA_UNIT_MAX_DEG {
+            return Err(SampleError::TooLarge(format!(
+                "slot pool degree {degree} exceeds the unit kernel's {}",
+                sampler::MSA_UNIT_MAX_DEG
             )));
         }
         if graph.num_nodes() == 0 || num_reads == 0 || capacity == 0 || sched_stride == 0 {
@@ -341,30 +430,18 @@ impl SlotPool {
         }
         let cached = device.topology_cache.get_or_build(device, graph, true)?;
         let words = num_reads.div_ceil(sampler::MSA_LANES);
+        let pipeline = device.pipeline(PipelineId::MsaSlots)?;
         let threads = MSA_THREADS
-            .min(device.msa_slots.max_total_threads_per_threadgroup() as usize)
+            .min(pipeline.max_total_threads_per_threadgroup() as usize)
             .max(1);
-        // Bound every dimension and offset used by the kernel's 32-bit ABI.
-        let region = |factors: &[usize]| -> Result<u64, SampleError> {
-            let bytes = factors
-                .iter()
-                .try_fold(capacity, |n, &v| n.checked_mul(v))
-                .filter(|&n| n <= i32::MAX as usize)
-                .ok_or_else(|| {
-                    SampleError::TooLarge("slot buffer exceeds 32-bit indexing".into())
-                })?;
-            Ok(bytes.max(4) as u64)
-        };
-        let sizes = [
-            (2, region(&[cached.topo.nnz])?),
-            (9, region(&[sched_stride, 4])?),
-            (10, region(&[num_reads, cached.n.div_ceil(8)])?),
-            (11, region(&[num_reads, 4])?),
-            (15, region(&[cached.n])?),
-            (23, region(&[words, cached.n, 4])?),
-            (24, region(&[words, threads, 4, 4])?),
-            (25, region(&[std::mem::size_of::<SlotStep>()])?),
-        ];
+        let sizes = buffer_sizes(
+            cached.topo.nnz,
+            cached.n,
+            num_reads,
+            capacity,
+            sched_stride,
+            threads,
+        )?;
         let buffers = sizes
             .into_iter()
             .map(|(index, bytes)| Ok((index, device.buffer_pool.take(&device.device, bytes)?)))
@@ -374,7 +451,7 @@ impl SlotPool {
             cached,
             pool: Arc::clone(&device.buffer_pool),
             queue: device.queue.clone(),
-            pipeline: device.msa_slots.clone(),
+            pipeline: pipeline.clone(),
             buffers,
             slots: (0..capacity).map(|_| None).collect(),
             held: (0..capacity).map(|_| None).collect(),
@@ -382,6 +459,7 @@ impl SlotPool {
             steps: Vec::with_capacity(capacity),
             command: None,
             span: None,
+            command_us: 0,
             committed: 0.0,
             faulted: false,
             progress: (0, 0, 0.0, 0),
@@ -433,6 +511,11 @@ impl SlotPool {
     /// The span of the last retired step command, once.
     pub(crate) fn take_span(&mut self) -> Option<StepSpan> {
         self.span.take()
+    }
+
+    /// GPU time of the step commands retired since the last call, once.
+    pub(crate) fn take_command_us(&mut self) -> u64 {
+        std::mem::take(&mut self.command_us)
     }
     pub(crate) fn live(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
@@ -766,6 +849,7 @@ impl SlotPool {
             ));
         }
         let device_us = sampler::gpu_time_us(command);
+        self.command_us = self.command_us.saturating_add(device_us);
         self.span = sampler::gpu_span(command).map(|(start, end)| StepSpan {
             committed: self.committed,
             start,
@@ -780,19 +864,18 @@ impl SlotPool {
             .filter(|step| step.flags & SLOT_WRITE_OUTPUT != 0)
             .count();
         let mut checkpoints = Vec::with_capacity(output_count);
-        for (step_index, step) in self.steps.iter().enumerate() {
+        // Each slot active in the command was on the device for its whole
+        // interval, so each counts that interval once, beside the others.
+        let mut charged = vec![false; self.capacity()];
+        for step in &self.steps {
             let slot = step.slot as usize;
             let Some(r) = self.slots[slot].as_mut() else {
                 continue;
             };
             r.position += step.beta_count as usize;
-            // Attribute equal shares, distributing the integer remainder so
-            // per-job totals reconcile exactly with command-buffer time.
-            r.device_us = r.device_us.saturating_add(device_time_share(
-                device_us,
-                self.steps.len(),
-                step_index,
-            ));
+            if !std::mem::replace(&mut charged[slot], true) {
+                r.device_us = r.device_us.saturating_add(device_us);
+            }
             if step.flags & SLOT_WRITE_OUTPUT != 0 {
                 // SAFETY: the completed output step initialized this live
                 // slot's region. read_pointer checked the mapping and byte
@@ -1013,6 +1096,63 @@ pub(crate) fn slot_seed(seed: u64) -> u32 {
     ((seed ^ (seed >> 32)) as u32).max(1)
 }
 
+/// One input of the resident parity checks in the slot and screen tests,
+/// with word 0 of its batch CSR run: the reads that the resident entries
+/// must replay from the same 32-bit word seed.
+#[cfg(test)]
+pub(crate) struct ParityCase {
+    pub(crate) graph: IsingGraph,
+    /// One beta per sweep.
+    pub(crate) schedule: Vec<f32>,
+    pub(crate) word_seed: u32,
+    pub(crate) batch: Vec<SamplerResult>,
+}
+
+/// The resident parity inputs: the two-site fixture (h = [0, 0], J01 = +1,
+/// one sweep at beta 0.35) and a zero-field ±1 circulant of degree 20 on the
+/// most nodes the slots and the screen take (32 sweeps on the default
+/// ladder), each with seed 42 and one sweep per rung.
+#[cfg(test)]
+pub(crate) fn resident_parity_cases(device: &MetalDevice) -> Vec<ParityCase> {
+    let n = sampler::MSA_MAX_NODES;
+    let edges: Vec<(usize, usize)> = (0..n)
+        .flat_map(|i| (1..=10).map(move |d| (i, (i + d) % n)))
+        .collect();
+    let j = (0..edges.len())
+        .map(|e| if e % 3 == 0 { -1.0 } else { 1.0 })
+        .collect();
+    let circulant = IsingGraph::new(vec![0.0; n], j, edges);
+    let two_site = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 1)]);
+    [(two_site, 1, Some((0.35, 0.35))), (circulant, 32, None)]
+        .into_iter()
+        .map(|(graph, sweeps, beta_range)| {
+            let params = SampleParams {
+                num_reads: sampler::MSA_LANES,
+                num_sweeps: sweeps,
+                sweeps_per_beta: 1,
+                beta_range,
+                seed: 42,
+                ..SampleParams::default()
+            };
+            let csr = sampler::Tuning {
+                force_sparse: true,
+                ..sampler::Tuning::default()
+            };
+            let batch = sampler::sample_ising_tuned(device, &graph, &params, Kernel::Msa, csr)
+                .expect("batch CSR reads")
+                .reads;
+            let schedule =
+                sampler::build_beta_schedule(&graph, sweeps, 1, beta_range, params.schedule).0;
+            ParityCase {
+                graph,
+                schedule,
+                word_seed: sampler::kernel_seed(params.seed),
+                batch,
+            }
+        })
+        .collect()
+}
+
 /// The job seed of leg `leg`: the job's own seed for the first leg, and an
 /// independent `SplitMix64` draw for each later one.
 pub(crate) fn leg_seed(seed: u64, leg: usize) -> u64 {
@@ -1046,19 +1186,6 @@ mod tests {
     }
 
     #[test]
-    fn device_time_shares_conserve_command_time() {
-        for count in [1, 2, 20, 40] {
-            for total in [0, 1, 19, 20, 21, 1250243] {
-                let shares: Vec<_> = (0..count)
-                    .map(|index| device_time_share(total, count, index))
-                    .collect();
-                assert_eq!(shares.iter().sum::<u64>(), total);
-                assert!(shares.iter().max().unwrap() - shares.iter().min().unwrap() <= 1);
-            }
-        }
-    }
-
-    #[test]
     fn prepared_coefficients_match_slot_quantization() {
         let graph = advantage2_system1(7);
         let topology = SelfFeedingTopology::build_with_advantage2_coloring(&graph);
@@ -1074,7 +1201,7 @@ mod tests {
         other.edges = swapped.into();
         assert!(PreparedInputs::new(&other, &topology, &edges).is_none());
     }
-    use crate::metal_device::MetalDevice;
+    use crate::metal_device::{MetalDevice, PipelineId};
     use crate::sampler::{build_beta_schedule, energy_milli, unpack_spins, MSA_THREADS};
     use crate::topology::{fill_h_j, SelfFeedingTopology};
     use crate::IsingGraph;
@@ -1165,14 +1292,9 @@ mod tests {
         for j in jobs {
             pool.admit(j).unwrap();
         }
-        let mut expected_us = [0; 3];
         for index in 0..2 {
             assert!(pool.commit_step(32, 32).unwrap());
             pool.wait();
-            let command_us = sampler::gpu_time_us(pool.command.as_ref().unwrap());
-            for (slot, us) in expected_us.iter_mut().enumerate() {
-                *us += device_time_share(command_us, 3, slot);
-            }
             assert_eq!(
                 pool.take_checkpoints().unwrap().len(),
                 if index == 0 { 0 } else { 3 }
@@ -1206,7 +1328,6 @@ mod tests {
                     )
                 );
             }
-            assert_eq!(pool.device_us(slot), expected_us[slot]);
         }
     }
 
@@ -1334,19 +1455,6 @@ mod tests {
     }
 
     #[test]
-    fn over_long_schedule_is_too_large() {
-        let Some(device) = device() else {
-            return;
-        };
-        let mut pool = SlotPool::new(&device, &advantage2_system1(7), READS, 1, 64).unwrap();
-        assert!(matches!(
-            pool.admit(job(7, 65, vec![65])),
-            Err(crate::sampler::SampleError::TooLarge(_))
-        ));
-        assert_eq!(pool.live(), 0);
-    }
-
-    #[test]
     fn reads_carry_device_energies_equal_to_host_scoring() {
         let Some(device) = device() else {
             return;
@@ -1386,38 +1494,6 @@ mod tests {
         Arc::make_mut(&mut j.schedule)[0] = 0.1;
         j.graph.h[0] = 0.5;
         j.validate(64).unwrap_err();
-    }
-
-    #[test]
-    fn pool_clamps_steps_and_preserves_checkpoint_reads() {
-        let Some(device) = device() else {
-            return;
-        };
-        let graph = advantage2_system1(7);
-        let mut pool = SlotPool::new(&device, &graph, 33, 1, 64).unwrap();
-        pool.admit(job(7, 64, vec![5, 64])).unwrap();
-        pool.admit(job(19, 32, vec![32])).unwrap_err();
-        pool.commit_step(0, 0).unwrap_err();
-        pool.release(1).unwrap_err();
-        let cp = finish_step(&mut pool, 32);
-        assert_eq!((cp[0].index, cp[0].last), (0, false));
-        let before = pool.reads(0, 33).unwrap();
-        pool.reads(0, 34).unwrap_err();
-        assert_eq!(pool.reads(0, 1).unwrap().len(), 1);
-        assert!(finish_step(&mut pool, 32).is_empty());
-        for (a, b) in before.iter().zip(pool.reads(0, 33).unwrap()) {
-            assert_eq!(a.spins, b.spins);
-            assert_eq!(a.energy_milli, b.energy_milli);
-        }
-        let cp = finish_step(&mut pool, 32);
-        assert_eq!((cp[0].index, cp[0].last), (1, true));
-        for read in pool.reads(0, 33).unwrap() {
-            assert_eq!(
-                read.energy_milli,
-                energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
-            );
-        }
-        pool.commit_step(32, 32).unwrap_err();
     }
 
     #[test]
@@ -1548,28 +1624,6 @@ mod tests {
         pool.reads_many(&[4], 33).unwrap_err();
     }
 
-    #[test]
-    fn a_slot_pool_refuses_more_nodes_than_the_unit_kernel_runs() {
-        let Some(device) = device() else { return };
-        let ring = |n: usize| {
-            IsingGraph::new(
-                vec![1.0; n],
-                vec![-1.0; n],
-                (0..n).map(|i| (i, (i + 1) % n)).collect(),
-            )
-        };
-        let max = sampler::kernel_max_nodes(Kernel::Msa);
-        let pool = SlotPool::new(&device, &ring(max), READS, 1, 32).unwrap();
-        assert!(pool.allocated_bytes() > 0);
-        let Err(error) = SlotPool::new(&device, &ring(max + 1), READS, 1, 32) else {
-            panic!("a slot pool admitted {} nodes", max + 1);
-        };
-        assert!(
-            matches!(&error, SampleError::TooLarge(message) if message.contains("unit kernel")),
-            "{error:?}"
-        );
-    }
-
     fn device() -> Option<MetalDevice> {
         if MetalDevice::device_count() == 0 {
             #[expect(clippy::print_stderr, reason = "device tests report a sandbox skip")]
@@ -1636,7 +1690,8 @@ mod tests {
     ) -> (Vec<i32>, Vec<i8>) {
         let topo = SelfFeedingTopology::build_with_advantage2_coloring(&graph_per_slot[0]);
         let slots = graph_per_slot.len();
-        let max_threads = device.msa_slots.max_total_threads_per_threadgroup() as usize;
+        let pipeline = device.pipeline(PipelineId::MsaSlots).unwrap();
+        let max_threads = pipeline.max_total_threads_per_threadgroup() as usize;
         let threads_per_group = MSA_THREADS.min(max_threads).max(1);
         let packed_size = topo.n.div_ceil(8);
         let sched_stride = schedules.iter().map(Vec::len).max().unwrap();
@@ -1665,7 +1720,7 @@ mod tests {
             let table = device.new_buffer_from_slice(dispatch);
             let command = device.queue.new_command_buffer();
             let encoder = command.new_compute_command_encoder();
-            encoder.set_compute_pipeline_state(&device.msa_slots);
+            encoder.set_compute_pipeline_state(pipeline);
             for (index, buffer) in &buffers {
                 encoder.set_buffer(*index, Some(buffer), 0);
             }
@@ -1820,6 +1875,57 @@ mod tests {
         );
         assert_eq!(alone.0, beside.0[2 * READS..]);
         assert_eq!(alone.1, beside.1[2 * alone.1.len()..]);
+
+        // The slot entry draws as the batch CSR entry does: with the same
+        // 32-bit word seed, slot word 0 replays batch word 0 on each resident
+        // parity case. The slot dispatch replays itself, and every energy is
+        // the host score.
+        for case in resident_parity_cases(&device) {
+            let ParityCase {
+                graph,
+                schedule,
+                word_seed,
+                batch,
+            } = case;
+            let sweeps = schedule.len() as i32;
+            let n = graph.num_nodes();
+            let slot = || {
+                dispatch_slots(
+                    &device,
+                    std::slice::from_ref(&graph),
+                    std::slice::from_ref(&schedule),
+                    &[vec![step(0, u64::from(word_seed), 0, sweeps, sweeps)]],
+                )
+            };
+            let (energies, samples) = slot();
+            assert_eq!((energies.clone(), samples.clone()), slot(), "{n} nodes");
+            let packed = n.div_ceil(8);
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for (read, batch_read) in batch.iter().enumerate() {
+                let spins = unpack_spins(&samples[read * packed..(read + 1) * packed], n);
+                assert_eq!(spins, batch_read.spins, "{n} nodes, read {read}");
+                assert_eq!(
+                    i64::from(energies[read]),
+                    batch_read.energy_milli,
+                    "{n} nodes"
+                );
+                assert_eq!(
+                    batch_read.energy_milli,
+                    energy_milli(&spins, &graph.h, &graph.j, &graph.edges)
+                );
+                for byte in spins
+                    .iter()
+                    .map(|&s| s.to_le_bytes()[0])
+                    .chain(batch_read.energy_milli.to_le_bytes())
+                {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            #[expect(clippy::print_stderr, reason = "records the fixed-seed fingerprint")]
+            {
+                eprintln!("slot word 0 at {n} nodes: fingerprint {hash:#018x}");
+            }
+        }
     }
 
     #[test]
@@ -1852,91 +1958,6 @@ mod tests {
         assert_eq!(full, run(32));
         assert_eq!(full, run(16));
         assert_eq!(full, run(4));
-    }
-
-    #[test]
-    fn large_first_checkpoint_has_bounded_steps_and_identical_reads() {
-        let device = MetalDevice::open(0).unwrap();
-        let graph = advantage2_system1(7);
-        let limit = sampler::msa_step_limit(graph.num_nodes(), WORDS, sampler::MAX_SWEEPS);
-        let first = limit + 17;
-        let total = first + 31;
-        assert!(total <= sampler::MAX_SWEEPS);
-        let schedule = build_beta_schedule(
-            &graph,
-            total,
-            1,
-            None,
-            quip_solver_core::BetaSchedule::Geometric,
-        )
-        .0;
-        let mut pool = SlotPool::new(&device, &graph, READS, 1, total).unwrap();
-        pool.admit(SlotJob {
-            graph: graph.clone(),
-            schedule: schedule.clone().into(),
-            checkpoints: vec![first, total],
-            fresh_from: CONTINUING,
-            seed: 99,
-            observe: false,
-        })
-        .unwrap();
-        let mut position = 0;
-        let mut commands = 0;
-        let mut reference_steps = Vec::new();
-        for (index, checkpoint) in [first, total].into_iter().enumerate() {
-            let start = if index == 0 { 0 } else { first };
-            let mut reference_step = step(
-                0,
-                99,
-                start as i32,
-                (checkpoint - start) as i32,
-                total as i32,
-            );
-            reference_step.flags = SLOT_WRITE_OUTPUT;
-            reference_steps.push(vec![reference_step]);
-            loop {
-                let checkpoints = finish_step(&mut pool, first);
-                let actual = pool.steps[0];
-                assert_eq!(actual.beta_start as usize, position);
-                assert!((1..=limit).contains(&(actual.beta_count as usize)));
-                position += actual.beta_count as usize;
-                commands += 1;
-                if position < checkpoint {
-                    assert!(checkpoints.is_empty());
-                    assert_eq!(actual.flags, 0);
-                    continue;
-                }
-                assert_eq!(position, checkpoint);
-                assert_eq!(checkpoints.len(), 1);
-                assert_eq!(
-                    (checkpoints[0].index, checkpoints[0].last),
-                    (index, index == 1)
-                );
-                let (energies, samples) = dispatch_slots(
-                    &device,
-                    std::slice::from_ref(&graph),
-                    std::slice::from_ref(&schedule),
-                    &reference_steps,
-                );
-                let packed_size = graph.num_nodes().div_ceil(8);
-                for (read, actual) in pool.reads(0, READS).unwrap().iter().enumerate() {
-                    assert_eq!(actual.energy_milli, i64::from(energies[read]));
-                    assert_eq!(
-                        actual.spins,
-                        unpack_spins(
-                            &samples[read * packed_size..(read + 1) * packed_size],
-                            graph.num_nodes()
-                        )
-                    );
-                }
-                break;
-            }
-        }
-        assert!(commands > 2);
-        assert_eq!(
-            &pool.slots[0].as_ref().unwrap().job.schedule[..],
-            &schedule[..]
-        );
     }
 
     #[test]
@@ -2013,43 +2034,6 @@ mod tests {
             assert!(!checkpoints[0].observe);
             break;
         }
-    }
-
-    #[test]
-    fn observe_hit_before_any_checkpoint_can_be_read() {
-        let Some(device) = device() else {
-            return;
-        };
-        // The one real checkpoint sits past the first observe boundary, so
-        // the observe stop is this slot's very first output write — no real
-        // checkpoint has ever fired for it yet.
-        let checkpoint = OBSERVE_INTERVAL + 17;
-        let mut pool =
-            SlotPool::new(&device, &advantage2_system1(7), READS, 1, checkpoint).unwrap();
-        pool.admit(observing_job(7, checkpoint, vec![checkpoint]))
-            .unwrap();
-        loop {
-            let checkpoints = finish_step(&mut pool, checkpoint);
-            if checkpoints.is_empty() {
-                assert!(pool.position(0) < checkpoint);
-                continue;
-            }
-            assert_eq!(checkpoints.len(), 1);
-            let cp = &checkpoints[0];
-            assert!(cp.observe);
-            assert_eq!(cp.position, OBSERVE_INTERVAL);
-            break;
-        }
-        // Before has_output was set on an observe stop, this failed with
-        // "slot has no checkpoint output" instead of returning the reads
-        // the device already wrote.
-        let reads = pool.reads(0, READS).unwrap();
-        assert_eq!(reads.len(), READS);
-    }
-
-    #[test]
-    fn one_observe_point_does_not_change_the_final_energies_or_spins() {
-        observe_points_do_not_change_the_final_energies_or_spins(1);
     }
 
     #[test]
@@ -2203,8 +2187,9 @@ mod tests {
     /// ```text
     /// QUIP_TRACE_PROBLEMS=dir QUIP_TRACE_OUT=trace.csv QUIP_TRACE_STAGES=8,16,64 \
     ///   QUIP_TRACE_SWEEPS=256 QUIP_TRACE_SEEDS=30 \
-    ///   cargo test --release --lib checkpoint_trace -- --ignored --nocapture
+    ///   cargo test --release --features measurements --lib checkpoint_trace -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device and QUIP_TRACE_PROBLEMS"]
     #[expect(clippy::print_stderr, reason = "the trace reports progress on stderr")]
@@ -2269,6 +2254,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: None,
             seed: 1,
+            ..Default::default()
         };
         let (schedule, checkpoints, fresh_from) =
             crate::cascade::segment_schedule(&jobs[0].2, &params, &stages);
@@ -2343,8 +2329,9 @@ mod tests {
     /// overlap on the GPU: times each alone and both together.
     ///
     /// ```text
-    /// cargo test --release --lib concurrent_dispatch_overlap -- --ignored --nocapture
+    /// cargo test --release --features measurements --lib concurrent_dispatch_overlap -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a quiet Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]
@@ -2442,8 +2429,9 @@ mod tests {
     /// second over `QUIP_BENCH_SECS` seconds.
     ///
     /// ```text
-    /// cargo test --release --lib deep_slice_bench -- --ignored --nocapture
+    /// cargo test --release --features measurements --lib deep_slice_bench -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]

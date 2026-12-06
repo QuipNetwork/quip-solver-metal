@@ -5,23 +5,24 @@
 // DENSE-MATRIX SIMULATED ANNEALING
 // ==============================================================================
 // The host appends this file to kernels/sa.metal, so it reuses that file's
-// typedefs, `xorshift32`, and packed-spin helpers, and it always prepends
-// `#define QUIP_SA_GLOBAL 1`: each read keeps its packed spins and
-// `delta_energy` in the persistent buffers, interleaved by thread. Each
-// update reads one row of an N * N coupling matrix instead of a CSR row, so
+// typedefs, `SaRng` xoshiro128++ stream, and packed-spin helpers, and it
+// always prepends `#define QUIP_SA_GLOBAL 1`: each read keeps its packed
+// spins and `delta_energy` in the persistent buffers, interleaved by thread.
+// Each update reads one row of an N * N coupling matrix instead of a CSR row, so
 // the kernel holds a complete or near-complete model of any degree.
 //
 // Matrix element per build, row-major, one row per node:
-// - QUIP_WIDE_I8: `int8_t` times the integer `coef_scale` (buffer 23).
+// - QUIP_WIDE_I8: `int8_t` in scale units (the milli value divided by the
+//   batch's common divisor s).
 // - QUIP_FLOAT: `float`.
-// - QUIP_WIDE: milli `int`.
+// - QUIP_WIDE: `int` in scale units.
 // - otherwise: `int8_t`. A unit model runs here too, as the sparse SA
 //   kernels hold it.
-// The diagonal is zero: the host routes a model with a self-loop or a
-// repeated coupler to CSR storage.
+// The diagonal is zero: the host drops self-loops before upload and routes
+// a model with a repeated coupler to CSR storage.
 //
 // The reads equal the sparse kernel's for the same seed, bit for bit:
-// - Each thread is one read with the sparse kernel's seed, `xorshift32`
+// - Each thread is one read with the sparse kernel's seed, `SaRng`
 //   stream, sequential spin order, and acceptance rule, and it keeps a
 //   `delta_energy` per spin. A flip updates the delta of every neighbour
 //   of the row, an O(N) walk that adds to each delta exactly the term the
@@ -48,12 +49,11 @@ inline void matrix_group(
     device const matrix_elem_t* row,
     int base,
     int n,
-    int coef_scale,
     thread coef_t* coefficients
 ) {
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        coefficients[k] = (base + k < n) ? COEF(row[base + k], coef_scale) : coef_t(0);
+        coefficients[k] = (base + k < n) ? COEF(row[base + k]) : coef_t(0);
     }
 }
 
@@ -64,13 +64,12 @@ inline delta_t matrix_flip_energy(
     device const int8_t* packed_state,
     uint stride,
     device const matrix_elem_t* row,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
-    field_t energy = COEF(h_vals[var], coef_scale);
+    field_t energy = COEF(h_vals[var]);
     for (int base = 0; base < n; base += 8) {
         coef_t coefficients[8];
-        matrix_group(row, base, n, coef_scale, coefficients);
+        matrix_group(row, base, n, coefficients);
         int spin_bits = packed_state[uint(base >> 3) * stride];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -92,13 +91,12 @@ inline void matrix_update_neighbors(
     device const int8_t* packed_state,
     uint stride,
     device delta_t* delta_energy,
-    device const matrix_elem_t* row,
-    int coef_scale
+    device const matrix_elem_t* row
 ) {
     int multiplier = 4 * var_spin;
     for (int base = 0; base < n; base += 8) {
         coef_t coefficients[8];
-        matrix_group(row, base, n, coef_scale, coefficients);
+        matrix_group(row, base, n, coefficients);
         int spin_bits = packed_state[uint(base >> 3) * stride];
         delta_t deltas[8];
         #pragma unroll
@@ -136,7 +134,7 @@ kernel void sa_matrix_anneal(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                // [num_problems] RNG seed of each problem
 
     constant int& num_threads [[buffer(12)]],
     constant int& num_problems [[buffer(13)]],
@@ -152,30 +150,32 @@ kernel void sa_matrix_anneal(
     constant int& beta_count [[buffer(17)]],
     device int8_t* persistent_state [[buffer(18)]],        // packed spins, interleaved by thread
     device delta_t* persistent_delta_energy [[buffer(19)]], // delta_energy, interleaved by thread
-    constant int& sweep_start [[buffer(24)]],
-    constant int& sweep_count [[buffer(25)]],
-    device uint* persistent_rng [[buffer(20)]],            // [num_threads]
+    constant int& sweep_start [[buffer(23)]],
+    constant int& sweep_count [[buffer(24)]],
+    constant int& part_start [[buffer(25)]],               // first node block of this dispatch
+    constant int& part_count [[buffer(26)]],               // node blocks in this dispatch
+    constant int& num_parts [[buffer(27)]],                // node blocks in one sweep
+    device uint* persistent_rng [[buffer(20)]],            // [5 * num_threads]: four rng word planes, then sit-out node
     device int* persistent_energy [[buffer(21)]],          // [num_threads], always 0
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(22)]],            // [num_betas * WIDE_ROW] Metropolis thresholds
-#endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(23)]],               // milli value of one stored unit
+    device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] -ln(u) table and (beta_fixed, cut) per problem and rung
 #endif
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     uint thread_id = threadgroup_pos.x * threads_per_group.x + thread_pos_in_group.x;
     if (thread_id >= num_threads) {
         return;
     }
     uint problem_id = thread_id / num_reads;
+    // This problem's own seed: a job's reads do not depend on its neighbours.
+    uint base_seed = seeds[problem_id];
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // The matrix of one problem can pass 2^32 elements across a batch, so
     // its base is computed once in 64 bits; rows inside it index in 32.
@@ -191,37 +191,35 @@ kernel void sa_matrix_anneal(
     device int8_t* packed_state = &persistent_state[thread_id];
     device delta_t* delta_energy = &persistent_delta_energy[thread_id];
 
-    uint rng_state;
+    SaRng rng;
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta_val);
-    if (beta_start == 0 && sweep_start == 0) {
-        rng_state = (base_seed ? base_seed : 1u) ^ (thread_id * 12345u);
-        // A zero xorshift32 state is a fixed point; see pure_simulated_annealing.
-        if (rng_state == 0u) {
-            rng_state = 1u;
-        }
+    if (beta_start == 0 && sweep_start == 0 && part_start == 0) {
+        rng = sa_read_rng(base_seed, thread_id - problem_id * uint(num_reads));
         for (int byte_idx = 0; byte_idx < packed_size; byte_idx++) {
             packed_state[uint(byte_idx) * stride] = 0;
         }
         for (int var = 0; var < n; var++) {
-            uint rand_val = xorshift32(rng_state);
+            uint rand_val = rng.next();
             int8_t spin = (rand_val & 1) ? -1 : 1;
             set_spin_packed(var, spin, packed_state, stride);
         }
         for (int var = 0; var < n; var++) {
             delta_energy[uint(var) * stride] = matrix_flip_energy(
                 var, n, packed_state, stride,
-                my_matrix + uint(var) * row_elems, my_h_vals, coef_scale);
+                my_matrix + uint(var) * row_elems, my_h_vals);
         }
     } else {
-        rng_state = persistent_rng[thread_id];
+        rng.load(persistent_rng, uint(num_threads), thread_id);
     }
 
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* rung = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
         // log(1/2^32) is about -22.18, so a delta past 22.18/beta accepts
         // with probability below 2^-32.
         float threshold = 22.18f / beta;
@@ -229,21 +227,36 @@ kernel void sa_matrix_anneal(
 
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
             // The sparse kernel's node left out: one draw per sweep, made on
-            // the last sweep too, which leaves no node out.
-            uint sit_out_draw = xorshift32(rng_state);
-            bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
-            uint skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
-            for (int var = 0; var < n; var++) {
+            // the last sweep too, which leaves no node out. Part 0 draws it
+            // and stores it; a later part of the same sweep reloads it, so
+            // the stream is not drawn again.
+            uint skip;
+            ulong sit_out_slot = sa_plane_index(SA_SIT_OUT_PLANE, uint(num_threads), thread_id);
+            if (part_start == 0) {
+                uint sit_out_draw = rng.next();
+                bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
+                skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
+                persistent_rng[sit_out_slot] = skip;
+            } else {
+                skip = persistent_rng[sit_out_slot];
+            }
+            int block = (n + num_parts - 1) / num_parts;
+            int var_begin = part_start * block;
+            int var_end = min((part_start + part_count) * block, n);
+            for (int var = var_begin; var < var_end; var++) {
                 if (uint(var) == skip) {
                     continue;
                 }
                 delta_t de = delta_energy[uint(var) * stride];
 
 #ifdef QUIP_WIDE
+                // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
+                // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0], far below i64::MAX
+                // (Metal has no 64-bit multiply overflow trap).
                 bool flip_spin = de <= 0;
-                if (!flip_spin) {
-                    uint rand_val = xorshift32(rng_state);
-                    flip_spin = de <= rung[rand_val & (WIDE_ROW - 1)];
+                if (!flip_spin && de <= cut) {
+                    uint rand_val = rng.next();
+                    flip_spin = long(de) * beta_fixed < wide_accept[rand_val & uint(NEGLOG_LEN - 1)];
                 }
 #else
                 if (de >= threshold) continue;
@@ -252,7 +265,7 @@ kernel void sa_matrix_anneal(
                 if (de <= 0) {
                     flip_spin = true;
                 } else {
-                    uint rand_val = xorshift32(rng_state);
+                    uint rand_val = rng.next();
                     float prob = exp(-float(de) * beta);
                     float rand_normalized = float(rand_val) / 4294967295.0f;  // 2^32 - 1
                     if (prob > rand_normalized) {
@@ -265,7 +278,7 @@ kernel void sa_matrix_anneal(
                     int8_t var_spin = get_spin_packed(var, packed_state, stride);
                     matrix_update_neighbors(
                         n, var_spin, packed_state, stride, delta_energy,
-                        my_matrix + uint(var) * row_elems, coef_scale);
+                        my_matrix + uint(var) * row_elems);
                     flip_spin_packed(var, packed_state, stride);
                     delta_energy[uint(var) * stride] = -de;
                 }
@@ -273,9 +286,14 @@ kernel void sa_matrix_anneal(
         }
     }
 
-    persistent_rng[thread_id] = rng_state;
+    rng.store(persistent_rng, uint(num_threads), thread_id);
     persistent_energy[thread_id] = 0;
 
+    bool last = chunk_end >= num_betas && sweep_end >= sweeps_per_beta_val
+        && part_start + part_count >= num_parts;
+    if (!last) {
+        return;
+    }
     device int8_t* output = &final_samples[ulong(thread_id) * ulong(packed_size)];
     for (int byte_idx = 0; byte_idx < packed_size; byte_idx++) {
         output[byte_idx] = packed_state[uint(byte_idx) * stride];

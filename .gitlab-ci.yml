@@ -10,9 +10,31 @@ variables:
   # Downloadable binaries live in the generic package registry under this name.
   PKG: quip-solver-metal
 
-cache:
-  key: cargo-$CI_COMMIT_REF_SLUG
-  paths: [.cargo/, target/]
+# Pipelines run for branches and tags. A new commit on a branch cancels the
+# pipeline of the commit before it. A pipeline of the default branch or of a
+# tag always finishes.
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG
+      auto_cancel:
+        on_new_commit: none
+    - if: $CI_COMMIT_BRANCH
+
+default:
+  interruptible: true
+  timeout: 15m
+
+# The Cargo cache belongs to the two jobs that run Cargo. A new branch starts
+# from the cache of the default branch. The test job writes it and the build
+# reads it. Other jobs have no cache.
+.cargo-cache:
+  cache:
+    key: cargo-$CI_COMMIT_REF_SLUG
+    fallback_keys: [cargo-$CI_DEFAULT_BRANCH]
+    paths: [.cargo/registry/, .cargo/git/, .cargo/bin/, target/]
+    policy: pull-push
 
 # Shared macOS runner setup. This crate depends on Metal and IOKit and does not
 # build on any other platform (`compile_error!` in `src/lib.rs`), so there is no
@@ -33,14 +55,36 @@ cache:
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.97.1 --no-modify-path
     - source "$CARGO_HOME/env"
 
+# A tag publishes the commit that the default branch already tested, so a tag
+# pipeline runs no test job. This job fails a tag on any other commit. It needs
+# git only, so it skips the Rust setup of `.macos`.
+tag-on-main:
+  tags: [macos, arm64]
+  stage: test
+  needs: []
+  cache: []
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: $CI_COMMIT_TAG
+  script:
+    - git fetch --quiet origin "$CI_DEFAULT_BRANCH"
+    - git merge-base --is-ancestor "$CI_COMMIT_SHA" FETCH_HEAD
+
 # Lint, format and the fast test suite, including the tests that need a real
 # GPU. The runner is a Mac with Metal, so no device test is skipped. Tests that
 # take more than ten seconds sit behind the `long-tests` feature. The deadline
 # is ten seconds as a warning and thirty seconds as a failure for every test.
+# The tests share the one Metal device of the runner and compare device memory
+# and timings, so a second test job on the same card disturbs them. The
+# resource group runs one test job at a time across the project.
 test:
-  extends: .macos
+  extends: [.macos, .cargo-cache]
   stage: test
   timeout: 30m
+  resource_group: metal-card
+  rules:
+    - if: $CI_COMMIT_BRANCH
   variables:
     # libtest's --ensure-time is unstable and requires RUSTC_BOOTSTRAP.
     RUSTC_BOOTSTRAP: "1"
@@ -52,11 +96,13 @@ test:
     - cargo fmt --check
     - cargo clippy --all-targets --all-features -- -D warnings
     - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
-    # The conformance and lease tests build the binaries themselves; building
-    # them here, in the same profile, keeps that build out of the test times.
+    # The integration tests launch the debug binaries through
+    # `CARGO_BIN_EXE_*`. The build job reads the release binaries from this
+    # job's cache.
     - cargo build --bins
     - cargo build --release --bins
     - cargo test -- --test-threads=1 -Z unstable-options --ensure-time
+    - cargo test --manifest-path crates/ane-miner/Cargo.toml -- --test-threads=1 -Z unstable-options --ensure-time
 
 .build:
   stage: build
@@ -64,12 +110,17 @@ test:
     paths: [dist/]
     expire_in: 1 week
 
-# Binaries are cut for tagged releases only; branch and MR pipelines stop at
-# the `test` stage.
+# Branch pipelines run the build to exercise the packaging commands. Only a tag
+# uploads and releases the binaries. The build shares no artifact with the test
+# job, so it starts with the pipeline. On a tag it waits for tag-on-main.
 build-macos-arm64:
-  extends: [.build, .macos]
+  extends: [.build, .macos, .cargo-cache]
+  needs: [{job: tag-on-main, optional: true}]
+  cache:
+    policy: pull
   rules:
     - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH
   script:
     - cargo build --release --bins
     - mkdir -p dist
@@ -77,6 +128,10 @@ build-macos-arm64:
     - cp target/release/quip-metal-gibbs dist/quip-metal-gibbs-darwin-arm64
     - cp target/release/quip-metal-msa dist/quip-metal-msa-darwin-arm64
     - cp target/release/quip-metal-otsuka dist/quip-metal-otsuka-darwin-arm64
+    - cp target/release/quip-metal-msa-descent dist/quip-metal-msa-descent-darwin-arm64
+    - cp target/release/quip-metal-flow-loops dist/quip-metal-flow-loops-darwin-arm64
+    - cp target/release/quip-metal-dipolar dist/quip-metal-dipolar-darwin-arm64
+    - cp target/release/quip-metal-bench dist/quip-metal-bench-darwin-arm64
 
 # On a tag: upload the built binaries to the generic package registry, then cut
 # a Release linking them as downloadable assets. `build-macos-arm64` is not
@@ -84,7 +139,9 @@ build-macos-arm64:
 # than quietly publishing a release with no binaries.
 upload:
   stage: release
-  image: curlimages/curl:latest
+  image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+  interruptible: false
+  needs: [build-macos-arm64]
   rules:
     - if: $CI_COMMIT_TAG
   before_script: []
@@ -102,7 +159,8 @@ upload:
 
 release:
   stage: release
-  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  image: registry.gitlab.com/gitlab-org/release-cli:v0.24.0@sha256:3f52d526f48e8d10625c722fa6d6423ee82aadeae1b1aa91f07b62551d96dacf
+  interruptible: false
   tags: [docker, amd64]
   rules:
     - if: $CI_COMMIT_TAG
@@ -115,4 +173,8 @@ release:
         --assets-link "{\"name\":\"quip-metal-sa-darwin-arm64\",\"url\":\"${base}/quip-metal-sa-darwin-arm64\"}" \
         --assets-link "{\"name\":\"quip-metal-gibbs-darwin-arm64\",\"url\":\"${base}/quip-metal-gibbs-darwin-arm64\"}" \
         --assets-link "{\"name\":\"quip-metal-msa-darwin-arm64\",\"url\":\"${base}/quip-metal-msa-darwin-arm64\"}" \
-        --assets-link "{\"name\":\"quip-metal-otsuka-darwin-arm64\",\"url\":\"${base}/quip-metal-otsuka-darwin-arm64\"}"
+        --assets-link "{\"name\":\"quip-metal-otsuka-darwin-arm64\",\"url\":\"${base}/quip-metal-otsuka-darwin-arm64\"}" \
+        --assets-link "{\"name\":\"quip-metal-msa-descent-darwin-arm64\",\"url\":\"${base}/quip-metal-msa-descent-darwin-arm64\"}" \
+        --assets-link "{\"name\":\"quip-metal-flow-loops-darwin-arm64\",\"url\":\"${base}/quip-metal-flow-loops-darwin-arm64\"}" \
+        --assets-link "{\"name\":\"quip-metal-dipolar-darwin-arm64\",\"url\":\"${base}/quip-metal-dipolar-darwin-arm64\"}" \
+        --assets-link "{\"name\":\"quip-metal-bench-darwin-arm64\",\"url\":\"${base}/quip-metal-bench-darwin-arm64\"}"
