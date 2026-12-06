@@ -36,7 +36,7 @@ path = "src/bin/quip_metal_otsuka.rs"
 # this one line covers all three.
 [dependencies]
 quip-solver-ane = { path = "crates/ane-miner" }
-quip-solver-core = "0.0.15"
+quip-solver-core = "0.0.16-rc2"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync"] }
@@ -61,8 +61,13 @@ objc = "0.2"
 [features]
 long-tests = []
 
+# The transitive block 0.1.6 crate declares an uninhabited extern static.
+# Keep its API and implementation, with an inhabited opaque FFI type.
+[patch.crates-io]
+block = { path = "vendor/block" }
+
 [dev-dependencies]
-quip-solver-conformance = "0.0.15"
+quip-solver-conformance = "0.0.16-rc2"
 tonic = "=0.12.3"
 tokio-stream = { version = "=0.1.19", features = ["net"] }
 tempfile = "3.27.0"

@@ -3,11 +3,13 @@
 
 //! Pack validated motifs and energy layers into bounded device arrays.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
-use super::{key, Edge, GraphError, Model, Motifs, OtsukaGraph, Weights};
+use super::{GraphError, Model, Motifs, OtsukaGraph, Topology, Weights};
 
-use crate::capacity::{cluster_footprint, ClusterShape, DeviceLimits, Footprint};
+use crate::capacity::{
+    cluster_ell_slots, cluster_footprint, ClusterShape, DeviceLimits, Footprint,
+};
 use quip_solver_core::families::FamilyContext;
 use quip_solver_core::ising_generators::descriptor::Contract;
 use quip_solver_core::ising_generators::ice::twisted_dimer::local_gauges;
@@ -24,6 +26,20 @@ pub const MAX_ELL_ENTRIES: usize = i32::MAX as usize;
 
 /// Component sums use signed int atomic addition (`gpucluster.cu:233`).
 const MAX_COMPONENT_FIELD: u64 = i32::MAX as u64;
+
+/// Scale of the weak couplings in the anneal model of a session job, as the
+/// CUDA miner runs; `QUIP_OTSUKA_WEAK_SCALE` overrides it. At 160 reads x
+/// 65,536 sweeps on winning qblock 748 (2026-11-17), scales 1.0, 1.5, 2.0
+/// and 3.0 reached -5,062.3k, -5,070.9k, -5,065.0k and -5,026.5k.
+const WEAK_SCALE: f64 = 1.5;
+
+/// `QUIP_OTSUKA_WEAK_SCALE` when it is set to a number, else `default`.
+fn weak_scale(default: f64) -> f64 {
+    std::env::var("QUIP_OTSUKA_WEAK_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(default)
+}
 
 /// A rejection before device allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -75,8 +91,8 @@ pub enum SpinError {
 
 /// Upload arrays for `Dev` in `gpucluster.cu:68-74`, in device node order.
 /// All int arrays are 32-bit. Gauges upload as signed bytes, not file int32.
-/// Tile, pair, and gauge arrays are flat for aligned device allocation and
-/// reinterpretation as `int4`, `int2`, and `char4` respectively.
+/// Tile, pair, gauge, and ELL arrays are flat for aligned device allocation
+/// and reinterpretation as `int4`, `int2`, `char4`, and `int4` respectively.
 #[derive(Debug)]
 pub struct DeviceLayout {
     /// `[n, tiles, links, weak_width, all_width, colors]` (`gpucluster.cu:15-18`).
@@ -87,13 +103,11 @@ pub struct DeviceLayout {
     pub gauges: Vec<i8>,
     /// Two node indices per metadata pair.
     pub pairs: Vec<i32>,
-    /// Nonzero residual degree per node.
-    pub weak_deg: Vec<i32>,
-    /// Slot-major packed residual adjacency, padded with zero words.
+    /// Packed residual adjacency in four-slot groups, padded with zero words;
+    /// see [`ell_slot`].
     pub weak_ell: Vec<i32>,
-    /// Nonzero original degree per node.
-    pub all_deg: Vec<i32>,
-    /// Slot-major packed original adjacency, padded with zero words.
+    /// Packed original adjacency in four-slot groups, padded with zero words;
+    /// see [`ell_slot`].
     pub all_ell: Vec<i32>,
     /// Contiguous color offsets, including zero and the final node count.
     pub color_off: Vec<i32>,
@@ -110,8 +124,6 @@ pub struct DeviceLayout {
 pub struct PreparedGraph {
     original: OtsukaGraph,
     layout: DeviceLayout,
-    device_to_original: Vec<usize>,
-    original_to_device: Vec<usize>,
     footprint: Footprint,
 }
 
@@ -132,36 +144,93 @@ impl PreparedGraph {
         limits: &DeviceLimits,
         anneals: usize,
     ) -> Result<Self, PrepareError> {
-        let original = OtsukaGraph::new(model, motifs, weights)?;
-        let n = original.n;
+        Self::build(
+            OtsukaGraph::new(model, motifs, weights)?,
+            limits,
+            anneals,
+            weak_scale(1.0),
+        )
+    }
+
+    /// [`Self::new`] on a checked topology, for the salts of one lease:
+    /// `h_milli` has one field per node of `topology` and `j_milli` one
+    /// coupling per edge.
+    ///
+    /// # Errors
+    /// The errors of [`Self::new`].
+    pub fn on(
+        topology: Arc<Topology>,
+        h_milli: &[i32],
+        j_milli: &[i32],
+        motifs: &Motifs<'_>,
+        weights: Weights,
+        limits: &DeviceLimits,
+        anneals: usize,
+    ) -> Result<Self, PrepareError> {
+        Self::on_scaled(
+            topology,
+            h_milli,
+            j_milli,
+            motifs,
+            weights,
+            limits,
+            anneals,
+            weak_scale(1.0),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments of `on` and a scale"
+    )]
+    fn on_scaled(
+        topology: Arc<Topology>,
+        h_milli: &[i32],
+        j_milli: &[i32],
+        motifs: &Motifs<'_>,
+        weights: Weights,
+        limits: &DeviceLimits,
+        anneals: usize,
+        scale: f64,
+    ) -> Result<Self, PrepareError> {
+        Self::build(
+            OtsukaGraph::on(topology, h_milli, j_milli, motifs, weights)?,
+            limits,
+            anneals,
+            scale,
+        )
+    }
+
+    /// Prepare the device arrays, with the weak couplings (|J| < 500 milli)
+    /// of the anneal model scaled by `scale`. Energies stay exact.
+    fn build(
+        original: OtsukaGraph,
+        limits: &DeviceLimits,
+        anneals: usize,
+        scale: f64,
+    ) -> Result<Self, PrepareError> {
+        let weights = original.weights;
+        let n = original.num_nodes();
         if n > MAX_PACKED_NODES {
             return Err(PrepareError::IndexOverflow { array: "nodes" });
         }
         if anneals == 0 {
             return Err(PrepareError::EmptyLaunch);
         }
-        check_residual_sum(original.weak_edges.iter().map(|edge| edge.2))?;
-        let (color_off, device_to_original, original_to_device) = coloring(&original);
-        let all_rows = rows(n, &original.edges, &original_to_device);
+        check_residual_sum(original.weak.iter().copied())?;
+        let coloring = original.topology.coloring();
+        let ends = original.topology.ends();
+        let inverse = &coloring.original_to_device;
+        let all_deg = degrees(n, ends, &original.j, inverse);
         // Keep original edge order for the residual ELL, as prep.py does.
-        let residual: HashMap<_, _> = original
-            .weak_edges
-            .iter()
-            .map(|&(u, v, j)| (key(u, v), j))
-            .collect();
-        let weak_edges: Vec<_> = original
-            .edges
-            .iter()
-            .map(|&(u, v, _)| (u, v, residual.get(&key(u, v)).copied().unwrap_or(0)))
-            .collect();
-        let weak_rows = rows(n, &weak_edges, &original_to_device);
+        let weak_deg = degrees(n, ends, &original.weak, inverse);
         let shape = ClusterShape {
             nodes: n,
             tiles: original.tiles.len(),
             links: original.pairs.len(),
-            weak_width: weak_rows.iter().map(Vec::len).max().unwrap_or(0),
-            all_width: all_rows.iter().map(Vec::len).max().unwrap_or(0),
-            colors: color_off.len() - 1,
+            weak_width: weak_deg.iter().copied().max().unwrap_or(0),
+            all_width: all_deg.iter().copied().max().unwrap_or(0),
+            colors: coloring.offsets.len() - 1,
         };
         check_widths(shape)?;
         let footprint = cluster_footprint(shape);
@@ -171,8 +240,27 @@ impl PreparedGraph {
                 budget: limits.usable_bytes(),
             });
         }
-        let (weak_deg, weak_ell) = ell(&weak_rows, shape.weak_width)?;
-        let (all_deg, all_ell) = ell(&all_rows, shape.all_width)?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a weak coupling is below 500 milli and the scale is small"
+        )]
+        let scaled = |j: i32| {
+            if j.abs() < 500 {
+                (f64::from(j) * scale).round() as i32
+            } else {
+                j
+            }
+        };
+        let dev_j: Vec<i32> = original.j.iter().map(|&j| scaled(j)).collect();
+        let dev_weak: Vec<i32> = original
+            .j
+            .iter()
+            .zip(&original.weak)
+            .map(|(&j, &w)| if j.abs() < 500 { scaled(w) } else { w })
+            .collect();
+        let weak_ell = ell(ends, &dev_weak, inverse, &weak_deg)?;
+        let all_ell = ell(ends, &dev_j, inverse, &all_deg)?;
+        let original_to_device = inverse;
         let id = |u: usize| int_index(original_to_device[u], "motif node");
         let tiles = original
             .tiles
@@ -205,13 +293,12 @@ impl PreparedGraph {
             tiles,
             gauges,
             pairs,
-            weak_deg,
             weak_ell,
-            all_deg,
             all_ell,
-            color_off: color_off
-                .into_iter()
-                .map(|off| int_index(off, "color offsets"))
+            color_off: coloring
+                .offsets
+                .iter()
+                .map(|&off| int_index(off, "color offsets"))
                 .collect::<Result<_, _>>()?,
             h: vec![0; n],
             tile_w: vec![weights.tile_milli; shape.tiles],
@@ -220,8 +307,6 @@ impl PreparedGraph {
         Ok(Self {
             original,
             layout,
-            device_to_original,
-            original_to_device,
             footprint,
         })
     }
@@ -241,6 +326,24 @@ impl PreparedGraph {
         limits: &DeviceLimits,
         anneals: usize,
     ) -> Result<Self, PrepareError> {
+        Self::from_instance_scaled(
+            instance,
+            contract,
+            weights,
+            limits,
+            anneals,
+            weak_scale(1.0),
+        )
+    }
+
+    fn from_instance_scaled(
+        instance: &Instance,
+        contract: &Contract,
+        weights: Weights,
+        limits: &DeviceLimits,
+        anneals: usize,
+        scale: f64,
+    ) -> Result<Self, PrepareError> {
         if contract.family_id != TWISTED_DIMER_V1.family_id
             || contract.revision != TWISTED_DIMER_V1.revision
         {
@@ -248,24 +351,68 @@ impl PreparedGraph {
         }
         let (tiles, gauges) = local_gauges(instance).ok_or(PrepareError::Metadata)?;
         let pairs = metadata_pairs(instance.metadata()).ok_or(PrepareError::Metadata)?;
-        Self::new(
-            &Model {
-                h_milli: instance.h(),
-                edges: instance.edges(),
-                j_milli: instance.j(),
-            },
-            &Motifs {
-                tiles: &tiles,
-                gauges: &gauges,
-                pairs: &pairs,
-            },
+        let motifs = Motifs {
+            tiles: &tiles,
+            gauges: &gauges,
+            pairs: &pairs,
+        };
+        // The salts of a lease share their nodes and edges. An edge list
+        // that fails its checks goes through `new`, which reports the first
+        // error in the order of the CPU port.
+        match Topology::shared(instance.h().len(), instance.edges()) {
+            Ok(topology) => Self::on_scaled(
+                topology,
+                instance.h(),
+                instance.j(),
+                &motifs,
+                weights,
+                limits,
+                anneals,
+                scale,
+            ),
+            Err(_) => Self::build(
+                OtsukaGraph::new(
+                    &Model {
+                        h_milli: instance.h(),
+                        edges: instance.edges(),
+                        j_milli: instance.j(),
+                    },
+                    &motifs,
+                    weights,
+                )?,
+                limits,
+                anneals,
+                scale,
+            ),
+        }
+    }
+
+    /// Prepare a salt that a family lease generated, with the weak couplings
+    /// scaled by 1.5 as for session jobs; `QUIP_OTSUKA_WEAK_SCALE`
+    /// overrides the scale.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::from_instance`].
+    pub fn from_lease(
+        instance: &Instance,
+        contract: &Contract,
+        weights: Weights,
+        limits: &DeviceLimits,
+        anneals: usize,
+    ) -> Result<Self, PrepareError> {
+        Self::from_instance_scaled(
+            instance,
+            contract,
             weights,
             limits,
             anneals,
+            weak_scale(WEAK_SCALE),
         )
     }
 
     /// Read the bound canonical instance supplied by a lease or explicit job.
+    /// The anneal model scales the weak couplings by 1.5, as the CUDA miner
+    /// runs; `QUIP_OTSUKA_WEAK_SCALE` overrides the scale.
     ///
     /// # Errors
     /// Returns the same errors as [`Self::from_instance`].
@@ -275,12 +422,13 @@ impl PreparedGraph {
         limits: &DeviceLimits,
         anneals: usize,
     ) -> Result<Self, PrepareError> {
-        Self::from_instance(
+        Self::from_instance_scaled(
             family.instance(),
             family.contract(),
             weights,
             limits,
             anneals,
+            weak_scale(WEAK_SCALE),
         )
     }
 
@@ -299,13 +447,13 @@ impl PreparedGraph {
     /// Device position to original position: `device[k] = original[perm[k]]`.
     #[must_use]
     pub fn device_to_original(&self) -> &[usize] {
-        &self.device_to_original
+        &self.original.topology.coloring().device_to_original
     }
 
     /// Original position to device position, the explicit inverse permutation.
     #[must_use]
     pub fn original_to_device(&self) -> &[usize] {
-        &self.original_to_device
+        &self.original.topology.coloring().original_to_device
     }
 
     /// Checked device allocation estimate for the requested concurrent anneals.
@@ -315,7 +463,7 @@ impl PreparedGraph {
     }
 
     fn check_spins(&self, spins: &[i8]) -> Result<(), SpinError> {
-        if spins.len() != self.original.n {
+        if spins.len() != self.original.num_nodes() {
             return Err(SpinError::Length);
         }
         if let Some(node) = spins.iter().position(|&s| s != 1 && s != -1) {
@@ -331,7 +479,7 @@ impl PreparedGraph {
     pub fn permute(&self, spins: &[i8]) -> Result<Vec<i8>, SpinError> {
         self.check_spins(spins)?;
         Ok(self
-            .device_to_original
+            .device_to_original()
             .iter()
             .map(|&old| spins[old])
             .collect())
@@ -344,7 +492,7 @@ impl PreparedGraph {
     pub fn unpermute(&self, spins: &[i8]) -> Result<Vec<i8>, SpinError> {
         self.check_spins(spins)?;
         Ok(self
-            .original_to_device
+            .original_to_device()
             .iter()
             .map(|&new| spins[new])
             .collect())
@@ -405,8 +553,18 @@ fn check_widths(shape: ClusterShape) -> Result<(), PrepareError> {
     for (array, count) in [
         ("tile indices", shape.tiles.saturating_mul(4)),
         ("pair indices", shape.links.saturating_mul(2)),
-        ("weak ELL", shape.nodes.saturating_mul(shape.weak_width)),
-        ("all ELL", shape.nodes.saturating_mul(shape.all_width)),
+        (
+            "weak ELL",
+            shape
+                .nodes
+                .saturating_mul(cluster_ell_slots(shape.weak_width)),
+        ),
+        (
+            "all ELL",
+            shape
+                .nodes
+                .saturating_mul(cluster_ell_slots(shape.all_width)),
+        ),
         ("color offsets", shape.colors.saturating_add(1)),
     ] {
         if count > MAX_ELL_ENTRIES {
@@ -426,71 +584,59 @@ fn check_residual_sum(couplings: impl Iterator<Item = i32>) -> Result<(), Prepar
     Ok(())
 }
 
-fn coloring(graph: &OtsukaGraph) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    let n = graph.n;
-    let mut adj = vec![Vec::new(); n];
-    // Include zero edges, matching prep.py coloring and the canonical topology.
-    for &(u, v, _) in &graph.edges {
-        adj[u].push(v);
-        adj[v].push(u);
-    }
-    let mut order: Vec<_> = (0..n).collect();
-    order.sort_by_key(|&u| std::cmp::Reverse(adj[u].len()));
-    let mut color = vec![usize::MAX; n];
-    let mut seen = vec![usize::MAX; n];
-    for u in order {
-        for &v in &adj[u] {
-            if color[v] != usize::MAX {
-                seen[color[v]] = u;
-            }
+/// The nonzero degree of each device node. An edge with a zero coupling has
+/// no table entry.
+fn degrees(n: usize, ends: &[(usize, usize)], j: &[i32], inverse: &[usize]) -> Vec<usize> {
+    let mut deg = vec![0; n];
+    for (&(u, v), &j) in ends.iter().zip(j) {
+        if j != 0 {
+            deg[inverse[u]] += 1;
+            deg[inverse[v]] += 1;
         }
-        color[u] = seen.iter().position(|&mark| mark != u).unwrap_or(0);
     }
-    let mut perm: Vec<_> = (0..n).collect();
-    perm.sort_by_key(|&u| color[u]);
-    let mut off = vec![0; color.iter().max().copied().unwrap_or(0) + 2];
-    let mut inverse = vec![0; n];
-    for (new, &old) in perm.iter().enumerate() {
-        inverse[old] = new;
-        off[color[old] + 1] += 1;
-    }
-    for c in 1..off.len() {
-        off[c] += off[c - 1];
-    }
-    (off, perm, inverse)
+    deg
 }
 
-fn rows(n: usize, edges: &[Edge], inverse: &[usize]) -> Vec<Vec<(usize, i32)>> {
-    let mut rows = vec![Vec::new(); n];
-    // prep.py concatenates the forward halves before the reverse halves.
+/// The index of slot `slot` of node `node` in an ELL table of `n` nodes: the
+/// table stores four-slot groups, group-major, so each node's group is one
+/// aligned `int4`.
+#[must_use]
+pub fn ell_slot(n: usize, node: usize, slot: usize) -> usize {
+    ((slot / 4) * n + node) * 4 + slot % 4
+}
+
+/// The packed adjacency of the nonzero couplings, in the order of
+/// [`ell_slot`]. Each row holds the edges that start at its node, in edge
+/// order, then the edges that end there: `prep.py` concatenates the forward
+/// halves before the reverse halves.
+fn ell(
+    ends: &[(usize, usize)],
+    j: &[i32],
+    inverse: &[usize],
+    deg: &[usize],
+) -> Result<Vec<i32>, PrepareError> {
+    let n = deg.len();
+    let width = deg.iter().copied().max().unwrap_or(0);
+    let mut table = vec![0; cluster_ell_slots(width) * n];
+    let mut filled = vec![0; n];
     for reverse in [false, true] {
-        for &(u, v, j) in edges {
+        for (&(u, v), &j) in ends.iter().zip(j) {
             if j == 0 {
                 continue;
             }
             let (u, v) = if reverse { (v, u) } else { (u, v) };
-            rows[inverse[u]].push((inverse[v], j));
-        }
-    }
-    rows
-}
-
-fn ell(rows: &[Vec<(usize, i32)>], width: usize) -> Result<(Vec<i32>, Vec<i32>), PrepareError> {
-    let mut deg = Vec::with_capacity(rows.len());
-    let mut table = vec![0; width * rows.len()];
-    for (u, row) in rows.iter().enumerate() {
-        deg.push(int_index(row.len(), "degree")?);
-        for (slot, &(v, j)) in row.iter().enumerate() {
+            let (u, v) = (inverse[u], inverse[v]);
             let neighbor =
                 u16::try_from(v).map_err(|_| PrepareError::IndexOverflow { array: "neighbor" })?;
             let coupling =
                 i16::try_from(j).map_err(|_| PrepareError::IndexOverflow { array: "coupling" })?;
             let word =
                 u32::from(neighbor) << 16 | u32::from(u16::from_ne_bytes(coupling.to_ne_bytes()));
-            table[slot * rows.len() + u] = i32::from_ne_bytes(word.to_ne_bytes());
+            table[ell_slot(n, u, filled[u])] = i32::from_ne_bytes(word.to_ne_bytes());
+            filled[u] += 1;
         }
     }
-    Ok((deg, table))
+    Ok(table)
 }
 
 fn metadata_pairs(region: &[u8]) -> Option<Vec<(u32, u32)>> {
@@ -552,9 +698,17 @@ mod tests {
             check_widths(shape),
             Err(PrepareError::IndexOverflow { array: "all ELL" })
         );
+        // Rows pad to whole four-slot groups.
         assert_eq!(
             check_widths(ClusterShape {
-                all_width: 32_767,
+                all_width: 32_765,
+                ..shape
+            }),
+            Err(PrepareError::IndexOverflow { array: "all ELL" })
+        );
+        assert_eq!(
+            check_widths(ClusterShape {
+                all_width: 32_764,
                 ..shape
             }),
             Ok(())

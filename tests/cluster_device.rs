@@ -581,30 +581,13 @@ fn cluster_chunks_on_other_schedules() {
 fn a_production_family_job_time() {
     let device = device();
     let instance = advantage2_instance();
-    let graph = quip_solver_core::IsingGraph::new(
-        instance
-            .h()
-            .iter()
-            .map(|&h| f64::from(h) / 1000.0)
-            .collect(),
-        instance
-            .j()
-            .iter()
-            .map(|&j| f64::from(j) / 1000.0)
-            .collect(),
-        instance
-            .edges()
-            .iter()
-            .map(|&(u, v)| (u as usize, v as usize))
-            .collect(),
-    );
     let params = quip_solver_core::SampleParams {
         num_reads: 256,
         num_sweeps: 2048,
         seed: 3,
         ..Default::default()
     };
-    let q = quip_solver_metal::cluster::sampler::cluster_params(&graph, &params).unwrap();
+    let q = quip_solver_metal::cluster::sampler::cluster_params(&params).unwrap();
     let p =
         PreparedGraph::from_instance(&instance, &TWISTED_DIMER_V1, Weights::FULL, &limits(), 256)
             .unwrap();
@@ -650,17 +633,18 @@ fn dimer1200_instance(nonce: [u8; 32]) -> Instance {
     .unwrap()
 }
 
-/// The instances of `dimer1200_energy_by_sweeps`: three dimer1200 nonces, or,
-/// when `OTSUKA_QBLOCKS` names a replay file, the chain instance of each
-/// qblock in it. The file holds a `params <hex>` line, a `nodes` line, an
-/// `edges` line of `u,v` pairs, and one `block <id> <winning energy>
-/// <target> <nonce hex>` line per qblock.
-fn harness_instances() -> Vec<(String, Instance)> {
-    let Ok(path) = std::env::var("OTSUKA_QBLOCKS") else {
-        return (1..=3_u8)
-            .map(|n| (format!("dimer1200 nonce {n}"), dimer1200_instance([n; 32])))
-            .collect();
-    };
+/// A replay file: the family parameters, the topology, and the label and
+/// nonce of each qblock.
+struct Replay {
+    params: Vec<u8>,
+    topology: BaseTopology,
+    blocks: Vec<(String, [u8; 32])>,
+}
+
+/// Read the replay file at `path`. The file holds a
+/// `params <hex>` line, a `nodes` line, an `edges` line of `u,v` pairs, and
+/// one `block <id> <winning energy> <target> <nonce hex>` line per qblock.
+fn replay(path: &str) -> Replay {
     let text = std::fs::read_to_string(path).unwrap();
     let (mut params, mut nodes, mut edges, mut blocks) = (vec![], vec![], vec![], vec![]);
     let hex = |h: &str| -> Vec<u8> {
@@ -694,7 +678,27 @@ fn harness_instances() -> Vec<(String, Instance)> {
             _ => {}
         }
     }
-    let topology = BaseTopology::new(nodes, &edges).unwrap();
+    Replay {
+        params,
+        topology: BaseTopology::new(nodes, &edges).unwrap(),
+        blocks,
+    }
+}
+
+/// The instances of `dimer1200_energy_by_sweeps`: three dimer1200 nonces, or,
+/// when `OTSUKA_QBLOCKS` names a replay file, the chain instance of each
+/// qblock in it.
+fn harness_instances() -> Vec<(String, Instance)> {
+    let Ok(path) = std::env::var("OTSUKA_QBLOCKS") else {
+        return (1..=3_u8)
+            .map(|n| (format!("dimer1200 nonce {n}"), dimer1200_instance([n; 32])))
+            .collect();
+    };
+    let Replay {
+        params,
+        topology,
+        blocks,
+    } = replay(&path);
     let nonces: Vec<[u8; 32]> = blocks.iter().map(|(_, n)| *n).collect();
     let instances = quip_solver_conformance::families::export_instances(
         &TWISTED_DIMER_V1,
@@ -719,6 +723,8 @@ fn harness_instances() -> Vec<(String, Instance)> {
 /// range, `OTSUKA_KNEE` (`beta,fraction`) the schedule knee, and
 /// `OTSUKA_ROUNDS` and `OTSUKA_SINGLE` the job's `rounds` and `single_every`.
 /// `OTSUKA_DUMP` names a directory for the best spins of each job.
+/// `OTSUKA_SEED_OFFSETS` adds each listed offset to the job seed, and
+/// `OTSUKA_ARMS` runs several environment settings on each job.
 #[test]
 #[ignore = "measurement: minutes of GPU time"]
 #[expect(clippy::print_stderr, reason = "report the measured energies")]
@@ -733,48 +739,71 @@ fn dimer1200_energy_by_sweeps() {
     };
     let sweep_arms = list("OTSUKA_SWEEPS", "256,1024,4096,16384");
     let read_arms = list("OTSUKA_READS", "64");
+    let seed_offsets: Vec<u64> = list("OTSUKA_SEED_OFFSETS", "0")
+        .into_iter()
+        .map(|o| o as u64)
+        .collect();
+    // `OTSUKA_ARMS`: arms separated by `|`, each `name` or
+    // `name:VAR=value+VAR=value`. Every job runs each arm in turn with its
+    // variables set, so arms see the same load and seeds.
+    let arms: Vec<(String, Vec<(String, String)>)> = std::env::var("OTSUKA_ARMS")
+        .unwrap_or_else(|_| "base".to_string())
+        .split('|')
+        .map(|arm| {
+            let (name, vars) = arm.split_once(':').unwrap_or((arm, ""));
+            let vars = vars
+                .split('+')
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    let (k, x) = v.split_once('=').unwrap();
+                    (k.to_string(), x.to_string())
+                })
+                .collect();
+            (name.to_string(), vars)
+        })
+        .collect();
     for (nonce_byte, (label, instance)) in (1_u8..).zip(harness_instances()) {
         eprintln!("=== {label}");
-        let graph = quip_solver_core::IsingGraph::new(
-            instance
-                .h()
-                .iter()
-                .map(|&h| f64::from(h) / 1000.0)
-                .collect(),
-            instance
-                .j()
-                .iter()
-                .map(|&j| f64::from(j) / 1000.0)
-                .collect(),
-            instance
-                .edges()
-                .iter()
-                .map(|&(u, v)| (u as usize, v as usize))
-                .collect(),
-        );
         let strong_edges = instance.j().iter().filter(|j| j.abs() >= 1000).count();
         eprintln!(
             "nonce {nonce_byte}: {} nodes, {} edges, {strong_edges} strong edges",
             instance.node_ids().len(),
             instance.edges().len(),
         );
-        let weights = std::env::var("OTSUKA_WEIGHTS").map_or(Weights::FULL, |v| {
-            let (tile, pair) = v.split_once(',').unwrap();
-            Weights {
-                tile_milli: tile.trim().parse().unwrap(),
-                pair_milli: pair.trim().parse().unwrap(),
-            }
-        });
         for &reads in &read_arms {
-            let p = PreparedGraph::from_instance(
-                &instance,
-                &TWISTED_DIMER_V1,
-                weights,
-                &limits(),
-                reads,
-            )
-            .unwrap();
+            let mut jobs = Vec::new();
             for &sweeps in &sweep_arms {
+                for &seed_offset in &seed_offsets {
+                    for (arm, vars) in &arms {
+                        jobs.push((sweeps, seed_offset, arm, vars));
+                    }
+                }
+            }
+            for (sweeps, seed_offset, arm, vars) in jobs {
+                for (name, value) in vars {
+                    std::env::set_var(name, value);
+                }
+                // An arm may set its own job shape.
+                let arm_env = |name: &str, default: usize| {
+                    std::env::var(name).map_or(default, |v| v.trim().parse().unwrap())
+                };
+                let reads = arm_env("OTSUKA_ARM_READS", reads);
+                let sweeps = arm_env("OTSUKA_ARM_SWEEPS", sweeps);
+                let weights = std::env::var("OTSUKA_WEIGHTS").map_or(Weights::FULL, |v| {
+                    let (tile, pair) = v.split_once(',').unwrap();
+                    Weights {
+                        tile_milli: tile.trim().parse().unwrap(),
+                        pair_milli: pair.trim().parse().unwrap(),
+                    }
+                });
+                let p = PreparedGraph::from_instance(
+                    &instance,
+                    &TWISTED_DIMER_V1,
+                    weights,
+                    &limits(),
+                    reads,
+                )
+                .unwrap();
                 let beta_range = std::env::var("OTSUKA_BETA").ok().map(|v| {
                     let (hot, cold) = v.split_once(',').unwrap();
                     (hot.trim().parse().unwrap(), cold.trim().parse().unwrap())
@@ -782,12 +811,11 @@ fn dimer1200_energy_by_sweeps() {
                 let params = quip_solver_core::SampleParams {
                     num_reads: reads,
                     num_sweeps: sweeps,
-                    seed: u64::from(nonce_byte) * 1000 + sweeps as u64,
+                    seed: u64::from(nonce_byte) * 1000 + sweeps as u64 + seed_offset,
                     beta_range,
                     ..Default::default()
                 };
-                let mut q =
-                    quip_solver_metal::cluster::sampler::cluster_params(&graph, &params).unwrap();
+                let mut q = quip_solver_metal::cluster::sampler::cluster_params(&params).unwrap();
                 if let Ok(v) = std::env::var("OTSUKA_ROUNDS") {
                     q.rounds = v.parse().unwrap();
                 }
@@ -834,7 +862,7 @@ fn dimer1200_energy_by_sweeps() {
                 if let Ok(dir) = std::env::var("OTSUKA_DUMP") {
                     let text: Vec<String> = best.iter().map(ToString::to_string).collect();
                     std::fs::write(
-                        format!("{dir}/nonce{nonce_byte}_{sweeps}.s"),
+                        format!("{dir}/nonce{nonce_byte}_{sweeps}_{arm}_{seed_offset}.s"),
                         text.join(" "),
                     )
                     .unwrap();
@@ -852,12 +880,413 @@ fn dimer1200_energy_by_sweeps() {
                 eprintln!("  best split: strong {strong} weak {weak}");
                 eprintln!(
                     "nonce {nonce_byte} reads {reads} sweeps {sweeps}: best {} median {} \
-                     offset {} wall {wall:.3} s GPU {gpu:.3} s",
+                     offset {} wall {wall:.3} s GPU {gpu:.3} s arm {arm} seed {seed_offset} \
+                     strong {strong}",
                     energies[0],
                     energies[energies.len() / 2],
                     instance.offset_milli(),
                 );
+                for (name, _) in vars {
+                    std::env::remove_var(name);
+                }
             }
         }
     }
+}
+
+/// Where the time of one stage-0 screen goes, and how many screens per second
+/// the pipeline reaches at several thread counts: instance generation from a
+/// nonce, `PreparedGraph` construction, a 64-sweep anneal of 16 reads, and
+/// rescoring. `OTSUKA_SCREENS` sets the nonces per thread count.
+#[test]
+#[ignore = "measurement: seconds of GPU time"]
+#[expect(clippy::print_stderr, reason = "report the measured costs")]
+fn screen_pipeline_cost() {
+    use std::time::Instant;
+    let device = device();
+    let count: usize = std::env::var("OTSUKA_SCREENS").map_or(64, |v| v.parse().unwrap());
+    let stored =
+        quip_solver_conformance::topology("../topologies/zephyr-z12t4-live.bin.gz").unwrap();
+    let topology = BaseTopology::new(stored.nodes, &stored.edges).unwrap();
+    let nonce = |i: usize| -> [u8; 32] {
+        let mut n = [7_u8; 32];
+        n[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        n
+    };
+    let generate = |i: usize| -> Instance {
+        quip_solver_conformance::families::export_instances(
+            &TWISTED_DIMER_V1,
+            &DIMER_1200_PARAMS,
+            &topology,
+            &[nonce(i)],
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap()
+    };
+    let weights = Weights {
+        tile_milli: 250,
+        pair_milli: 250,
+    };
+    let screen = |instance: &Instance, seed: u64| -> [f64; 3] {
+        let t = Instant::now();
+        let p = PreparedGraph::from_instance(instance, &TWISTED_DIMER_V1, weights, &limits(), 16)
+            .unwrap();
+        let prepare = t.elapsed().as_secs_f64();
+        let params = quip_solver_core::SampleParams {
+            num_reads: 16,
+            num_sweeps: 1_048_576,
+            seed,
+            ..Default::default()
+        };
+        let mut q = quip_solver_metal::cluster::sampler::cluster_params(&params).unwrap();
+        q.sweeps = 64;
+        q.anneals = 16;
+        let t = Instant::now();
+        let spins = device.anneal(&p, &q, &|| false).unwrap();
+        let anneal = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let best = spins.iter().map(|s| p.energy(s).unwrap()).min().unwrap();
+        assert!(best < 0);
+        [prepare, anneal, t.elapsed().as_secs_f64()]
+    };
+    let t = Instant::now();
+    let instances: Vec<Instance> = (0..count).map(generate).collect();
+    eprintln!(
+        "generate: {:.1} ms per nonce",
+        1e3 * t.elapsed().as_secs_f64() / count as f64
+    );
+    let mut sum = [0.0; 3];
+    for (i, instance) in instances.iter().enumerate() {
+        let c = screen(instance, i as u64);
+        for k in 0..3 {
+            sum[k] += c[k];
+        }
+    }
+    eprintln!(
+        "one thread: prepare {:.1} ms, anneal {:.1} ms, score {:.1} ms per nonce",
+        1e3 * sum[0] / count as f64,
+        1e3 * sum[1] / count as f64,
+        1e3 * sum[2] / count as f64,
+    );
+    for threads in [1, 2, 4, 8, 16, 32] {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    screen(&instances[i], i as u64);
+                });
+            }
+        });
+        eprintln!(
+            "{threads} threads: {:.1} screens per second",
+            count as f64 / t.elapsed().as_secs_f64()
+        );
+    }
+}
+
+/// Measurement: where one screen anneal spends its wall time. For
+/// `OTSUKA_SCREENS` dimer1200 nonces it runs the anneal of each screen stage
+/// shape (`sweeps` × `reads`) on one thread and reports the command buffers,
+/// the greedy passes among them, their GPU time, and the wall time.
+#[test]
+#[ignore = "measurement: seconds of GPU time"]
+#[expect(clippy::print_stderr, reason = "report the measured costs")]
+fn screen_anneal_breakdown() {
+    use std::time::Instant;
+    let device = device();
+    let count: usize = std::env::var("OTSUKA_SCREENS").map_or(32, |v| v.parse().unwrap());
+    let weights = Weights {
+        tile_milli: 250,
+        pair_milli: 250,
+    };
+    let instances: Vec<Instance> = (0..count)
+        .map(|i| {
+            let mut n = [7_u8; 32];
+            n[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            dimer1200_instance(n)
+        })
+        .collect();
+    let prepared: Vec<PreparedGraph> = instances
+        .iter()
+        .map(|i| {
+            PreparedGraph::from_instance(i, &TWISTED_DIMER_V1, weights, &limits(), 16).unwrap()
+        })
+        .collect();
+    for (sweeps, reads) in [(64, 4), (64, 16), (1024, 16), (4096, 16)] {
+        let (mut wall, mut gpu, mut buffers, mut passes, mut pass_gpu) = (0.0, 0.0, 0, 0, 0.0);
+        for (i, p) in prepared.iter().enumerate() {
+            let q = ClusterParams {
+                sweeps,
+                anneals: reads,
+                seed: i as u64,
+                beta_min: 1.0,
+                beta_max: 40.0,
+                beta_knee: 5.0,
+                knee_frac: 0.8,
+                ..ClusterParams::default()
+            };
+            let t = Instant::now();
+            let trace = device.trace_for_test(p, &q, true, None, &|| false).unwrap();
+            wall += t.elapsed().as_secs_f64();
+            buffers += trace.chunks.len();
+            for c in &trace.chunks {
+                gpu += c.gpu_ms;
+                if c.sweeps == 0 {
+                    passes += 1;
+                    pass_gpu += c.gpu_ms;
+                }
+            }
+        }
+        let per = count as f64;
+        eprintln!(
+            "{sweeps} sweeps x {reads} reads: wall {:.1} ms, GPU {:.1} ms ({:.1} ms in greedy \
+             passes), {:.1} command buffers, {:.1} greedy passes",
+            1e3 * wall / per,
+            gpu / per,
+            pass_gpu / per,
+            buffers as f64 / per,
+            passes as f64 / per,
+        );
+    }
+}
+
+/// Measurement: how a full anneal and the screens share the GPU. One thread
+/// runs 40 reads of `OTSUKA_DEEP_SWEEPS` sweeps, as a full anneal does, while
+/// `k` threads run screens in a loop: 64 sweeps of 4 reads, and every 43rd
+/// screen also 1,024 sweeps of 16 reads, the share that passes the first
+/// stage at z 2. Reports the sweeps per second of the full anneal and the
+/// screens per second for each `k` of `OTSUKA_SCREEN_THREADS`.
+#[test]
+#[ignore = "measurement: minutes of GPU time"]
+#[expect(clippy::print_stderr, reason = "report the measured rates")]
+fn full_anneal_and_screens_share_the_gpu() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+    let device = device();
+    let deep_sweeps: usize =
+        std::env::var("OTSUKA_DEEP_SWEEPS").map_or(16_384, |v| v.parse().unwrap());
+    let arms: Vec<usize> = std::env::var("OTSUKA_SCREEN_THREADS")
+        .unwrap_or_else(|_| "0,2,6,10,16".into())
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let weights = Weights {
+        tile_milli: 250,
+        pair_milli: 250,
+    };
+    let prepared: Vec<PreparedGraph> = (0..16_u64)
+        .map(|i| {
+            let mut n = [7_u8; 32];
+            n[..8].copy_from_slice(&i.to_le_bytes());
+            PreparedGraph::from_instance(
+                &dimer1200_instance(n),
+                &TWISTED_DIMER_V1,
+                weights,
+                &limits(),
+                40,
+            )
+            .unwrap()
+        })
+        .collect();
+    let curve = |sweeps, anneals, seed| ClusterParams {
+        sweeps,
+        anneals,
+        seed,
+        beta_min: 1.0,
+        beta_max: 40.0,
+        beta_knee: 5.0,
+        knee_frac: 0.8,
+        ..ClusterParams::default()
+    };
+    for &threads in &arms {
+        let done = AtomicBool::new(false);
+        let screens = AtomicUsize::new(0);
+        let mut seconds = 0.0;
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let (done, screens, device, prepared) = (&done, &screens, &device, &prepared);
+                scope.spawn(move || {
+                    let mut i = t;
+                    while !done.load(Ordering::Relaxed) {
+                        let p = &prepared[i % prepared.len()];
+                        device
+                            .anneal(p, &curve(64, 4, i as u64), &|| false)
+                            .unwrap();
+                        if i % 43 == 0 {
+                            device
+                                .anneal(p, &curve(1024, 16, i as u64), &|| false)
+                                .unwrap();
+                        }
+                        screens.fetch_add(1, Ordering::Relaxed);
+                        i += threads;
+                    }
+                });
+            }
+            let t = Instant::now();
+            if deep_sweeps > 0 {
+                device
+                    .anneal(&prepared[0], &curve(deep_sweeps, 40, 99), &|| false)
+                    .unwrap();
+            } else {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
+            seconds = t.elapsed().as_secs_f64();
+            done.store(true, Ordering::Relaxed);
+        });
+        eprintln!(
+            "{threads} screen threads: full anneal {:.0} sweeps per second, {:.1} screens per \
+             second",
+            deep_sweeps as f64 / seconds,
+            screens.load(Ordering::Relaxed) as f64 / seconds,
+        );
+    }
+}
+
+/// Measurement: the screen statistics of winning qblocks and random salts,
+/// one CSV row per trial, for comparing screen designs offline. A trial
+/// runs 64 sweeps of 4 reads (the first screen). Every winner trial, and
+/// every random salt whose first-screen median is 2 standard deviations
+/// below the random mean, also runs 256 sweeps of 4 reads and 1,024 sweeps
+/// of 16 reads. The first 8 reads of a 16-read anneal are the 8-read anneal
+/// of the same seed, so one anneal gives both medians.
+///
+/// `OTSUKA_QBLOCKS` names the replay file; its `w` blocks are the winners
+/// and its parameters generate the random salts. `OTSUKA_PROFILE_RANDOM`
+/// random salts and `OTSUKA_PROFILE_SEEDS` seeds per winner run on
+/// `OTSUKA_PROFILE_THREADS` threads. Rows go to `OTSUKA_PROFILE_OUT`.
+#[test]
+#[ignore = "measurement: minutes of GPU time"]
+#[expect(clippy::print_stderr, reason = "report progress")]
+fn screen_design_profile() {
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let env =
+        |name: &str, default: usize| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let randoms = env("OTSUKA_PROFILE_RANDOM", 2000);
+    let seeds = env("OTSUKA_PROFILE_SEEDS", 8);
+    let threads = env("OTSUKA_PROFILE_THREADS", 16);
+    let out = std::env::var("OTSUKA_PROFILE_OUT").unwrap();
+    let device = device();
+    let weights = Weights {
+        tile_milli: 250,
+        pair_milli: 250,
+    };
+    let Replay {
+        params, topology, ..
+    } = replay(&std::env::var("OTSUKA_QBLOCKS").unwrap());
+    let winners: Vec<(String, Instance)> = harness_instances()
+        .into_iter()
+        .filter(|(label, _)| label.starts_with("qblock w"))
+        .collect();
+    let prepare = |instance: &Instance| {
+        PreparedGraph::from_instance(instance, &TWISTED_DIMER_V1, weights, &limits(), 16).unwrap()
+    };
+    // Sorted energies of one anneal on the production curve.
+    let energies = |p: &PreparedGraph, sweeps: usize, reads: usize, seed: u64| -> Vec<i64> {
+        let q = ClusterParams {
+            sweeps,
+            anneals: reads,
+            seed,
+            beta_min: 1.0,
+            beta_max: 40.0,
+            beta_knee: 5.0,
+            knee_frac: 0.8,
+            ..ClusterParams::default()
+        };
+        device
+            .anneal(p, &q, &|| false)
+            .unwrap()
+            .iter()
+            .map(|s| p.energy(s).unwrap())
+            .collect()
+    };
+    let median = |e: &[i64]| {
+        let mut e = e.to_vec();
+        e.sort_unstable();
+        e[e.len() / 2]
+    };
+    let mix = |seed: u64, stage: u64| seed ^ 0x5c4e_e7a1_0b5e_ed00_u64.wrapping_mul(stage + 1);
+    let later = |p: &PreparedGraph, seed: u64| -> String {
+        let b = energies(p, 256, 4, mix(seed, 1));
+        let d = energies(p, 1024, 16, mix(seed, 2));
+        let mut row = format!(",{},{},{}", median(&b), median(&d[..8]), median(&d));
+        for e in &d {
+            let _ = write!(row, ",{e}");
+        }
+        row
+    };
+    let pool = |count: usize, work: &(dyn Fn(usize) + Sync)| {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    work(i);
+                });
+            }
+        });
+    };
+    // First screen of every random salt.
+    let first: Mutex<Vec<(usize, i64)>> = Mutex::new(Vec::new());
+    let random_instance = |i: usize| -> Instance {
+        let mut nonce = [0x5a_u8; 32];
+        nonce[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        quip_solver_conformance::families::export_instances(
+            &TWISTED_DIMER_V1,
+            &params,
+            &topology,
+            &[nonce],
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap()
+    };
+    pool(randoms, &|i| {
+        let p = prepare(&random_instance(i));
+        let a = median(&energies(&p, 64, 4, mix(i as u64, 0)));
+        first.lock().unwrap().push((i, a));
+    });
+    let first = first.into_inner().unwrap();
+    let mean = first.iter().map(|&(_, a)| a as f64).sum::<f64>() / first.len() as f64;
+    let sd = (first
+        .iter()
+        .map(|&(_, a)| (a as f64 - mean).powi(2))
+        .sum::<f64>()
+        / first.len() as f64)
+        .sqrt();
+    eprintln!(
+        "{} random salts: first screen mean {mean:.0} sd {sd:.0}",
+        first.len()
+    );
+    let rows: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    pool(first.len(), &|k| {
+        let (i, a) = first[k];
+        let mut row = format!("r,{i},0,{a}");
+        if (a as f64 - mean) / sd <= -2.0 {
+            row += &later(&prepare(&random_instance(i)), i as u64);
+        }
+        rows.lock().unwrap().push(row);
+    });
+    eprintln!("random salts done");
+    let prepared: Vec<PreparedGraph> = winners.iter().map(|(_, i)| prepare(i)).collect();
+    pool(winners.len() * seeds, &|k| {
+        let (w, s) = (k / seeds, k % seeds);
+        let seed = 0x7777_0000_u64 + (k as u64) * 0x9e37_79b9;
+        let p = &prepared[w];
+        let a = median(&energies(p, 64, 4, mix(seed, 0)));
+        let label = winners[w].0.split_whitespace().nth(1).unwrap();
+        let row = format!("w,{label},{s},{a}") + &later(p, seed);
+        rows.lock().unwrap().push(row);
+    });
+    std::fs::write(out, rows.into_inner().unwrap().join("\n") + "\n").unwrap();
 }

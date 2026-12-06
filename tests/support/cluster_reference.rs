@@ -18,7 +18,7 @@
 )]
 
 use quip_solver_metal::cluster::device::ClusterParams;
-use quip_solver_metal::cluster::PreparedGraph;
+use quip_solver_metal::cluster::{ell_slot, PreparedGraph};
 
 const THREADS: usize = 512;
 
@@ -115,6 +115,12 @@ fn beta_at(q: &ClusterParams, sweep: usize) -> f32 {
 
 fn decode(word: i32) -> (usize, i32) {
     ((word as u32 >> 16) as usize, i32::from(word as i16))
+}
+
+/// Every slot of node `u`'s row of `ell`, padding included: a padded slot
+/// is a zero word, neighbor 0 with coupling 0, and adds nothing.
+fn row(ell: &[i32], n: usize, u: usize) -> impl Iterator<Item = (usize, i32)> + '_ {
+    (0..ell.len() / n).map(move |slot| decode(ell[ell_slot(n, u, slot)]))
 }
 
 // CPU exp and pow and the Metal library can differ in their last bits. Each
@@ -215,8 +221,7 @@ pub(crate) fn run(prepared: &PreparedGraph, schedule: &ClusterParams) -> (Vec<Ve
                         continue;
                     }
                     let mut a = layout.h[u];
-                    for e in 0..layout.weak_deg[u] as usize {
-                        let (v, w) = decode(layout.weak_ell[e * node_count + u]);
+                    for (v, w) in row(&layout.weak_ell, node_count, u) {
                         if roots[v] != root {
                             a += w * i32::from(s[v]);
                         }
@@ -248,8 +253,7 @@ pub(crate) fn run(prepared: &PreparedGraph, schedule: &ClusterParams) -> (Vec<Ve
                     let start = color[0] as usize;
                     for u in start..color[1] as usize {
                         let mut field = layout.h[u];
-                        for e in 0..layout.all_deg[u] as usize {
-                            let (v, w) = decode(layout.all_ell[e * node_count + u]);
+                        for (v, w) in row(&layout.all_ell, node_count, u) {
                             field += w * i32::from(s[v]);
                         }
                         let delta = -2 * i32::from(s[u]) * field;

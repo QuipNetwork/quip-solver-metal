@@ -8,15 +8,22 @@
 //! Preparation performs no Metal calls; `device` runs the anneal, and
 //! `sampler` routes session jobs to it.
 
+pub mod calibrate;
 pub mod device;
+mod learn;
+mod pick;
 mod prepare;
 pub mod sampler;
+/// Structural score of a twisted-ice-dimer instance, for the lease pre-screen.
+pub mod structure;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use prepare::{
-    DeviceLayout, PrepareError, PreparedGraph, SpinError, MAX_ELL_ENTRIES, MAX_PACKED_NODES,
+    ell_slot, DeviceLayout, PrepareError, PreparedGraph, SpinError, MAX_ELL_ENTRIES,
+    MAX_PACKED_NODES,
 };
 
 /// The strong tile coupling, in milli. A tile edge between positions `a` and
@@ -159,18 +166,16 @@ struct Tile {
 /// A validated gauged-ice graph split into strong and weak layers.
 #[derive(Debug)]
 pub struct OtsukaGraph {
-    n: usize,
+    topology: Arc<Topology>,
     tiles: Vec<Tile>,
     pairs: Vec<(usize, usize)>,
     weights: Weights,
-    /// Every coupling of the model.
-    edges: Vec<Edge>,
-    /// The weak layer: non-motif edges plus the residuals of soft weights.
-    weak_edges: Vec<Edge>,
+    /// The coupling of each edge of the topology.
+    j: Vec<i32>,
+    /// The weak layer, by edge: the coupling of a non-motif edge, or the
+    /// residual of a motif edge under soft weights.
+    weak: Vec<i32>,
 }
-
-/// An edge and its coupling in milli.
-type Edge = (usize, usize, i32);
 
 /// The edge position of each unordered node pair.
 type EdgeIndex = HashMap<(usize, usize), usize>;
@@ -183,29 +188,143 @@ fn node(id: u32, n: usize) -> Option<usize> {
     usize::try_from(id).ok().filter(|&u| u < n)
 }
 
-fn check_edges(model: &Model<'_>, n: usize) -> Result<(Vec<Edge>, EdgeIndex), GraphError> {
-    let mut edges = Vec::with_capacity(model.edges.len());
-    let mut index = EdgeIndex::with_capacity(model.edges.len());
-    for (at, (&(u, v), &j)) in model.edges.iter().zip(model.j_milli).enumerate() {
-        let (Some(u), Some(v)) = (node(u, n), node(v, n)) else {
-            return Err(GraphError::Edge { index: at });
-        };
-        if u == v || !(-STRONG_MILLI..=STRONG_MILLI).contains(&j) {
-            return Err(GraphError::Edge { index: at });
+/// The colors of a topology and the node order they give the device.
+#[derive(Debug)]
+pub(crate) struct Coloring {
+    /// Contiguous color offsets, including zero and the final node count.
+    pub(crate) offsets: Vec<usize>,
+    /// Device position to original position.
+    pub(crate) device_to_original: Vec<usize>,
+    /// Original position to device position.
+    pub(crate) original_to_device: Vec<usize>,
+}
+
+/// The part of a model that its couplings do not change: the node count,
+/// the checked edges, the edge of each node pair, and the coloring. Every
+/// salt of a lease has the same topology, so [`Topology::shared`] builds it
+/// once. On dimer1200 on the live Zephyr z(12, 4) graph (Apple M4 Max,
+/// 2026-11-16) that took the preparation of one salt from 11.6 ms to 1.5 ms.
+#[derive(Debug)]
+pub struct Topology {
+    n: usize,
+    /// The edges as the model gives them, to recognise the topology again.
+    given: Vec<(u32, u32)>,
+    ends: Vec<(usize, usize)>,
+    index: EdgeIndex,
+    coloring: OnceLock<Coloring>,
+}
+
+impl Topology {
+    /// Check the edges of an `n`-node model.
+    ///
+    /// # Errors
+    /// The first edge that is out of range or a loop, or that repeats an
+    /// earlier edge.
+    pub fn new(n: usize, edges: &[(u32, u32)]) -> Result<Self, GraphError> {
+        let mut ends = Vec::with_capacity(edges.len());
+        let mut index = EdgeIndex::with_capacity(edges.len());
+        for (at, &(u, v)) in edges.iter().enumerate() {
+            let (Some(u), Some(v)) = (node(u, n), node(v, n)) else {
+                return Err(GraphError::Edge { index: at });
+            };
+            if u == v {
+                return Err(GraphError::Edge { index: at });
+            }
+            if index.insert(key(u, v), at).is_some() {
+                return Err(GraphError::DuplicateEdge { index: at });
+            }
+            ends.push((u, v));
         }
-        if index.insert(key(u, v), at).is_some() {
-            return Err(GraphError::DuplicateEdge { index: at });
-        }
-        edges.push((u, v, j));
+        Ok(Self {
+            n,
+            given: edges.to_vec(),
+            ends,
+            index,
+            coloring: OnceLock::new(),
+        })
     }
-    Ok((edges, index))
+
+    /// The topology of an `n`-node model with `edges`, from the last call
+    /// when that one had the same nodes and edges.
+    ///
+    /// # Errors
+    /// The errors of [`Self::new`].
+    pub fn shared(n: usize, edges: &[(u32, u32)]) -> Result<Arc<Self>, GraphError> {
+        static LAST: Mutex<Option<Arc<Topology>>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(topology) = last.as_ref().filter(|t| t.n == n && t.given == edges) {
+            return Ok(Arc::clone(topology));
+        }
+        let topology = Arc::new(Self::new(n, edges)?);
+        *last = Some(Arc::clone(&topology));
+        Ok(topology)
+    }
+
+    /// The number of nodes.
+    #[must_use]
+    pub fn num_nodes(&self) -> usize {
+        self.n
+    }
+
+    /// Both ends of each edge, in the model's edge order.
+    pub(crate) fn ends(&self) -> &[(usize, usize)] {
+        &self.ends
+    }
+
+    /// The greedy coloring in order of falling degree, computed on first
+    /// use. It counts zero-coupling edges, as `prep.py` does.
+    pub(crate) fn coloring(&self) -> &Coloring {
+        self.coloring.get_or_init(|| {
+            let n = self.n;
+            let mut adj = vec![Vec::new(); n];
+            for &(u, v) in &self.ends {
+                adj[u].push(v);
+                adj[v].push(u);
+            }
+            let mut order: Vec<_> = (0..n).collect();
+            order.sort_by_key(|&u| std::cmp::Reverse(adj[u].len()));
+            let mut color = vec![usize::MAX; n];
+            let mut seen = vec![usize::MAX; n];
+            for u in order {
+                for &v in &adj[u] {
+                    if color[v] != usize::MAX {
+                        seen[color[v]] = u;
+                    }
+                }
+                color[u] = seen.iter().position(|&mark| mark != u).unwrap_or(0);
+            }
+            let mut device_to_original: Vec<_> = (0..n).collect();
+            device_to_original.sort_by_key(|&u| color[u]);
+            let mut offsets = vec![0; color.iter().max().copied().unwrap_or(0) + 2];
+            let mut original_to_device = vec![0; n];
+            for (new, &old) in device_to_original.iter().enumerate() {
+                original_to_device[old] = new;
+                offsets[color[old] + 1] += 1;
+            }
+            for c in 1..offsets.len() {
+                offsets[c] += offsets[c - 1];
+            }
+            Coloring {
+                offsets,
+                device_to_original,
+                original_to_device,
+            }
+        })
+    }
+}
+
+/// The first coupling above [`STRONG_MILLI`] in size.
+fn coupling_fault(j_milli: &[i32]) -> Option<usize> {
+    j_milli
+        .iter()
+        .position(|j| !(-STRONG_MILLI..=STRONG_MILLI).contains(j))
 }
 
 /// Check each tile and mark its edges in `strong`.
 fn check_tiles(
     motifs: &Motifs<'_>,
     n: usize,
-    edges: &[Edge],
+    j: &[i32],
     index: &EdgeIndex,
     strong: &mut [bool],
 ) -> Result<Vec<Tile>, GraphError> {
@@ -227,7 +346,7 @@ fn check_tiles(
                 let at = *index
                     .get(&key(nodes[a], nodes[b]))
                     .ok_or(GraphError::TileCoupling { tile })?;
-                if edges[at].2 != want {
+                if j[at] != want {
                     return Err(GraphError::TileCoupling { tile });
                 }
                 if std::mem::replace(&mut strong[at], true) {
@@ -244,7 +363,7 @@ fn check_tiles(
 fn check_pairs(
     motifs: &Motifs<'_>,
     n: usize,
-    edges: &[Edge],
+    j: &[i32],
     index: &EdgeIndex,
     strong: &mut [bool],
 ) -> Result<Vec<(usize, usize)>, GraphError> {
@@ -259,7 +378,7 @@ fn check_pairs(
             return Err(bad);
         }
         let at = *index.get(&key(u, v)).ok_or(bad)?;
-        if edges[at].2 != PAIR_MILLI || std::mem::replace(&mut strong[at], true) {
+        if j[at] != PAIR_MILLI || std::mem::replace(&mut strong[at], true) {
             return Err(bad);
         }
         taken[u] = true;
@@ -281,69 +400,141 @@ impl OtsukaGraph {
         weights: Weights,
     ) -> Result<Self, GraphError> {
         let n = model.h_milli.len();
+        Self::check_shape(
+            n,
+            model.h_milli,
+            model.edges.len(),
+            model.j_milli,
+            motifs,
+            weights,
+        )?;
+        // An edge fault and a coupling fault are reported in edge order, and
+        // the coupling fault first on the same edge.
+        let coupling = coupling_fault(model.j_milli);
+        let topology = Topology::new(n, model.edges).map_err(|error| {
+            let at = match error {
+                GraphError::Edge { index } | GraphError::DuplicateEdge { index } => index,
+                _ => usize::MAX,
+            };
+            match coupling {
+                Some(index) if index <= at => GraphError::Edge { index },
+                _ => error,
+            }
+        })?;
+        Self::on(
+            Arc::new(topology),
+            model.h_milli,
+            model.j_milli,
+            motifs,
+            weights,
+        )
+    }
+
+    /// The checks that come before the edges: nodes, weights, fields, and
+    /// array lengths.
+    fn check_shape(
+        n: usize,
+        h_milli: &[i32],
+        edges: usize,
+        j_milli: &[i32],
+        motifs: &Motifs<'_>,
+        weights: Weights,
+    ) -> Result<(), GraphError> {
         if n == 0 {
             return Err(GraphError::Empty);
         }
         if !weights.is_valid() {
             return Err(GraphError::Weights);
         }
-        if model.h_milli.iter().any(|&h| h != 0) {
+        if h_milli.iter().any(|&h| h != 0) {
             return Err(GraphError::Fields);
         }
-        if model.edges.len() != model.j_milli.len() || motifs.tiles.len() != motifs.gauges.len() {
+        if edges != j_milli.len() || motifs.tiles.len() != motifs.gauges.len() {
             return Err(GraphError::Lengths);
         }
-        let (edges, index) = check_edges(model, n)?;
-        let mut strong = vec![false; edges.len()];
-        let tiles = check_tiles(motifs, n, &edges, &index, &mut strong)?;
-        let pairs = check_pairs(motifs, n, &edges, &index, &mut strong)?;
-        let mut weak_edges = Vec::new();
-        for (at, (&edge, &is_strong)) in edges.iter().zip(&strong).enumerate() {
+        Ok(())
+    }
+
+    /// [`Self::new`] on a checked topology: `h_milli` has one field per node
+    /// of `topology` and `j_milli` one coupling per edge.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first validation error before any sampling work, and
+    /// [`GraphError::Lengths`] when `h_milli` does not match the topology.
+    pub fn on(
+        topology: Arc<Topology>,
+        h_milli: &[i32],
+        j_milli: &[i32],
+        motifs: &Motifs<'_>,
+        weights: Weights,
+    ) -> Result<Self, GraphError> {
+        let n = topology.n;
+        Self::check_shape(n, h_milli, topology.ends.len(), j_milli, motifs, weights)?;
+        if h_milli.len() != n {
+            return Err(GraphError::Lengths);
+        }
+        if let Some(index) = coupling_fault(j_milli) {
+            return Err(GraphError::Edge { index });
+        }
+        let mut strong = vec![false; j_milli.len()];
+        let tiles = check_tiles(motifs, n, j_milli, &topology.index, &mut strong)?;
+        let pairs = check_pairs(motifs, n, j_milli, &topology.index, &mut strong)?;
+        let mut weak = vec![0; j_milli.len()];
+        for (at, (&j, &is_strong)) in j_milli.iter().zip(&strong).enumerate() {
             if is_strong {
                 continue;
             }
-            if edge.2.abs() >= STRONG_MILLI {
+            if j.abs() >= STRONG_MILLI {
                 return Err(GraphError::StrongEdge { index: at });
             }
-            weak_edges.push(edge);
+            weak[at] = j;
         }
+        // The edge lookups below succeeded in the checks above.
         let pair_residual = weights.pair_milli - 1000;
         if pair_residual != 0 {
-            weak_edges.extend(pairs.iter().map(|&(u, v)| (u, v, pair_residual)));
+            for &(u, v) in &pairs {
+                if let Some(&at) = topology.index.get(&key(u, v)) {
+                    weak[at] = pair_residual;
+                }
+            }
         }
         let tile_residual = 1000 - weights.tile_milli;
         if tile_residual != 0 {
             for tile in &tiles {
                 for a in 0..4 {
                     for b in a + 1..4 {
-                        let j = tile_residual * i32::from(tile.gauge[a] * tile.gauge[b]);
-                        weak_edges.push((tile.nodes[a], tile.nodes[b], j));
+                        if let Some(&at) = topology.index.get(&key(tile.nodes[a], tile.nodes[b])) {
+                            weak[at] = tile_residual * i32::from(tile.gauge[a] * tile.gauge[b]);
+                        }
                     }
                 }
             }
         }
         Ok(Self {
-            n,
+            topology,
             tiles,
             pairs,
             weights,
-            edges,
-            weak_edges,
+            j: j_milli.to_vec(),
+            weak,
         })
     }
 
     /// The number of nodes.
     #[must_use]
     pub fn num_nodes(&self) -> usize {
-        self.n
+        self.topology.n
     }
 
     /// The model energy of `s`, in milli.
     #[must_use]
     pub fn energy(&self, s: &[i8]) -> i64 {
-        self.edges
+        self.topology
+            .ends
             .iter()
-            .map(|&(u, v, j)| i64::from(j) * i64::from(s[u] * s[v]))
+            .zip(&self.j)
+            .map(|(&(u, v), &j)| i64::from(j) * i64::from(s[u] * s[v]))
             .sum()
     }
 

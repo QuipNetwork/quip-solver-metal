@@ -14,7 +14,7 @@ use quip_solver_core::{
     StreamOutcome, StreamResult,
 };
 use quip_solver_metal::capacity::{CapacityError, DeviceLimits};
-use quip_solver_metal::cluster::device::{BetaLadder, ClusterDeviceError, ClusterParams};
+use quip_solver_metal::cluster::device::{BetaLadder, ClusterDeviceError, ClusterParams, Watch};
 use quip_solver_metal::cluster::sampler::{
     cluster_params, ClusterBackend, ClusterGovernor, OtsukaSampler, MAX_READS,
 };
@@ -69,6 +69,8 @@ struct FakeDevice {
     capacity_for_reads: Option<usize>,
     yield_after: Option<Arc<AtomicBool>>,
     probe: Option<Probe>,
+    /// How long each anneal runs before its first command buffer.
+    hold: Option<Duration>,
 }
 
 impl ClusterBackend for FakeDevice {
@@ -78,6 +80,7 @@ impl ClusterBackend for FakeDevice {
         params: &ClusterParams,
         stop: &dyn Fn() -> bool,
         busy_us: &dyn Fn(u64),
+        watch: Option<&Watch<'_>>,
     ) -> Result<Vec<Vec<i8>>, ClusterDeviceError> {
         self.calls.lock().unwrap().push(params.clone());
         if self.capacity_for_reads == Some(params.anneals) {
@@ -94,6 +97,9 @@ impl ClusterBackend for FakeDevice {
             probe.cluster_active.store(true, Ordering::SeqCst);
             std::thread::sleep(HOLD);
             probe.cluster_active.store(false, Ordering::SeqCst);
+        }
+        if let Some(hold) = self.hold {
+            std::thread::sleep(hold);
         }
         for _ in 0..SWEEP_CHUNKS + DESCENT_PASSES {
             if stop() {
@@ -119,13 +125,33 @@ impl ClusterBackend for FakeDevice {
         }
         let count = if self.short { 1 } else { params.anneals };
         let n = prepared.original_graph().num_nodes();
-        Ok((0..count)
+        let reads: Vec<Vec<i8>> = (0..count)
             .map(|read| {
                 (0..n)
                     .map(|node| if (read + node) % 2 == 0 { 1 } else { -1 })
                     .collect()
             })
-            .collect())
+            .collect();
+        if let Some(watch) = watch {
+            for (index, fraction) in watch.fracs.iter().enumerate() {
+                if let Some(report) = watch.report {
+                    report(
+                        (fraction * params.sweeps as f64) as usize,
+                        params.sweeps,
+                        &reads,
+                    );
+                }
+                let best = reads
+                    .iter()
+                    .map(|r| prepared.original_graph().energy(r))
+                    .min()
+                    .unwrap();
+                if (watch.stop)(index, best) {
+                    break;
+                }
+            }
+        }
+        Ok(reads)
     }
 }
 
@@ -313,12 +339,14 @@ fn the_job_ladder_and_the_job_seed_reach_the_device() {
     );
 }
 
-/// A family job runs the sweeps the job asks for, not a fixed count.
+/// A family job runs the sweeps the job asks for, not a fixed count. A curve
+/// of more than 64 sweeps runs the screens first
+/// (`a_long_curve_job_runs_the_first_screen`).
 #[test]
 fn a_family_job_sweep_count_follows_num_sweeps() {
     let device = FakeDevice::default();
     let sampler = sampler(device.clone(), FakeSa::default());
-    for (num_sweeps, sweeps_per_beta) in [(256, 1), (2048, 1), (4096, 64), (3, 100)] {
+    for (num_sweeps, sweeps_per_beta) in [(64, 1), (16, 1), (4096, 64), (3, 100)] {
         let mut request = job();
         request.params.num_sweeps = num_sweeps;
         request.params.sweeps_per_beta = sweeps_per_beta;
@@ -341,6 +369,30 @@ fn a_family_job_sweep_count_follows_num_sweeps() {
             assert!(ladder.sweeps_per_beta <= num_sweeps);
         }
     }
+}
+
+/// An explicit job has no calibrated lease policy or live target. It completes
+/// its requested schedule instead of being discarded by a screen warmup.
+#[test]
+fn an_explicit_curve_job_runs_without_uncalibrated_screen_rejection() {
+    let device = FakeDevice::default();
+    let sampler = sampler(device.clone(), FakeSa::default());
+    let mut request = job();
+    request.params.num_sweeps = 256;
+    let result = sampler.sample_prepared_for_test(
+        &request,
+        &prepared(&HEADLESS_LIMITS),
+        &CancelToken::default(),
+    );
+    let StreamOutcome::Completed(Ok(reads)) = result.outcome else {
+        panic!("the job did not complete")
+    };
+    assert_eq!(reads.len(), 3);
+    let calls = device.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "the explicit job runs once");
+    assert_eq!((calls[0].sweeps, calls[0].anneals), (256, 3));
+    assert_eq!(calls[0].seed, request.params.seed);
+    assert!(calls[0].ladder.is_none());
 }
 
 /// Job parameters the ladder cannot run are refusals, as in CUDA.
@@ -397,13 +449,13 @@ fn a_zero_sweep_job_runs_one_rung() {
         num_reads: 2,
         ..Default::default()
     };
-    let cluster = cluster_params(&graph(), &params).unwrap();
+    let cluster = cluster_params(&params).unwrap();
     assert_eq!(cluster.sweeps, 5);
     assert_eq!(cluster.ladder.unwrap().betas.len(), 1);
 }
 
 /// A default job runs as the kernel's geometric curve over the Otsuka beta
-/// range with the Otsuka knee, not as one command buffer per one-sweep rung.
+/// range, not as one command buffer per one-sweep rung.
 #[test]
 fn a_default_job_runs_the_otsuka_curve() {
     let params = SampleParams {
@@ -411,20 +463,14 @@ fn a_default_job_runs_the_otsuka_curve() {
         num_reads: 2,
         ..Default::default()
     };
-    let cluster = cluster_params(&graph(), &params).unwrap();
+    let cluster = cluster_params(&params).unwrap();
     assert!(cluster.ladder.is_none());
     assert_eq!(cluster.sweeps, 4096);
     assert_eq!(
         (f64::from(cluster.beta_min), f64::from(cluster.beta_max)),
         quip_solver_metal::cluster::sampler::OTSUKA_BETA_RANGE
     );
-    assert_eq!(
-        (cluster.beta_knee, cluster.knee_frac),
-        (
-            quip_solver_metal::cluster::sampler::OTSUKA_KNEE_BETA,
-            quip_solver_metal::cluster::sampler::OTSUKA_KNEE_FRAC
-        )
-    );
+    assert_eq!((cluster.beta_knee, cluster.knee_frac), (0.0, 0.0));
 }
 
 /// A job that names its beta range keeps the plain curve, without the knee.
@@ -436,7 +482,7 @@ fn a_named_beta_range_runs_without_the_knee() {
         beta_range: Some((1.0, 40.0)),
         ..Default::default()
     };
-    let cluster = cluster_params(&graph(), &params).unwrap();
+    let cluster = cluster_params(&params).unwrap();
     assert!(cluster.ladder.is_none());
     assert_eq!((cluster.beta_knee, cluster.knee_frac), (0.0, 0.0));
 }
@@ -744,12 +790,13 @@ fn plain_jobs_use_the_sa_stream() {
     assert_eq!(*sa.calls.lock().unwrap(), 1);
     assert_eq!(*sa.streams.lock().unwrap(), 1);
     assert!(device.calls.lock().unwrap().is_empty());
-    assert_eq!(sampler.stream_width(), 4);
+    // The family worker pool widens the stream past the SA width of 4.
+    assert_eq!(sampler.stream_width(), 24);
 }
 
 #[test]
 fn capabilities_are_headless_and_bounded() {
-    assert!(!<OtsukaSampler as Sampler>::generates_locally());
+    assert!(<OtsukaSampler as Sampler>::generates_locally());
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_quip-metal-otsuka"))
         .args(["--capabilities", "--device", "2147483647"])
         .output()
@@ -784,6 +831,26 @@ const ROUTING: &str = "routing";
 const SERIAL: &str = "serial";
 const TINY: &str = "tiny";
 const UNSUPPORTED: &str = "unsupported";
+/// A family lease at 4 sweeps, below every screen, so every salt runs its
+/// full anneal.
+const LEASE_FULL: &str = "lease-full";
+/// A family lease at 4,096 sweeps: every salt stops in the warmup of the
+/// first screen.
+const LEASE_SCREENED: &str = "lease-screened";
+/// A lease of plain draws.
+const LEASE_PLAIN: &str = "lease-plain";
+/// A family lease beside plain jobs, with the overlap probe.
+const LEASE_SERIAL: &str = "lease-serial";
+
+/// A family lease whose anneals each run for [`SLOW_ANNEAL`].
+const LEASE_SLOW: &str = "lease-slow";
+
+/// Longer than the second that the session gives a finished lease thread to
+/// exit (`LEASE_RETIRE_GRACE` in quip-solver-core).
+const SLOW_ANNEAL: Duration = Duration::from_millis(1500);
+
+/// Salts of each lease the lease tests send.
+const LEASE_SALTS: u64 = 6;
 
 /// Reads of the family job that the routing fake device refuses.
 const REFUSED_READS: u32 = 5;
@@ -799,11 +866,12 @@ fn headless_miner_entry() {
     let probe = Probe::default();
     let device = FakeDevice {
         capacity_for_reads: (mode == ROUTING).then_some(REFUSED_READS as usize),
-        probe: (mode == SERIAL).then(|| probe.clone()),
+        probe: (mode == SERIAL || mode == LEASE_SERIAL).then(|| probe.clone()),
+        hold: (mode == LEASE_SLOW).then_some(SLOW_ANNEAL),
         ..Default::default()
     };
     let sa = FakeSa {
-        probe: (mode == SERIAL).then(|| probe.clone()),
+        probe: (mode == SERIAL || mode == LEASE_SERIAL).then(|| probe.clone()),
         ..Default::default()
     };
     // The tiny budget refuses every family job in preparation.
@@ -855,6 +923,23 @@ fn headless_miner_entry() {
             assert_eq!(
                 annealed, 0,
                 "an unsupported family never reaches the cluster"
+            );
+        }
+        LEASE_FULL | LEASE_SCREENED | LEASE_SLOW => {
+            assert_eq!(*sa.calls.lock().unwrap(), 0);
+            assert!(annealed > 0, "the lease reaches the cluster backend");
+        }
+        LEASE_PLAIN => {
+            assert_eq!(*sa.calls.lock().unwrap() as u64, LEASE_SALTS);
+            assert_eq!(annealed, 0, "plain draws never reach the cluster");
+        }
+        LEASE_SERIAL => {
+            assert_eq!(*sa.calls.lock().unwrap(), 3);
+            assert!(annealed > 0, "the lease reaches the cluster backend");
+            assert_eq!(
+                probe.overlaps.load(Ordering::SeqCst),
+                0,
+                "a lease salt ran while an SA job held the GPU"
             );
         }
         other => panic!("unknown mode {other}"),
@@ -1054,6 +1139,314 @@ async fn a_family_job_past_the_cluster_budget_is_refused_before_allocation() {
     assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
     assert_eq!(session.log.rejects.len(), 1);
     assert_eq!(session.log.rejects[0].reason, RejectReason::TooLarge as i32);
+    assert_eq!(session.shutdown(2000).await, 0);
+}
+
+/// Send the conformance topology and a twisted-ice-dimer lease of
+/// [`LEASE_SALTS`] salts of `generation` at `num_sweeps` sweeps, under a target of
+/// `max_energy_milli`. Returns the instance of
+/// each salt that generates one, by nonce.
+async fn send_family_lease(
+    session: &mut support::Session,
+    id: &[u8],
+    generation: u64,
+    max_energy_milli: i64,
+    num_sweeps: u32,
+) -> Vec<(
+    [u8; 32],
+    quip_solver_core::ising_generators::instance::Instance,
+)> {
+    use quip_solver_core::quip_proto::v1::{coord_msg, EdgeList, GeneratorAlgorithm, Topology};
+    use quip_solver_core::quip_protocol::lease::LeaseSpec;
+    const HASH: [u8; 32] = [0x74; 32];
+    let (base, params) = canonical::fixture();
+    let mut request = support::lease(id, generation, HASH, 0, LEASE_SALTS);
+    let generator = request.generator.as_mut().unwrap();
+    generator.algorithm = GeneratorAlgorithm::FamilyChacha8V1 as i32;
+    generator.family = Some(canonical::descriptor(&params));
+    generator.topology_order_digest = base.order_digest().to_vec();
+    let spec = LeaseSpec::from_proto(generator).unwrap();
+    session
+        .send(coord_msg::Msg::Topology(Topology {
+            hash: HASH.to_vec(),
+            nodes: base.node_ids().to_vec(),
+            edges: Some(EdgeList {
+                u: base.edges().iter().map(|&(u, _)| u).collect(),
+                v: base.edges().iter().map(|&(_, v)| v).collect(),
+            }),
+            allowed_h_milli: vec![0],
+            allowed_j_milli: vec![-1000, 1000],
+        }))
+        .await;
+    session
+        .send(coord_msg::Msg::SetTarget(support::target(
+            max_energy_milli,
+            num_sweeps,
+        )))
+        .await;
+    session.send(coord_msg::Msg::Job(request)).await;
+    (0..LEASE_SALTS)
+        .filter_map(|index| {
+            let nonce = spec.nonce(index).unwrap();
+            canonical::instance(&base, &params, nonce).map(|instance| (nonce, instance))
+        })
+        .collect()
+}
+
+/// The energy on `instance` of the spins that read `read` of the fake
+/// device returns.
+fn fake_read_energy(
+    instance: &quip_solver_core::ising_generators::instance::Instance,
+    read: usize,
+) -> i64 {
+    let spins: Vec<i8> = (0..instance.node_ids().len())
+        .map(|node| {
+            if (read + node).is_multiple_of(2) {
+                1
+            } else {
+                -1
+            }
+        })
+        .collect();
+    let edges: Vec<_> = instance
+        .edges()
+        .iter()
+        .map(|&(u, v)| (u as usize, v as usize))
+        .collect();
+    instance.offset_milli()
+        + quip_solver_core::quip_protocol::scoring::energy_from_milli(
+            &spins,
+            instance.h(),
+            instance.j(),
+            &edges,
+        )
+}
+
+/// The miner works a family lease itself and sends one `Result`: the reads
+/// of the first salt whose full anneal meets the target, scored on its
+/// instance. The lease summary counts every salt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_family_lease_sends_the_reads_of_one_full_anneal() {
+    use quip_solver_core::quip_protocol::wire::decode_spins_packed;
+    let mut session = headless_session(LEASE_FULL).await;
+    let instances = send_family_lease(&mut session, b"full", 1, i64::MAX, 4).await;
+    assert!(instances.len() > 1);
+    session
+        .until("lease done and credit", PHASE_LIMIT, |log| {
+            (log.done_count(b"full") == 1 && log.refunds() == 1) || log.fatal.is_some()
+        })
+        .await;
+    assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
+    assert!(session.log.rejects.is_empty(), "{:?}", session.log.rejects);
+    assert_eq!(session.log.results.len(), 1, "one result per lease");
+    let result = &session.log.results[0];
+    let (_, instance) = instances
+        .iter()
+        .find(|(nonce, _)| result.nonce == nonce)
+        .expect("the result names a salt of the lease");
+    assert!(!result.solutions.is_empty());
+    for (read, solution) in result.solutions.iter().enumerate() {
+        let n = instance.node_ids().len();
+        let spins = decode_spins_packed(&solution.spins, n).unwrap();
+        assert_eq!(spins[0], if read.is_multiple_of(2) { 1 } else { -1 });
+        assert_eq!(solution.energy_milli, fake_read_energy(instance, read));
+    }
+    let done = session.log.done(b"full").unwrap();
+    assert_eq!(done.salts_done, instances.len() as u64);
+    let best = instances
+        .iter()
+        .map(|(_, instance)| fake_read_energy(instance, 0).min(fake_read_energy(instance, 1)))
+        .min()
+        .unwrap();
+    assert_eq!(done.best_energy_milli, best);
+    assert_eq!(session.shutdown(2000).await, 0);
+}
+
+/// When no salt meets the target, the lease sends the reads of its best
+/// salt at its end. The result has the lowest energy of the lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_below_the_target_sends_its_best_salt_at_the_end() {
+    let mut session = headless_session(LEASE_SCREENED).await;
+    // No read reaches this target, so no salt is sent before the lease ends.
+    let instances = send_family_lease(&mut session, b"screened", 1, i64::MIN, 4096).await;
+    assert!(instances.len() > 1);
+    session
+        .until("lease done and credit", PHASE_LIMIT, |log| {
+            (log.done_count(b"screened") == 1 && log.refunds() == 1) || log.fatal.is_some()
+        })
+        .await;
+    assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
+    let done = session.log.done(b"screened").unwrap();
+    assert_eq!(done.salts_done, instances.len() as u64);
+    let energy = |instance| fake_read_energy(instance, 0).min(fake_read_energy(instance, 1));
+    let best = instances.iter().map(|(_, i)| energy(i)).min().unwrap();
+    assert_eq!(done.best_energy_milli, best);
+    assert_eq!(session.log.results.len(), 1, "one result per lease");
+    let result = &session.log.results[0];
+    let (_, instance) = instances
+        .iter()
+        .find(|(nonce, _)| result.nonce == nonce)
+        .expect("the result names a salt of the lease");
+    assert_eq!(energy(instance), best, "the result is the best salt");
+    assert_eq!(result.solutions.len(), 4, "the reads of the best salt");
+    assert_eq!(
+        result.solutions.iter().map(|s| s.energy_milli).min(),
+        Some(best)
+    );
+    assert_eq!(session.shutdown(2000).await, 0);
+}
+
+/// A lease stays open while a full anneal of one of its salts runs, so an
+/// anneal that outlasts the rest of the lease still sends its reads. Here
+/// every anneal runs longer than the session gives a finished lease thread
+/// to exit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_full_anneal_still_sends_its_reads() {
+    let mut session = headless_session(LEASE_SLOW).await;
+    let started = std::time::Instant::now();
+    let instances = send_family_lease(&mut session, b"slow", 1, i64::MAX, 4).await;
+    assert!(!instances.is_empty());
+    session
+        .until("lease done and credit", PHASE_LIMIT, |log| {
+            (log.done_count(b"slow") == 1 && log.refunds() == 1) || log.fatal.is_some()
+        })
+        .await;
+    assert!(started.elapsed() >= SLOW_ANNEAL);
+    assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
+    assert_eq!(session.log.results.len(), 1);
+    assert_eq!(
+        session.log.done(b"slow").unwrap().salts_done,
+        instances.len() as u64
+    );
+    assert_eq!(session.shutdown(2000).await, 0);
+}
+
+/// Every fake checkpoint enters the actual gate callback. A nested statistics
+/// lock would hold the GPU turn forever and prevent this lease from finishing.
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_checkpoints_update_gate_value_and_finish() {
+    let mut session = headless_session(LEASE_FULL).await;
+    let instances = send_family_lease(&mut session, b"gates", 1, i64::MIN, 262_144).await;
+    session
+        .until("gated lease finishes", PHASE_LIMIT, |log| {
+            log.done_count(b"gates") == 1 || log.fatal.is_some()
+        })
+        .await;
+    assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
+    assert_eq!(
+        session.log.done(b"gates").unwrap().salts_done,
+        instances.len() as u64
+    );
+    assert_eq!(session.log.results_for(b"gates").len(), 1);
+    assert_eq!(session.shutdown(2000).await, 0);
+}
+
+/// A round cancel ends a lease while its anneals run: the summary comes at
+/// once with no reads, and the lease of the next round runs to its result
+/// while the threads of the cancelled lease still leave.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_lease_gives_way_to_the_next_round() {
+    use quip_solver_core::quip_proto::v1::{coord_msg, Cancel};
+    let mut session = headless_session(LEASE_SLOW).await;
+    send_family_lease(&mut session, b"old-round", 1, i64::MAX, 4).await;
+    tokio::time::sleep(SLOW_ANNEAL / 5).await;
+    let cancelled = std::time::Instant::now();
+    session
+        .send(coord_msg::Msg::Cancel(Cancel { max_generation: 1 }))
+        .await;
+    session
+        .until("cancel summary and credit", PHASE_LIMIT, |log| {
+            (log.done_count(b"old-round") == 1 && log.refunds() == 1) || log.fatal.is_some()
+        })
+        .await;
+    assert!(
+        cancelled.elapsed() < SLOW_ANNEAL / 2,
+        "the summary waits for no anneal"
+    );
+    assert!(
+        session.log.results.is_empty(),
+        "a cancelled lease sends no reads"
+    );
+    let instances = send_family_lease(&mut session, b"new-round", 2, i64::MAX, 4).await;
+    assert!(!instances.is_empty());
+    session
+        .until("next lease done", PHASE_LIMIT, |log| {
+            (log.done_count(b"new-round") == 1 && log.refunds() == 2) || log.fatal.is_some()
+        })
+        .await;
+    assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
+    assert_eq!(session.log.results.len(), 1);
+    assert_eq!(session.log.results[0].job_id, b"new-round");
+    assert_eq!(session.shutdown(4000).await, 0);
+}
+
+/// A lease of plain draws runs on the SA engine. It sends one `Result`,
+/// whose reads verify against the redrawn problem of its salt, and the
+/// lease summary counts every salt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_lease_runs_on_sa_and_verifies() {
+    use quip_solver_core::quip_proto::v1::{coord_msg, EdgeList, Topology};
+    use quip_solver_core::quip_protocol::lease::{verify_lease_result, TopologyView};
+    const HASH: [u8; 32] = [0x75; 32];
+    let mut session = headless_session(LEASE_PLAIN).await;
+    // The fake SA engine returns two spins.
+    let topology = Topology {
+        hash: HASH.to_vec(),
+        nodes: vec![0, 1],
+        edges: Some(EdgeList {
+            u: vec![0],
+            v: vec![1],
+        }),
+        allowed_h_milli: vec![0],
+        allowed_j_milli: vec![-1000, 1000],
+    };
+    let view = TopologyView::from_proto(&topology).unwrap();
+    session.send(coord_msg::Msg::Topology(topology)).await;
+    session
+        .send(coord_msg::Msg::SetTarget(support::target(i64::MAX, 4)))
+        .await;
+    let request = support::lease(b"plain-lease", 1, HASH, 0, LEASE_SALTS);
+    let spec = request.generator.clone().unwrap();
+    session.send(coord_msg::Msg::Job(request)).await;
+    session
+        .until("lease done and credit", PHASE_LIMIT, |log| {
+            (log.done_count(b"plain-lease") == 1 && log.refunds() == 1) || log.fatal.is_some()
+        })
+        .await;
+    assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
+    assert!(session.log.rejects.is_empty(), "{:?}", session.log.rejects);
+    assert_eq!(session.log.results.len(), 1, "one result per lease");
+    verify_lease_result(
+        &spec,
+        &view,
+        &support::permissive_target(),
+        &session.log.results[0],
+    )
+    .expect("the reads verify against the redrawn problem");
+    let done = session.log.done(b"plain-lease").unwrap();
+    assert_eq!(done.salts_done, LEASE_SALTS);
+    assert_eq!(session.shutdown(2000).await, 0);
+}
+
+/// A family lease and plain jobs at the same time: no lease salt runs while
+/// an SA job holds the GPU, and no SA job starts while a lease salt runs.
+/// The headless miner counts overlaps and exits nonzero on any.
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_salts_never_run_beside_sa_jobs() {
+    use quip_solver_core::quip_proto::v1::coord_msg;
+    let mut session = headless_session(LEASE_SERIAL).await;
+    let instances = send_family_lease(&mut session, b"beside", 1, i64::MAX, 4).await;
+    assert!(!instances.is_empty());
+    for id in [b"plain-1", b"plain-2", b"plain-3"] {
+        session.send(coord_msg::Msg::Job(plain_job(id))).await;
+    }
+    session
+        .until("the lease and every plain job", PHASE_LIMIT, |log| {
+            (log.done_count(b"beside") == 1 && log.results.len() == 4) || log.fatal.is_some()
+        })
+        .await;
+    assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
+    assert!(session.log.rejects.is_empty(), "{:?}", session.log.rejects);
     assert_eq!(session.shutdown(2000).await, 0);
 }
 
@@ -1310,17 +1703,6 @@ mod gpu {
         generator.topology_order_digest = base.order_digest().to_vec();
         let spec = LeaseSpec::from_proto(generator).unwrap();
         let mut session = Session::start(BIN, 1, "").await;
-        assert!(!session
-            .log
-            .hello
-            .as_ref()
-            .unwrap()
-            .capabilities
-            .as_ref()
-            .unwrap()
-            .features
-            .iter()
-            .any(|f| f == "local-generation"));
         session
             .send(coord_msg::Msg::Topology(Topology {
                 hash: HASH.to_vec(),
@@ -1343,22 +1725,209 @@ mod gpu {
             })
             .await;
         assert!(session.log.rejects.is_empty());
-        let mut expected_results = 0;
-        for index in 0..2 {
-            let nonce = spec.nonce(index).unwrap();
-            if let Some(instance) = instance(&base, &params, nonce) {
-                expected_results += 1;
-                let result = session
-                    .log
-                    .results
-                    .iter()
-                    .find(|r| r.nonce == nonce)
-                    .unwrap();
-                assert_scores(result, &instance);
-            }
-        }
-        assert!(expected_results > 0);
-        assert_eq!(session.log.results.len(), expected_results);
+        // At 4 sweeps no screen runs. The lease sends the reads of one full
+        // anneal, scored on the instance of its salt.
+        let generated: Vec<_> = (0..2)
+            .filter_map(|index| {
+                let nonce = spec.nonce(index).unwrap();
+                instance(&base, &params, nonce).map(|instance| (nonce, instance))
+            })
+            .collect();
+        assert!(!generated.is_empty());
+        assert_eq!(session.log.results.len(), 1);
+        let result = &session.log.results[0];
+        let (_, instance) = generated
+            .iter()
+            .find(|(nonce, _)| result.nonce == nonce)
+            .unwrap();
+        assert_scores(result, instance);
+        let done = session.log.done(b"host-cluster").unwrap();
+        assert_eq!(done.salts_done, generated.len() as u64);
         assert_eq!(session.shutdown(2000).await, 0);
+    }
+
+    /// The canonical parameters of the chain's dimer1200 family, as in
+    /// `tests/cluster_device.rs`.
+    const DIMER_1200_PARAMS: [u8; 34] = [
+        0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x04, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0xb0, 0x04, 0x00, 0x00,
+    ];
+
+    /// Measurement: the salts per second of the real binary on dimer1200
+    /// leases of the live Zephyr z(12, 4) graph, against a test coordinator
+    /// that accepts every frame at once. `OTSUKA_LEASES` leases of
+    /// `OTSUKA_LEASE_SALTS` salts run at the same time. The miner inherits
+    /// the environment, so `QUIP_SCREEN` and the other knobs apply; a third
+    /// stage at z 99 passes no salt to the full anneal. `OTSUKA_BIN` names
+    /// another build of the miner to measure.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement: minutes of GPU time"]
+    #[expect(clippy::print_stderr, reason = "report the measured rate")]
+    async fn live_lease_rate() {
+        let env =
+            |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+        let leases = env("OTSUKA_LEASES", 2);
+        let salts = env("OTSUKA_LEASE_SALTS", 2000);
+        let stored =
+            quip_solver_conformance::topology("../topologies/zephyr-z12t4-live.bin.gz").unwrap();
+        let base = quip_solver_core::ising_generators::family::BaseTopology::new(
+            stored.nodes.clone(),
+            &stored.edges,
+        )
+        .unwrap();
+        let binary = std::env::var("OTSUKA_BIN").unwrap_or_else(|_| BIN.to_owned());
+        let mut session = Session::start(&binary, 2, "").await;
+        session
+            .send(coord_msg::Msg::Topology(Topology {
+                hash: HASH.to_vec(),
+                nodes: stored.nodes,
+                edges: Some(EdgeList {
+                    u: stored.edges.iter().map(|&(u, _)| u).collect(),
+                    v: stored.edges.iter().map(|&(_, v)| v).collect(),
+                }),
+                allowed_h_milli: vec![0],
+                allowed_j_milli: vec![-1000, 1000],
+            }))
+            .await;
+        // The live job shape: 40 reads at 1,048,576 sweeps.
+        session
+            .send(coord_msg::Msg::SetTarget(
+                quip_solver_core::quip_proto::v1::SetTarget {
+                    num_reads: 40,
+                    ..target(i64::MIN, 1_048_576)
+                },
+            ))
+            .await;
+        let ids: Vec<Vec<u8>> = (0..leases)
+            .map(|k| format!("rate-{k}").into_bytes())
+            .collect();
+        let started = std::time::Instant::now();
+        for (k, id) in ids.iter().enumerate() {
+            let mut request = lease(id, 1, HASH, k as u64 * salts, salts);
+            let generator = request.generator.as_mut().unwrap();
+            generator.algorithm = GeneratorAlgorithm::FamilyChacha8V1 as i32;
+            generator.family = Some(descriptor(&DIMER_1200_PARAMS));
+            generator.topology_order_digest = base.order_digest().to_vec();
+            session.send(coord_msg::Msg::Job(request)).await;
+        }
+        let limit = std::time::Duration::from_secs(env("OTSUKA_RATE_LIMIT_S", 1800));
+        session
+            .until("every lease done", limit, |log| {
+                !log.rejects.is_empty() || ids.iter().all(|id| log.done_count(id) == 1)
+            })
+            .await;
+        let seconds = started.elapsed().as_secs_f64();
+        assert!(session.log.rejects.is_empty(), "{:?}", session.log.rejects);
+        let done: u64 = session.log.lease_done.iter().map(|d| d.salts_done).sum();
+        let best = session
+            .log
+            .lease_done
+            .iter()
+            .map(|d| d.best_energy_milli)
+            .min()
+            .unwrap();
+        eprintln!(
+            "{leases} leases of {salts} salts: {done} salts in {seconds:.1} s, {:.1} salts per \
+             second, {} results, best {best}",
+            done as f64 / seconds,
+            session.log.results.len(),
+        );
+        assert_eq!(session.shutdown(5000).await, 0);
+    }
+
+    /// Measurement: lease turnover with real full anneals, as the live
+    /// coordinator drives it. `OTSUKA_LEASES_IN_FLIGHT` dimer1200 leases of
+    /// `OTSUKA_LEASE_SALTS` salts stay in flight for `OTSUKA_TURNOVER_S`
+    /// seconds: each lease summary brings the next lease. Prints every summary and every
+    /// `Result` with its arrival time. The miner inherits the environment;
+    /// a `QUIP_SCREEN` with low z values sends more salts to the full
+    /// anneal.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement: many minutes of GPU time"]
+    #[expect(clippy::print_stderr, reason = "report the measured events")]
+    async fn live_lease_turnover() {
+        let env =
+            |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+        let salts = env("OTSUKA_LEASE_SALTS", 2700);
+        let seconds = env("OTSUKA_TURNOVER_S", 900);
+        let in_flight = env("OTSUKA_LEASES_IN_FLIGHT", 2);
+        let stored =
+            quip_solver_conformance::topology("../topologies/zephyr-z12t4-live.bin.gz").unwrap();
+        let base = quip_solver_core::ising_generators::family::BaseTopology::new(
+            stored.nodes.clone(),
+            &stored.edges,
+        )
+        .unwrap();
+        let binary = std::env::var("OTSUKA_BIN").unwrap_or_else(|_| BIN.to_owned());
+        let mut session = Session::start(&binary, 2, "").await;
+        let credits: u32 = session.log.credits.iter().sum();
+        eprintln!("the miner granted {credits} credits");
+        session
+            .send(coord_msg::Msg::Topology(Topology {
+                hash: HASH.to_vec(),
+                nodes: stored.nodes,
+                edges: Some(EdgeList {
+                    u: stored.edges.iter().map(|&(u, _)| u).collect(),
+                    v: stored.edges.iter().map(|&(_, v)| v).collect(),
+                }),
+                allowed_h_milli: vec![0],
+                allowed_j_milli: vec![-1000, 1000],
+            }))
+            .await;
+        session
+            .send(coord_msg::Msg::SetTarget(
+                quip_solver_core::quip_proto::v1::SetTarget {
+                    num_reads: 40,
+                    ..target(i64::MIN, 1_048_576)
+                },
+            ))
+            .await;
+        let started = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(seconds);
+        let (mut issued, mut done, mut results) = (0_u64, 0, 0);
+        while started.elapsed() < limit {
+            while issued < done as u64 + in_flight {
+                let id = format!("turn-{issued}").into_bytes();
+                let mut request = lease(&id, 1, HASH, issued * salts, salts);
+                let generator = request.generator.as_mut().unwrap();
+                generator.algorithm = GeneratorAlgorithm::FamilyChacha8V1 as i32;
+                generator.family = Some(descriptor(&DIMER_1200_PARAMS));
+                generator.topology_order_digest = base.order_digest().to_vec();
+                session.send(coord_msg::Msg::Job(request)).await;
+                issued += 1;
+            }
+            session
+                .until("a summary or a result", PHASE_LIMIT * 20, |log| {
+                    log.lease_done.len() > done
+                        || log.results.len() > results
+                        || !log.rejects.is_empty()
+                        || log.fatal.is_some()
+                })
+                .await;
+            assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
+            assert!(session.log.rejects.is_empty(), "{:?}", session.log.rejects);
+            let at = started.elapsed().as_secs_f64();
+            for result in &session.log.results[results..] {
+                let best = result.solutions.iter().map(|s| s.energy_milli).min();
+                eprintln!(
+                    "{at:7.1} s result {} reads {} best {best:?}",
+                    String::from_utf8_lossy(&result.job_id),
+                    result.solutions.len(),
+                );
+            }
+            for summary in &session.log.lease_done[done..] {
+                eprintln!(
+                    "{at:7.1} s done {} salts {} best {}",
+                    String::from_utf8_lossy(&summary.job_id),
+                    summary.salts_done,
+                    summary.best_energy_milli,
+                );
+            }
+            results = session.log.results.len();
+            done = session.log.lease_done.len();
+        }
+        eprintln!("{issued} leases issued, {done} done, {results} results");
+        let _ = session.shutdown(5000).await;
     }
 }

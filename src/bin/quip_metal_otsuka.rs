@@ -35,10 +35,67 @@ struct Cli {
     /// past that limit is a configuration error.
     #[arg(long)]
     max_nodes: Option<usize>,
+    /// Calibrate the mining loop on the winning qblocks of this replay file,
+    /// write the statistics file, print a report, and exit.
+    #[arg(long)]
+    calibrate: Option<std::path::PathBuf>,
+    /// Random salts the calibration screens for its reference.
+    #[arg(long, default_value_t = 16_384)]
+    calibrate_randoms: usize,
+    /// Ordinary salts solved to completion for the energy fits.
+    #[arg(long, default_value_t = 16)]
+    calibrate_anneals: usize,
+    /// Read-only node RPC used for chain settings and round times.
+    #[arg(long, default_value = "http://127.0.0.1:9944")]
+    calibrate_rpc: String,
+    /// Saved qblock JSON with submitted_at block numbers. Otherwise query the node.
+    #[arg(long)]
+    calibrate_qblocks: Option<std::path::PathBuf>,
+}
+
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the calibration command reports to the terminal"
+)]
+fn calibrate(cli: &Cli, path: &std::path::Path) -> ExitCode {
+    use quip_solver_metal::cluster::calibrate::{calibrate, Options, Replay};
+    use quip_solver_metal::cluster::device::ClusterDevice;
+    let result = std::fs::read_to_string(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .and_then(|text| Replay::parse(&text))
+        .and_then(|replay| {
+            let device = ClusterDevice::open(cli.device).map_err(|e| format!("device: {e}"))?;
+            let options = Options {
+                randoms: cli.calibrate_randoms,
+                anneals: cli.calibrate_anneals,
+                rpc: cli.calibrate_rpc.clone(),
+                qblocks: cli
+                    .calibrate_qblocks
+                    .as_ref()
+                    .map(std::fs::read_to_string)
+                    .transpose()
+                    .map_err(|e| format!("qblock records: {e}"))?,
+            };
+            calibrate(&device, &replay, &options)
+        });
+    match result {
+        Ok(report) => {
+            print!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("calibration failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
     let mut cli = Cli::parse();
+    if let Some(path) = cli.calibrate.clone() {
+        return calibrate(&cli, &path);
+    }
     if cli.common.miner_id.is_none() {
         cli.common.miner_id = Some(format!("metal-{}", cli.device));
     }
