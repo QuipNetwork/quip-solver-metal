@@ -23,8 +23,8 @@ lease salt -> generate -> optional structural score -> optional anneal screens
 
 The miner reports a salt as soon as its best original-model energy beats the live target.
 Checkpoint reports precede gate and pause decisions. Reports include the family energy offset.
-Each lease sends at most one read set. If no salt qualifies, its best completed salt supplies the fallback result.
-Other completed salts contribute counts and best energies, while active checkpoints leave unfinished salts uncounted.
+Each completed salt sends its read set, so every salt that generates an instance has a result.
+One checkpoint report per lease can go out before its salt completes. Active checkpoints leave unfinished salts uncounted.
 
 A retained read set survives a pause. Queue waits recheck retained reads against target updates.
 The sink accepts each salt index once, so later completion does not duplicate an early report.
