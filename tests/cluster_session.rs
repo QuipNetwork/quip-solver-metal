@@ -333,10 +333,13 @@ fn a_family_job_sweep_count_follows_num_sweeps() {
             params.sweeps, num_sweeps,
             "{num_sweeps} / {sweeps_per_beta}"
         );
-        let ladder = params.ladder.unwrap();
-        assert_eq!(ladder.betas.len() * ladder.sweeps_per_beta, num_sweeps);
-        // A rung never runs more sweeps than the job asks for.
-        assert!(ladder.sweeps_per_beta <= num_sweeps);
+        // One sweep per rung runs as the kernel curve, with no ladder.
+        assert_eq!(params.ladder.is_none(), sweeps_per_beta == 1);
+        if let Some(ladder) = params.ladder {
+            assert_eq!(ladder.betas.len() * ladder.sweeps_per_beta, num_sweeps);
+            // A rung never runs more sweeps than the job asks for.
+            assert!(ladder.sweeps_per_beta <= num_sweeps);
+        }
     }
 }
 
@@ -397,6 +400,45 @@ fn a_zero_sweep_job_runs_one_rung() {
     let cluster = cluster_params(&graph(), &params).unwrap();
     assert_eq!(cluster.sweeps, 5);
     assert_eq!(cluster.ladder.unwrap().betas.len(), 1);
+}
+
+/// A default job runs as the kernel's geometric curve over the Otsuka beta
+/// range with the Otsuka knee, not as one command buffer per one-sweep rung.
+#[test]
+fn a_default_job_runs_the_otsuka_curve() {
+    let params = SampleParams {
+        num_sweeps: 4096,
+        num_reads: 2,
+        ..Default::default()
+    };
+    let cluster = cluster_params(&graph(), &params).unwrap();
+    assert!(cluster.ladder.is_none());
+    assert_eq!(cluster.sweeps, 4096);
+    assert_eq!(
+        (f64::from(cluster.beta_min), f64::from(cluster.beta_max)),
+        quip_solver_metal::cluster::sampler::OTSUKA_BETA_RANGE
+    );
+    assert_eq!(
+        (cluster.beta_knee, cluster.knee_frac),
+        (
+            quip_solver_metal::cluster::sampler::OTSUKA_KNEE_BETA,
+            quip_solver_metal::cluster::sampler::OTSUKA_KNEE_FRAC
+        )
+    );
+}
+
+/// A job that names its beta range keeps the plain curve, without the knee.
+#[test]
+fn a_named_beta_range_runs_without_the_knee() {
+    let params = SampleParams {
+        num_sweeps: 4096,
+        num_reads: 2,
+        beta_range: Some((1.0, 40.0)),
+        ..Default::default()
+    };
+    let cluster = cluster_params(&graph(), &params).unwrap();
+    assert!(cluster.ladder.is_none());
+    assert_eq!((cluster.beta_knee, cluster.knee_frac), (0.0, 0.0));
 }
 
 #[test]

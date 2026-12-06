@@ -142,10 +142,16 @@ fn sweeps_match_the_host_reference_before_final_descent() {
 // has thousands of tiles that share nodes, spread over all 512 threads. Each
 // `(sweeps, single_every, rounds, seed)` keeps every reference decision more
 // than 1e-5 from its threshold; most other seeds trip the reference's
-// near-tie guard, which is not a mismatch.
+// near-tie guard, which is not a mismatch. 4577 nodes fit the threadgroup
+// kernel, so the device-memory kernel runs too.
 #[test]
 fn sweeps_match_the_host_reference_at_4577_nodes() {
-    let device = device();
+    for device in [device(), ClusterDevice::open_with(0, false).unwrap()] {
+        sweeps_match_at_4577_nodes(&device);
+    }
+}
+
+fn sweeps_match_at_4577_nodes(device: &ClusterDevice) {
     let p = advantage2(4);
     for (sweeps, single_every, rounds, seed) in [
         (1, 0, 2, 2),
@@ -559,4 +565,246 @@ fn a_production_family_job_time() {
         trace.chunks.len() - sweeps,
         wall * 1000.0 / trace.chunks.len() as f64,
     );
+}
+
+/// The canonical parameters of the chain's dimer1200 family: Zephyr z(12, 4),
+/// `weak_milli` 62 and 1200 pairs. The same bytes as `DIMER_1200_PARAMS` in
+/// the coordinator's chain seed.
+#[cfg(feature = "measurements")]
+const DIMER_1200_PARAMS: [u8; 34] = [
+    0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04,
+    0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0xb0, 0x04,
+    0x00, 0x00,
+];
+
+/// A dimer1200 instance on the live Zephyr z(12, 4) graph at `nonce`, the
+/// graph the chain registers dimer1200 on.
+#[cfg(feature = "measurements")]
+fn dimer1200_instance(nonce: [u8; 32]) -> Instance {
+    let stored =
+        quip_solver_conformance::topology("../topologies/zephyr-z12t4-live.bin.gz").unwrap();
+    let topology = BaseTopology::new(stored.nodes, &stored.edges).unwrap();
+    quip_solver_conformance::families::export_instances(
+        &TWISTED_DIMER_V1,
+        &DIMER_1200_PARAMS,
+        &topology,
+        &[nonce],
+    )
+    .unwrap()
+    .remove(0)
+    .unwrap()
+}
+
+/// The instances of `dimer1200_energy_by_sweeps`: three dimer1200 nonces, or,
+/// when `OTSUKA_QBLOCKS` names a replay file, the chain instance of each
+/// qblock in it. The file holds a `params <hex>` line, a `nodes` line, an
+/// `edges` line of `u,v` pairs, and one `block <id> <winning energy>
+/// <target> <nonce hex>` line per qblock.
+#[cfg(feature = "measurements")]
+fn harness_instances() -> Vec<(String, Instance)> {
+    let Ok(path) = std::env::var("OTSUKA_QBLOCKS") else {
+        return (1..=3_u8)
+            .map(|n| (format!("dimer1200 nonce {n}"), dimer1200_instance([n; 32])))
+            .collect();
+    };
+    let text = std::fs::read_to_string(path).unwrap();
+    let (mut params, mut nodes, mut edges, mut blocks) = (vec![], vec![], vec![], vec![]);
+    let hex = |h: &str| -> Vec<u8> {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("params") => params = hex(words.next().unwrap()),
+            Some("nodes") => nodes = words.map(|w| w.parse::<u32>().unwrap()).collect(),
+            Some("edges") => {
+                edges = words
+                    .map(|w| {
+                        let (u, v) = w.split_once(',').unwrap();
+                        (u.parse::<u32>().unwrap(), v.parse::<u32>().unwrap())
+                    })
+                    .collect();
+            }
+            Some("block") => {
+                let fields: Vec<&str> = words.collect();
+                let nonce: [u8; 32] = hex(fields[3]).try_into().unwrap();
+                let label = format!(
+                    "qblock {} winner {} target {}",
+                    fields[0], fields[1], fields[2]
+                );
+                blocks.push((label, nonce));
+            }
+            _ => {}
+        }
+    }
+    let topology = BaseTopology::new(nodes, &edges).unwrap();
+    let nonces: Vec<[u8; 32]> = blocks.iter().map(|(_, n)| *n).collect();
+    let instances = quip_solver_conformance::families::export_instances(
+        &TWISTED_DIMER_V1,
+        &params,
+        &topology,
+        &nonces,
+    )
+    .unwrap();
+    blocks
+        .into_iter()
+        .zip(instances)
+        .map(|((label, _), instance)| (label, instance.unwrap()))
+        .collect()
+}
+
+/// Best and median energy, and GPU time, of one production-shaped job per
+/// sweep count: the schedule from `cluster_params` and the final descent, as
+/// `quip-metal-otsuka` runs it. The instances are three dimer1200 nonces, or
+/// the qblocks in the replay file that `OTSUKA_QBLOCKS` names.
+/// `OTSUKA_SWEEPS` and `OTSUKA_READS` override the arms, `OTSUKA_WEIGHTS`
+/// (`tile,pair`) the bond weights, `OTSUKA_BETA` (`hot,cold`) the beta
+/// range, `OTSUKA_KNEE` (`beta,fraction`) the schedule knee, and
+/// `OTSUKA_ROUNDS` and `OTSUKA_SINGLE` the job's `rounds` and `single_every`.
+/// `OTSUKA_DUMP` names a directory for the best spins of each job.
+#[cfg(feature = "measurements")]
+#[test]
+#[ignore = "measurement: minutes of GPU time"]
+#[expect(clippy::print_stderr, reason = "report the measured energies")]
+fn dimer1200_energy_by_sweeps() {
+    let device = device();
+    let list = |name: &str, default: &str| -> Vec<usize> {
+        std::env::var(name)
+            .unwrap_or_else(|_| default.to_string())
+            .split(',')
+            .map(|x| x.trim().parse().unwrap())
+            .collect()
+    };
+    let sweep_arms = list("OTSUKA_SWEEPS", "256,1024,4096,16384");
+    let read_arms = list("OTSUKA_READS", "64");
+    for (nonce_byte, (label, instance)) in (1_u8..).zip(harness_instances()) {
+        eprintln!("=== {label}");
+        let graph = quip_solver_core::IsingGraph::new(
+            instance
+                .h()
+                .iter()
+                .map(|&h| f64::from(h) / 1000.0)
+                .collect(),
+            instance
+                .j()
+                .iter()
+                .map(|&j| f64::from(j) / 1000.0)
+                .collect(),
+            instance
+                .edges()
+                .iter()
+                .map(|&(u, v)| (u as usize, v as usize))
+                .collect(),
+        );
+        let strong_edges = instance.j().iter().filter(|j| j.abs() >= 1000).count();
+        eprintln!(
+            "nonce {nonce_byte}: {} nodes, {} edges, {strong_edges} strong edges",
+            instance.node_ids().len(),
+            instance.edges().len(),
+        );
+        let weights = std::env::var("OTSUKA_WEIGHTS").map_or(Weights::FULL, |v| {
+            let (tile, pair) = v.split_once(',').unwrap();
+            Weights {
+                tile_milli: tile.trim().parse().unwrap(),
+                pair_milli: pair.trim().parse().unwrap(),
+            }
+        });
+        for &reads in &read_arms {
+            let p = PreparedGraph::from_instance(
+                &instance,
+                &TWISTED_DIMER_V1,
+                weights,
+                &limits(),
+                reads,
+            )
+            .unwrap();
+            for &sweeps in &sweep_arms {
+                let beta_range = std::env::var("OTSUKA_BETA").ok().map(|v| {
+                    let (hot, cold) = v.split_once(',').unwrap();
+                    (hot.trim().parse().unwrap(), cold.trim().parse().unwrap())
+                });
+                let params = quip_solver_core::SampleParams {
+                    num_reads: reads,
+                    num_sweeps: sweeps,
+                    seed: u64::from(nonce_byte) * 1000 + sweeps as u64,
+                    beta_range,
+                    ..Default::default()
+                };
+                let mut q =
+                    quip_solver_metal::cluster::sampler::cluster_params(&graph, &params).unwrap();
+                if let Ok(v) = std::env::var("OTSUKA_ROUNDS") {
+                    q.rounds = v.parse().unwrap();
+                }
+                if let Ok(v) = std::env::var("OTSUKA_SINGLE") {
+                    q.single_every = v.parse().unwrap();
+                }
+                if let Ok(v) = std::env::var("OTSUKA_KNEE") {
+                    let (beta, frac) = v.split_once(',').unwrap();
+                    q.beta_knee = beta.trim().parse().unwrap();
+                    q.knee_frac = frac.trim().parse().unwrap();
+                    eprintln!("  knee: beta {} at fraction {}", q.beta_knee, q.knee_frac);
+                }
+                eprintln!("  rounds {} single_every {}", q.rounds, q.single_every);
+                match q.ladder.as_ref() {
+                    Some(ladder) => eprintln!(
+                        "  ladder: {} betas from {} to {}, {} sweeps each",
+                        ladder.betas.len(),
+                        ladder.betas[0],
+                        ladder.betas[ladder.betas.len() - 1],
+                        ladder.sweeps_per_beta,
+                    ),
+                    None => eprintln!(
+                        "  curve: beta {} to {} over {} sweeps",
+                        q.beta_min, q.beta_max, q.sweeps
+                    ),
+                }
+                let started = std::time::Instant::now();
+                let trace = device
+                    .trace_for_test(&p, &q, true, None, &|| false)
+                    .unwrap();
+                let wall = started.elapsed().as_secs_f64();
+                let gpu: f64 = trace.chunks.iter().map(|c| c.gpu_ms).sum::<f64>() / 1000.0;
+                let mut energies: Vec<i64> =
+                    trace.spins.iter().map(|s| p.energy(s).unwrap()).collect();
+                energies.sort_unstable();
+                // Split the best read into the strong layer (|J| = 1000: tiles
+                // and pairs) and the weak layer, so a gap reads as defects or
+                // as an unsettled weak layer.
+                let best = trace
+                    .spins
+                    .iter()
+                    .min_by_key(|s| p.energy(s).unwrap())
+                    .unwrap();
+                if let Ok(dir) = std::env::var("OTSUKA_DUMP") {
+                    let text: Vec<String> = best.iter().map(ToString::to_string).collect();
+                    std::fs::write(
+                        format!("{dir}/nonce{nonce_byte}_{sweeps}.s"),
+                        text.join(" "),
+                    )
+                    .unwrap();
+                }
+                let (mut strong, mut weak) = (0_i64, 0_i64);
+                for (&(u, v), &j) in instance.edges().iter().zip(instance.j()) {
+                    let term =
+                        i64::from(j) * i64::from(best[u as usize]) * i64::from(best[v as usize]);
+                    if j.abs() >= 1000 {
+                        strong += term;
+                    } else {
+                        weak += term;
+                    }
+                }
+                eprintln!("  best split: strong {strong} weak {weak}");
+                eprintln!(
+                    "nonce {nonce_byte} reads {reads} sweeps {sweeps}: best {} median {} \
+                     offset {} wall {wall:.3} s GPU {gpu:.3} s",
+                    energies[0],
+                    energies[energies.len() / 2],
+                    instance.offset_milli(),
+                );
+            }
+        }
+    }
 }

@@ -118,6 +118,34 @@ const METAL_ADAPT: quip_solver_core::adapt::AdaptBounds = quip_solver_core::adap
     reads_solution_floor_factor: 0,
 };
 
+/// Otsuka cluster adapt envelope.
+///
+/// The twisted-ice-dimer difficulty model reads 0, so jobs run at the
+/// minimum: 40 reads (one per GPU core on Apple M4 Max) at 524,288 sweeps,
+/// about 150 s on the threadgroup kernel, so two or three jobs fit in a
+/// typical round of 3 to 12 minutes. Reads add little and sweeps add about
+/// 3k to 5k per doubling: replaying winning qblocks 338 and 337 on the
+/// chain's w45/p1350 recipe (weights 250/250, beta 1 to 40 with the knee at
+/// 5) gave about -5,060k at 40 x 65,536 (about 26 s), -5,063k / -5,068k at
+/// 40 x 262,144, and -5,069k / -5,071k at 40 x 524,288. Winners were -5,082k
+/// / -5,085k, and the live round best over about 20 jobs of 65,536 sweeps
+/// was -5,052k to -5,057k. The shared `METAL_ADAPT` gave 256 sweeps, about
+/// -4,920k per round.
+const METAL_OTSUKA_ADAPT: quip_solver_core::adapt::AdaptBounds =
+    quip_solver_core::adapt::AdaptBounds {
+        min_sweeps: 524_288,
+        max_sweeps: 524_288,
+        min_reads: 40,
+        max_reads: 40,
+        reads_solution_min_factor: 0,
+        reads_solution_max_factor: 0,
+        reads_solution_floor_factor: 0,
+    };
+const _: () = assert!(
+    sampler::MAX_SWEEPS >= METAL_OTSUKA_ADAPT.max_sweeps as usize,
+    "sampler::MAX_SWEEPS must admit METAL_OTSUKA_ADAPT.max_sweeps"
+);
+
 /// Multi-spin adapt envelope.
 ///
 /// Reads are pinned to 64: two 32-lane words per problem. Sweeps run from
@@ -342,7 +370,13 @@ pub fn metal_otsuka_identity(
         cluster::sampler::MAX_DEGREE,
     );
     let nodes = capacity::advertised_nodes_for(Kernel::Sa, limits, edges, cap)?;
-    let mut id = identity_with(Kernel::Sa, METAL_ADAPT, METAL_OTSUKA_LIMITS, nodes, edges)?;
+    let mut id = identity_with(
+        Kernel::Sa,
+        METAL_OTSUKA_ADAPT,
+        METAL_OTSUKA_LIMITS,
+        nodes,
+        edges,
+    )?;
     id.algorithm = quip_solver_core::quip_proto::v1::Algorithm::Otsuka;
     Ok(id)
 }

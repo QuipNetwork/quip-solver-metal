@@ -278,6 +278,9 @@ pub(crate) enum PipelineId {
     Dipolar,
     /// The Otsuka cluster anneal, fast math off.
     Cluster,
+    /// The Otsuka cluster anneal with spins and parents in threadgroup
+    /// memory, fast math off.
+    ClusterTg,
 }
 
 /// The source, entry point, and fast-math setting of one pipeline.
@@ -291,7 +294,7 @@ struct Build {
 
 impl PipelineId {
     /// Every pipeline, in discriminant order.
-    pub(crate) const ALL: [Self; 57] = [
+    pub(crate) const ALL: [Self; 58] = [
         Self::Sa,
         Self::SaWide,
         Self::SaFloat,
@@ -349,6 +352,7 @@ impl PipelineId {
         Self::FlowLoops,
         Self::Dipolar,
         Self::Cluster,
+        Self::ClusterTg,
     ];
 
     /// Number of pipelines.
@@ -414,6 +418,7 @@ impl PipelineId {
             Self::FlowLoops => "flow_loops",
             Self::Dipolar => "dipolar",
             Self::Cluster => "cluster",
+            Self::ClusterTg => "cluster_tg",
         }
     }
 
@@ -489,11 +494,12 @@ impl PipelineId {
             Self::FlowLoops => (FLOW_LOOPS_SRC.to_owned(), "flow_loops"),
             Self::Dipolar => (DIPOLAR_SRC.to_owned(), "dipolar"),
             Self::Cluster => (CLUSTER_SRC.to_owned(), "cluster_anneal"),
+            Self::ClusterTg => (CLUSTER_SRC.to_owned(), "cluster_anneal_tg"),
         };
         Build {
             source,
             entry,
-            precise: matches!(self, Self::Dipolar | Self::Cluster),
+            precise: matches!(self, Self::Dipolar | Self::Cluster | Self::ClusterTg),
         }
     }
 }
