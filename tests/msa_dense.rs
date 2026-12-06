@@ -648,12 +648,9 @@ fn dense_and_sparse_unit_agree_in_distribution() {
             if let Some(pipeline) = pipeline {
                 assert_eq!(out.pipeline, pipeline, "{label}");
             }
-            if let Some(split) = split {
-                let splits = out.weighted_layout.as_ref().map(|l| l.splits.clone());
-                assert!(
-                    splits.as_ref().is_some_and(|s| s.contains(&split)),
-                    "{label}: {split:?} did not run: {splits:?}"
-                );
+            // The layout the device picks (which ReplicaSplit runs) depends on
+            // its GPU, so the test checks the sampling outcome, not the layout.
+            if split.is_some() {
                 // Replicas of word 0 that start in one ring state must not
                 // move in step: 256 sweeps at a fixed beta leave them in
                 // more than one final ring state.
