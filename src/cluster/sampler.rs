@@ -1076,7 +1076,7 @@ impl<D: ClusterBackend, S: Sampler + ClusterGovernor> OtsukaSampler<D, S> {
             scores[0] = Some(structural);
             add_ns(&self.stats.structure_ns, started);
             if !self.stats.structure_pass(structural, self.screens.busy()) {
-                report.salt(index, Vec::new(), false);
+                report.salt(index, Vec::new());
                 return Ok(());
             }
         }
@@ -1145,8 +1145,7 @@ impl<D: ClusterBackend, S: Sampler + ClusterGovernor> OtsukaSampler<D, S> {
             }
         };
         match screened {
-            Screened::Out(reads) => report.salt(index, reads, false),
-            Screened::Full(reads) => report.salt(index, reads, true),
+            Screened::Out(reads) | Screened::Full(reads) => report.salt(index, reads),
         }
         Ok(())
     }
@@ -1198,7 +1197,7 @@ impl<D: ClusterBackend, S: Sampler + ClusterGovernor> OtsukaSampler<D, S> {
                     spins: read.spins,
                 })
                 .collect();
-            report.salt(index, reads, true);
+            report.salt(index, reads);
             if cancelled() {
                 break;
             }
@@ -1445,8 +1444,9 @@ pub(super) fn screen_reads(screen: &Screen) -> usize {
         .unwrap_or(screen.reads)
 }
 
-/// Checkpoint reads stay live until their salt finishes. Sending a proof counts
-/// that salt once, so its later completion must not send a second report.
+/// Every finished salt sends its reads. A checkpoint can send one early proof
+/// that beats the target before its salt finishes; that salt then counts
+/// once, so its completion sends no second report.
 struct LeaseReport<'a> {
     out: &'a LeaseSink,
     line: &'a DeepLine,
@@ -1456,11 +1456,9 @@ struct LeaseReport<'a> {
 
 #[derive(Default)]
 struct ReportState {
-    /// The index and best energy of the salt last pushed. A later salt that
-    /// beats it is pushed too, so the lease's best energy is always one it
-    /// reported.
-    sent: Option<(u64, i64)>,
-    held: Option<HeldSalt>,
+    /// The salt whose checkpoint proof was sent early.
+    early: Option<u64>,
+    /// The best checkpoint reads of each unfinished salt.
     active: std::collections::BTreeMap<u64, HeldSalt>,
     completed: std::collections::HashSet<u64>,
 }
@@ -1470,7 +1468,6 @@ struct HeldSalt {
     index: u64,
     reads: Vec<SamplerResult>,
     best: i64,
-    full: bool,
 }
 
 enum ReportAction {
@@ -1479,7 +1476,7 @@ enum ReportAction {
 }
 
 impl ReportState {
-    fn retain(&mut self, index: u64, reads: Vec<SamplerResult>, full: bool) {
+    fn retain(&mut self, index: u64, reads: Vec<SamplerResult>) {
         if reads.is_empty() || self.completed.contains(&index) {
             return;
         }
@@ -1488,87 +1485,55 @@ impl ReportState {
             .map(|r| r.energy_milli)
             .min()
             .unwrap_or(i64::MAX);
-        let candidate = HeldSalt {
-            index,
-            reads,
-            best,
-            full,
-        };
         if self.active.get(&index).is_none_or(|old| best < old.best) {
-            self.active.insert(index, candidate);
-        } else if full {
-            if let Some(old) = self.active.get_mut(&index) {
-                old.full = true;
-            }
+            self.active.insert(index, HeldSalt { index, reads, best });
         }
     }
 
+    /// Send the best unfinished salt early when it beats `target`, once per
+    /// lease.
     fn refresh(&mut self, target: Option<i64>) -> Vec<ReportAction> {
-        if self.sent.is_some() {
+        if self.early.is_some() {
             return vec![];
         }
         let Some(target) = target else {
             return vec![];
         };
-        let best = self
+        let Some(best) = self
             .active
             .values()
-            .chain(self.held.iter())
             .filter(|s| s.best < target)
             .min_by_key(|s| s.best)
-            .cloned();
-        let Some(best) = best else {
+            .cloned()
+        else {
             return vec![];
         };
-        self.sent = Some((best.index, best.best));
-        let sent_index = best.index;
-        let mut actions = vec![ReportAction::Push(best, true)];
-        if let Some(held) = self.held.take() {
-            if held.index != sent_index {
-                actions.push(ReportAction::Screen(held.index, held.best));
-            }
-        }
-        actions
+        self.early = Some(best.index);
+        vec![ReportAction::Push(best, true)]
     }
 
     fn finish_salt(
         &mut self,
         index: u64,
         reads: Vec<SamplerResult>,
-        full: bool,
         target: Option<i64>,
     ) -> Vec<ReportAction> {
         if self.completed.contains(&index) {
             return vec![];
         }
-        self.retain(index, reads, full);
+        self.retain(index, reads);
         let mut actions = self.refresh(target);
         self.completed.insert(index);
         let candidate = self.active.remove(&index);
-        if self.sent.is_some_and(|(sent, _)| sent == index) {
+        if self.early == Some(index) {
             return actions;
         }
-        let Some(candidate) = candidate else {
-            actions.push(ReportAction::Screen(index, i64::MAX));
-            return actions;
-        };
-        if let Some((_, sent_best)) = self.sent {
-            if candidate.best < sent_best {
+        match candidate {
+            Some(candidate) => {
                 let qualifying = target.is_some_and(|target| candidate.best < target);
-                self.sent = Some((index, candidate.best));
                 actions.push(ReportAction::Push(candidate, qualifying));
-            } else {
-                actions.push(ReportAction::Screen(index, candidate.best));
             }
-        } else if self.held.as_ref().is_none_or(|held| {
-            candidate.best < held.best
-                || (candidate.best == held.best && candidate.full && !held.full)
-        }) {
-            if let Some(held) = self.held.replace(candidate) {
-                actions.push(ReportAction::Screen(held.index, held.best));
-            }
-        } else {
-            actions.push(ReportAction::Screen(index, candidate.best));
+            None => actions.push(ReportAction::Screen(index, i64::MAX)),
         }
         actions
     }
@@ -1605,16 +1570,16 @@ impl<'a> LeaseReport<'a> {
 
     fn checkpoint(&self, index: u64, reads: Vec<SamplerResult>) {
         let mut state = self.lock();
-        state.retain(index, reads, false);
+        state.retain(index, reads);
         let actions = state.refresh(self.out.target_energy_milli());
         // Keep the reservation locked through delivery so completion cannot
         // close the lease before its checkpoint proof reaches the sink.
         self.deliver(actions);
     }
 
-    fn salt(&self, index: u64, reads: Vec<SamplerResult>, full: bool) {
+    fn salt(&self, index: u64, reads: Vec<SamplerResult>) {
         let mut state = self.lock();
-        let actions = state.finish_salt(index, reads, full, self.out.target_energy_milli());
+        let actions = state.finish_salt(index, reads, self.out.target_energy_milli());
         self.deliver(actions);
     }
 
@@ -1626,20 +1591,6 @@ impl<'a> LeaseReport<'a> {
         let mut state = self.lock();
         if state.completed.insert(index) {
             let _ = self.out.skip(index);
-        }
-    }
-
-    fn finish(&self) {
-        let mut state = self.lock();
-        if state.sent.is_none() {
-            if let Some(held) = state.held.take() {
-                let qualifying = self
-                    .out
-                    .target_energy_milli()
-                    .is_some_and(|target| held.best < target);
-                state.sent = Some((held.index, held.best));
-                self.deliver(vec![ReportAction::Push(held, qualifying)]);
-            }
         }
     }
 }
@@ -2167,7 +2118,6 @@ impl<D: ClusterBackend, S: Sampler + ClusterGovernor> Sampler for OtsukaSampler<
                 family.revision()
             ))),
         };
-        report.finish();
         worked
     }
 
@@ -2396,54 +2346,38 @@ mod tests {
     #[test]
     fn checkpoint_proofs_report_early_and_survive_a_pause() {
         let mut state = super::ReportState::default();
-        state.retain(7, read(-100), false);
+        state.retain(7, read(-100));
         assert!(state.refresh(Some(-110)).is_empty());
         // No completion occurs during a pause. An easing target can use the held reads.
         let actions = state.refresh(Some(-90));
         assert!(
             matches!(&actions[..], [super::ReportAction::Push(salt, true)] if salt.index == 7 && salt.best == -100)
         );
-        assert!(state.finish_salt(7, read(-80), true, Some(-90)).is_empty());
+        assert!(state.finish_salt(7, read(-80), Some(-90)).is_empty());
         assert_eq!(state.completed.len(), 1);
     }
 
     #[test]
-    fn replacing_an_active_incumbent_does_not_count_an_unfinished_salt() {
+    fn every_finished_salt_sends_its_reads() {
         let mut state = super::ReportState::default();
-        state.retain(1, read(-100), false);
-        state.retain(2, read(-110), false);
-        assert_eq!(state.active.len(), 2);
-        assert!(state.completed.is_empty());
-        let actions = state.finish_salt(2, read(-110), true, Some(-120));
-        assert!(actions.is_empty());
-        // Salt 1 can still improve and submit, even after another salt became the fallback.
-        state.retain(1, read(-130), false);
-        let actions = state.refresh(Some(-120));
-        assert!(matches!(&actions[0], super::ReportAction::Push(salt, true) if salt.index == 1));
-        assert!(matches!(&actions[1], super::ReportAction::Screen(2, -110)));
-    }
-
-    #[test]
-    fn a_salt_that_beats_the_sent_proof_is_pushed_not_screened() {
-        let mut state = super::ReportState::default();
-        state.retain(1, read(-100), false);
+        state.retain(1, read(-100));
         let actions = state.refresh(Some(-90));
         assert!(matches!(&actions[..], [super::ReportAction::Push(salt, true)] if salt.index == 1));
-        // A worse salt is screened with its own energy.
-        let actions = state.finish_salt(2, read(-95), true, Some(-90));
-        assert!(matches!(
-            &actions[..],
-            [super::ReportAction::Screen(2, -95)]
-        ));
-        // A better salt is pushed, so the lease's best energy is one it reported.
-        let actions = state.finish_salt(3, read(-120), true, Some(-90));
+        let actions = state.finish_salt(2, read(-80), Some(-90));
+        assert!(
+            matches!(&actions[..], [super::ReportAction::Push(salt, false)] if salt.index == 2 && salt.best == -80)
+        );
+        let actions = state.finish_salt(3, read(-120), Some(-90));
         assert!(
             matches!(&actions[..], [super::ReportAction::Push(salt, true)] if salt.index == 3 && salt.best == -120)
         );
+        // A salt with no reads counts without a Result.
         assert!(matches!(
-            &state.finish_salt(4, read(-110), true, Some(-90))[..],
-            [super::ReportAction::Screen(4, -110)]
+            &state.finish_salt(4, Vec::new(), Some(-90))[..],
+            [super::ReportAction::Screen(4, i64::MAX)]
         ));
+        assert!(state.finish_salt(1, read(-130), Some(-90)).is_empty());
+        assert_eq!(state.completed.len(), 4);
     }
 
     #[test]

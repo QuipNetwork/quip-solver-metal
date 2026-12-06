@@ -1230,7 +1230,11 @@ async fn a_family_lease_sends_the_reads_of_one_full_anneal() {
         .await;
     assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
     assert!(session.log.rejects.is_empty(), "{:?}", session.log.rejects);
-    assert_eq!(session.log.results.len(), 1, "one result per lease");
+    assert_eq!(
+        session.log.results.len(),
+        instances.len(),
+        "one result per salt"
+    );
     let result = &session.log.results[0];
     let (_, instance) = instances
         .iter()
@@ -1254,10 +1258,10 @@ async fn a_family_lease_sends_the_reads_of_one_full_anneal() {
     assert_eq!(session.shutdown(2000).await, 0);
 }
 
-/// When no salt meets the target, the lease sends the reads of its best
-/// salt at its end. The result has the lowest energy of the lease.
+/// When no salt meets the target, the lease still sends the reads of every
+/// salt, and its best energy is the lowest energy it sent.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lease_below_the_target_sends_its_best_salt_at_the_end() {
+async fn a_lease_sends_every_salt_and_its_best_energy() {
     let mut session = headless_session(LEASE_SCREENED).await;
     // No read reaches this target, so no salt is sent before the lease ends.
     let instances = send_family_lease(&mut session, b"screened", 1, i64::MIN, 4096).await;
@@ -1273,8 +1277,17 @@ async fn a_lease_below_the_target_sends_its_best_salt_at_the_end() {
     let energy = |instance| fake_read_energy(instance, 0).min(fake_read_energy(instance, 1));
     let best = instances.iter().map(|(_, i)| energy(i)).min().unwrap();
     assert_eq!(done.best_energy_milli, best);
-    assert_eq!(session.log.results.len(), 1, "one result per lease");
-    let result = &session.log.results[0];
+    assert_eq!(
+        session.log.results.len(),
+        instances.len(),
+        "one result per salt"
+    );
+    let result = session
+        .log
+        .results
+        .iter()
+        .min_by_key(|r| r.solutions.iter().map(|s| s.energy_milli).min())
+        .unwrap();
     let (_, instance) = instances
         .iter()
         .find(|(nonce, _)| result.nonce == nonce)
@@ -1305,7 +1318,7 @@ async fn a_long_full_anneal_still_sends_its_reads() {
         .await;
     assert!(started.elapsed() >= SLOW_ANNEAL);
     assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
-    assert_eq!(session.log.results.len(), 1);
+    assert_eq!(session.log.results.len(), instances.len());
     assert_eq!(
         session.log.done(b"slow").unwrap().salts_done,
         instances.len() as u64
@@ -1329,7 +1342,7 @@ async fn lease_checkpoints_update_gate_value_and_finish() {
         session.log.done(b"gates").unwrap().salts_done,
         instances.len() as u64
     );
-    assert_eq!(session.log.results_for(b"gates").len(), 1);
+    assert_eq!(session.log.results_for(b"gates").len(), instances.len());
     assert_eq!(session.shutdown(2000).await, 0);
 }
 
@@ -1367,8 +1380,8 @@ async fn a_cancelled_lease_gives_way_to_the_next_round() {
         })
         .await;
     assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
-    assert_eq!(session.log.results.len(), 1);
-    assert_eq!(session.log.results[0].job_id, b"new-round");
+    assert_eq!(session.log.results.len(), instances.len());
+    assert!(session.log.results.iter().all(|r| r.job_id == b"new-round"));
     assert_eq!(session.shutdown(4000).await, 0);
 }
 
@@ -1407,14 +1420,15 @@ async fn a_plain_lease_runs_on_sa_and_verifies() {
         .await;
     assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
     assert!(session.log.rejects.is_empty(), "{:?}", session.log.rejects);
-    assert_eq!(session.log.results.len(), 1, "one result per lease");
-    verify_lease_result(
-        &spec,
-        &view,
-        &support::permissive_target(),
-        &session.log.results[0],
-    )
-    .expect("the reads verify against the redrawn problem");
+    assert_eq!(
+        session.log.results.len() as u64,
+        LEASE_SALTS,
+        "one result per salt"
+    );
+    for result in &session.log.results {
+        verify_lease_result(&spec, &view, &support::permissive_target(), result)
+            .expect("the reads verify against the redrawn problem");
+    }
     let done = session.log.done(b"plain-lease").unwrap();
     assert_eq!(done.salts_done, LEASE_SALTS);
     assert_eq!(session.shutdown(2000).await, 0);
@@ -1434,7 +1448,8 @@ async fn lease_salts_never_run_beside_sa_jobs() {
     }
     session
         .until("the lease and every plain job", PHASE_LIMIT, |log| {
-            (log.done_count(b"beside") == 1 && log.results.len() == 4) || log.fatal.is_some()
+            (log.done_count(b"beside") == 1 && log.results.len() == instances.len() + 3)
+                || log.fatal.is_some()
         })
         .await;
     assert!(session.log.fatal.is_none(), "{:?}", session.log.fatal);
@@ -1724,8 +1739,8 @@ mod gpu {
             })
             .await;
         assert!(session.log.rejects.is_empty());
-        // At 4 sweeps no screen runs. The lease sends the reads of one full
-        // anneal, scored on the instance of its salt.
+        // At 4 sweeps no screen runs. Each salt sends the reads of one full
+        // anneal, scored on the instance of that salt.
         let generated: Vec<_> = (0..2)
             .filter_map(|index| {
                 let nonce = spec.nonce(index).unwrap();
@@ -1733,7 +1748,7 @@ mod gpu {
             })
             .collect();
         assert!(!generated.is_empty());
-        assert_eq!(session.log.results.len(), 1);
+        assert_eq!(session.log.results.len(), generated.len());
         let result = &session.log.results[0];
         let (_, instance) = generated
             .iter()
