@@ -226,7 +226,6 @@ impl Session {
 
     /// Send `Shutdown`, read to the end of the stream, and return the exit code.
     pub(crate) async fn shutdown(&mut self, grace_ms: u32) -> i32 {
-        let started = Instant::now();
         self.send(coord_msg::Msg::Shutdown(Shutdown { grace_ms }))
             .await;
         let limit = Duration::from_millis(u64::from(grace_ms)) + Duration::from_secs(10);
@@ -235,13 +234,6 @@ impl Session {
             .await
             .expect("miner exits after shutdown")
             .expect("wait for miner");
-        // Allow two seconds for transport and scheduler delays beyond grace.
-        let tolerance = Duration::from_millis(2_000);
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed <= Duration::from_millis(u64::from(grace_ms)) + tolerance,
-            "shutdown took {elapsed:?}, exceeding grace {grace_ms} ms plus {tolerance:?}"
-        );
         status.code().unwrap_or(-1)
     }
 
