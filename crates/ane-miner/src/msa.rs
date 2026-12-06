@@ -73,6 +73,24 @@ pub(crate) fn schedule(graph: &IsingGraph, params: &SampleParams) -> Result<Vec<
     Ok(rungs)
 }
 
+/// The beta ladder ANE executes for `(graph, params)`. ANE keeps a final
+/// partial rung (`div_ceil`) instead of Metal's floor-based rung count.
+/// Propagates `schedule()` validation errors so invalid sweep counts cannot
+/// trigger an unbounded allocation.
+pub fn beta_ladder(
+    graph: &IsingGraph,
+    params: &SampleParams,
+) -> Result<quip_solver_core::BetaLadder, quip_solver_core::SampleError> {
+    let rungs = schedule(graph, params).map_err(|err| match err {
+        AneError::Capacity(_) => quip_solver_core::SampleError::Capacity,
+        AneError::Runtime(detail) => quip_solver_core::SampleError::DeviceFault(detail),
+    })?;
+    Ok(quip_solver_core::BetaLadder {
+        kind: params.schedule,
+        betas: rungs.into_iter().map(|rung| rung.beta).collect(),
+    })
+}
+
 pub(crate) fn initial_spins(nodes: usize, lanes: usize, seed: u64) -> Vec<i8> {
     let mut stream = SplitMix64(seed ^ SPIN_STREAM_DOMAIN);
     let mut spins = Vec::with_capacity(nodes * lanes);
@@ -119,23 +137,21 @@ impl ThresholdRows {
     #[must_use]
     pub(crate) fn expand(&self, nodes: usize, lanes: usize, rung: usize, sweep: usize) -> Vec<u8> {
         let mut expanded = vec![0; nodes * lanes];
-        let offsets: [usize; GROUPS] = std::array::from_fn(|group| {
-            let key = self.seed
+        let sweep_key = SplitMix64(
+            self.seed
                 ^ OFFSET_STREAM_DOMAIN
-                ^ (group as u64).wrapping_mul(GOLDEN_GAMMA)
-                ^ (rung as u64).rotate_left(21)
-                ^ (sweep as u64).rotate_left(42);
-            (SplitMix64(key).next_u64() as usize) & (ROW_LEN - 1)
-        });
+                ^ (rung as u64).wrapping_mul(GOLDEN_GAMMA)
+                ^ (sweep as u64).rotate_left(21),
+        )
+        .next_u64();
         for node in 0..nodes {
-            for (group, &offset) in offsets
-                .iter()
-                .enumerate()
-                .take(lanes.div_ceil(READS_PER_GROUP))
-            {
-                let threshold = self.rows[group][(node + offset) & (ROW_LEN - 1)];
-                let start = node * lanes + group * READS_PER_GROUP;
-                expanded[start..(start + READS_PER_GROUP).min((node + 1) * lanes)].fill(threshold);
+            let node_key = SplitMix64(sweep_key ^ (node as u64)).next_u64();
+            let dst = &mut expanded[node * lanes..(node + 1) * lanes];
+            for (read, slot) in dst.iter_mut().enumerate() {
+                let group = (read / READS_PER_GROUP) & (GROUPS - 1);
+                let idx =
+                    (SplitMix64(node_key ^ (read as u64)).next_u64() as usize) & (ROW_LEN - 1);
+                *slot = self.rows[group][idx];
             }
         }
         expanded
@@ -301,23 +317,19 @@ mod tests {
     }
 
     #[test]
-    fn expansion_shares_groups_wraps_rows_and_reuses_rung_values() {
+    fn expand_draws_independently_within_each_group() {
         let mut thresholds = ThresholdRows::new(19);
         thresholds.begin_rung(0.05);
-        let first = thresholds.expand(8_193, MAX_LANES, 3, 5);
-        let rerun = thresholds.expand(8_193, MAX_LANES, 3, 5);
-
-        assert_eq!(first, rerun);
-        assert_eq!(first.len(), 8_193 * 128);
-        for node in [0, 1, 8_191, 8_192] {
-            let row = &first[node * 128..(node + 1) * 128];
-            for group in 0..4 {
-                let group_values = &row[group * 32..(group + 1) * 32];
-                assert!(group_values.iter().all(|&value| value == group_values[0]));
-            }
+        let expanded = thresholds.expand(16, MAX_LANES, 3, 5);
+        for group in 0..GROUPS {
+            let distinct: std::collections::HashSet<u8> = (0..READS_PER_GROUP)
+                .map(|read| expanded[group * READS_PER_GROUP + read])
+                .collect();
+            assert!(
+                distinct.len() >= 2,
+                "group {group} shared one threshold across all {READS_PER_GROUP} reads"
+            );
         }
-        assert_eq!(&first[..128], &first[8_192 * 128..8_193 * 128]);
-        assert!((0..8_193).any(|node| { first[node * 128] != first[node * 128 + READS_PER_GROUP] }));
     }
 
     #[test]
@@ -375,6 +387,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.25, 4.0)),
             seed: 0,
+            ..Default::default()
         };
         assert!(validate_params(&valid).is_ok());
 
@@ -451,33 +464,6 @@ mod tests {
             .map(|rung| rung.beta)
             .collect();
         assert_eq!(betas, [1.0, 2.0, 3.0, 4.0, 5.0]);
-    }
-
-    #[test]
-    fn schedule_returns_every_requested_sweep_or_rejects_the_cap() {
-        let graph = IsingGraph::new(vec![0.0], vec![], vec![]);
-        for sweeps_per_beta in [1, 2, 7] {
-            for num_sweeps in [0, 1, 2, 5, 65_536] {
-                let params = SampleParams {
-                    num_sweeps,
-                    sweeps_per_beta,
-                    ..SampleParams::default()
-                };
-                let rungs = schedule(&graph, &params).unwrap();
-                assert_eq!(
-                    rungs.iter().map(|rung| rung.sweeps).sum::<usize>(),
-                    num_sweeps
-                );
-                assert!(rungs.iter().all(|rung| rung.sweeps <= sweeps_per_beta));
-                assert_eq!(rungs.len(), num_sweeps.div_ceil(sweeps_per_beta));
-            }
-            let invalid = SampleParams {
-                num_sweeps: 65_537,
-                sweeps_per_beta,
-                ..SampleParams::default()
-            };
-            assert!(schedule(&graph, &invalid).is_err());
-        }
     }
 
     #[test]

@@ -39,7 +39,7 @@ SERIES=("$@")
 [ ${#SERIES[@]} -eq 0 ] && SERIES=(auto complete sparse dense spill)
 
 # Find the test binary. `--no-run` builds it and prints its path as JSON.
-BIN=$(cargo test --release --test capacity_bench --no-run --message-format=json 2>/dev/null |
+BIN=$(cargo test --release --features measurements --test capacity_bench --no-run --message-format=json 2>/dev/null |
 	jq -r 'select(.executable != null and .target.name == "capacity_bench") | .executable' |
 	tail -n 1)
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then

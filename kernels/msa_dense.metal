@@ -15,19 +15,19 @@
 // - QUIP_MSA_MATRIX_BITS: two bit planes per 32 columns, the words
 //   (negative, nonzero) for columns 32b .. 32b + 31, so a row is
 //   2 * ceil(N / 32) contiguous `uint`. A unit model only.
-// - QUIP_WIDE_I8: `int8_t` times the integer `scale` (buffer 26).
+// - QUIP_WIDE_I8: `int8_t` in scale units (the milli value divided by the
+//   batch's common divisor s).
 // - QUIP_FLOAT: `float`.
-// - otherwise: milli `int`.
-// The diagonal is zero: the host routes a model with a self-loop or a
-// repeated coupler to CSR storage.
+// - otherwise: `int` in scale units.
+// The diagonal is zero: the host drops self-loops before upload and routes
+// a model with a repeated coupler to CSR storage.
 //
-// Update order and RNG streams equal the sparse kernels' (`msa_body`), so a
-// model both paths hold returns the same reads:
+// Update order and RNG streams equal the sparse kernels' (`msa_body`):
 // - One threadgroup per (problem, word), the sparse grid. Its 32 threads are
 //   one SIMD group and lane r is replica r of the word.
 // - The sparse kernel splits each colour class over `V` threads, the node at
 //   class position k going to thread k % V, and every thread draws once per
-//   node from its own xoshiro128** stream. Here `V` (buffer 30) is the
+//   node from its own xoshiro128** stream. Here `V` (buffer 29) is the
 //   sparse dispatch width, and the V streams live in this threadgroup's
 //   slice of `persistent_rng`. The SIMD group visits the nodes of a class in
 //   position order; lane 0 advances stream k % V once per node and
@@ -38,9 +38,12 @@
 //   nothing, so the Float32 sum takes the CSR walk's order of additions.
 //   `the_dense_path_matches_the_sparse_path` (tests/msa_dense.rs) pins it
 //   with a model whose fields round differently in another order.
-// - The acceptance rule is the one the sparse kernel applies to the model:
-//   the unit kernel's geometric draw (QUIP_MSA_MATRIX_UNIT), or the threshold
-//   rows of the weighted lane, or the float lane's per-lane uniform.
+// - Every dense tier draws acceptance per lane via `lane_hash(draw, lane)`.
+//   Float tiers stay bit-identical to the sparse float kernel. Dense unit
+//   (`QUIP_MSA_MATRIX_BITS`) draws a geometric threshold per lane from that
+//   hash, capped at the node's bond count `d`, while the sparse unit kernel
+//   reads bit-sliced Bernoulli masks (`metropolis_lanes`), so the two unit
+//   paths agree in distribution, not bit for bit.
 // Spin words [0, shared_spins) live in threadgroup memory and the rest in
 // `persistent_state`, as `SplitSpins` keeps them. The host scores every read.
 
@@ -83,6 +86,14 @@ inline uint matrix_lane_block(Spins state, int b, int n, uint lane) {
     return word;
 }
 
+// One slot: a kernel buffer index stops at 30, and 0..29 are already bound.
+struct MsaWindow {
+    int virtual_threads;
+    int part_start;
+    int part_count;
+    int num_parts;
+};
+
 kernel void msa_matrix_anneal(
     device const int* unused_row_ptr [[buffer(0)]],
     device const int* unused_col_ind [[buffer(1)]],
@@ -93,7 +104,7 @@ kernel void msa_matrix_anneal(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                 // [num_problems] RNG seed of each problem
 
     device const float* beta_schedule [[buffer(9)]],
 
@@ -121,16 +132,13 @@ kernel void msa_matrix_anneal(
     constant int& beta_count [[buffer(22)]],
     device uint* persistent_state [[buffer(23)]],          // [num_threadgroups * N] spin words
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * V * 4]
-#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_UNIT)
-    device const int* wide_rows [[buffer(25)]],            // [num_betas * WIDE_ROW] milli thresholds
+#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_BITS)
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] -ln(u) table and (beta_fixed, cut) per problem and rung
 #endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(26)]],
-#endif
-    constant int& shared_spins [[buffer(27)]],
-    constant int& sweep_start [[buffer(28)]],
-    constant int& sweep_count [[buffer(29)]],
-    constant int& virtual_threads [[buffer(30)]],          // V, the sparse dispatch width
+    constant int& shared_spins [[buffer(26)]],
+    constant int& sweep_start [[buffer(27)]],
+    constant int& sweep_count [[buffer(28)]],
+    constant MsaWindow& window [[buffer(29)]],             // V and the colour-class window
     threadgroup uint* state [[threadgroup(0)]],            // [min(N, shared_spins)] spin words
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
@@ -142,17 +150,27 @@ kernel void msa_matrix_anneal(
     }
     int n = N;
     uint problem_id = tg / uint(words);
+    // This problem's own seed: a job's reads do not depend on its neighbours.
+    uint base_seed = seeds[problem_id];
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
     uint w = tg - problem_id * uint(words);
-    int vthreads = virtual_threads;
+    int vthreads = window.virtual_threads;
+    int part_start = window.part_start;
+    int part_count = window.part_count;
+    int num_parts = window.num_parts;
     int beta_end = min(beta_start + beta_count, num_betas);
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta);
-    bool fresh = beta_start == 0 && sweep_start == 0;
-    bool last = beta_end >= num_betas && sweep_end >= sweeps_per_beta;
+    bool fresh = beta_start == 0 && sweep_start == 0 && part_start == 0;
+    bool last = beta_end >= num_betas && sweep_end >= sweeps_per_beta
+        && part_start + part_count >= num_parts;
     device uint* my_state = &persistent_state[tg * uint(n)];
     device uint* my_rng = &persistent_rng[tg * uint(vthreads) * 4u];
     SplitSpins spins{state, my_state, shared_spins};
-    // The sparse kernel's seed of this word, shared by its V streams.
-    uint word_seed = (base_seed ? base_seed : 1u) ^ (tg * 2654435761u);
+    // The sparse kernel's seed of this word, shared by its V streams. It mixes
+    // in the word's index within its problem, as the sparse kernel does.
+    uint word_seed = (base_seed ? base_seed : 1u) ^ (w * 2654435761u);
 
     // The matrix of one problem can pass 2^32 elements across a batch, so
     // its base is computed once in 64 bits; rows inside it index in 32.
@@ -163,9 +181,6 @@ kernel void msa_matrix_anneal(
     device const int8_t* my_h = &h_vals[problem_id * uint(n)];
 #else
     device const weighted_coef_t* my_h = &h_vals[problem_id * uint(n)];
-#endif
-#ifdef QUIP_WIDE_I8
-    int scale = coef_scale;
 #endif
 
     if (fresh) {
@@ -193,10 +208,12 @@ kernel void msa_matrix_anneal(
     spins.barrier();
 
     for (int beta_idx = beta_start; beta_idx < beta_end; beta_idx++) {
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
         float two_beta = 2.0f * beta;
-#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_UNIT)
-        device const int* rung_rows = &wide_rows[uint(beta_idx) * uint(WIDE_ROW)];
+#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_BITS)
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #endif
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
             // The sparse kernel's node left out (`msa_body`): a hash of the
@@ -204,7 +221,8 @@ kernel void msa_matrix_anneal(
             // leaves no node out.
             bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta - 1;
             uint skip = last_sweep ? MSA_NO_SIT_OUT : sit_out_node(word_seed, beta_idx, sweep, n);
-            for (int color = 0; color < num_colors; color++) {
+            int color_end = min(part_start + part_count, num_colors);
+            for (int color = part_start; color < color_end; color++) {
                 int block_start = color_block_starts[color];
                 int block_count = color_block_counts[color];
                 for (int k = 0; k < block_count; ++k) {
@@ -253,27 +271,16 @@ kernel void msa_matrix_anneal(
                         satisfied += int(popcount(nz & (neg ^ mine_word ^ sj)));
                         d += int(popcount(nz));
                     }
-#ifdef QUIP_MSA_MATRIX_UNIT
-                    // The unit kernel's rule: flip where L <= (d + M) / 2.
-                    // Only a model of degree at most MSA_UNIT_MAX_DEG takes
-                    // this build, so d <= 21 and the draw's cap of
-                    // MSA_MAX_FIELD never binds, as in the unit kernel.
-                    int m = geometric_draw(draw, two_beta);
+                    // Metropolis by threshold: flip where L <= (d + M) / 2,
+                    // with an independent geometric draw per lane capped at
+                    // this node's bond count `d` so the degree cutoff holds
+                    // for any degree up to 2^24 (the 32-bit uniform and float
+                    // logarithm remain approximate).
+                    int m = geometric_draw(lane_hash(draw, int(lane)), two_beta, d);
                     int limit = (d + m) >> 1;
                     accept = limit >= d || satisfied <= limit;
 #else
-                    // The weighted lane's rule on milli fields: s_i * field
-                    // is d - 2L units, so de = -2 s_i field = 2000 (2L - d).
-                    int threshold = rung_rows[draw & uint(WIDE_ROW - 1)];
-                    int de = 2000 * (2 * satisfied - d);
-                    accept = de <= threshold;
-#endif
-#else
-#ifdef QUIP_WIDE_I8
-                    weighted_field_t field = weighted_field_t(my_h[var]) * scale;
-#else
                     weighted_field_t field = weighted_field_t(my_h[var]);
-#endif
                     int blocks = (n + 31) / 32;
                     for (int b = 0; b < blocks; ++b) {
                         // Lane q loads the coupling of column 32b + q, one
@@ -283,9 +290,6 @@ kernel void msa_matrix_anneal(
                         int column = b * 32 + int(lane);
                         weighted_field_t mine_j = (column < n)
                             ? weighted_field_t(row[column]) : weighted_field_t(0);
-#ifdef QUIP_WIDE_I8
-                        mine_j *= scale;
-#endif
                         uint sj = matrix_lane_block(spins, b, n, lane);
                         #pragma unroll
                         for (int q = 0; q < 32; ++q) {
@@ -302,11 +306,13 @@ kernel void msa_matrix_anneal(
                         accept = two_beta * uphill < -log(lane_uniform(draw, int(lane)));
                     }
 #else
-                    // The weighted lane's rule: de <= one threshold drawn
-                    // from the rung's row.
-                    int threshold = rung_rows[draw & uint(WIDE_ROW - 1)];
+                    // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
+                    // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
+                    // long(de) * beta_fixed <= table[0], far below i64::MAX
+                    // (Metal has no 64-bit multiply overflow trap).
                     int de = mine ? 2 * field : -2 * field;
-                    accept = de <= threshold;
+                    accept = de <= 0 || (de <= cut && long(de) * beta_fixed <
+                        wide_accept[lane_hash(draw, int(lane)) & uint(NEGLOG_LEN - 1)]);
 #endif
 #endif
                     uint mask = simd_or(uint(accept) << lane);

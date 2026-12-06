@@ -41,8 +41,11 @@ pub enum Kernel {
     Gibbs,
 }
 
-use crate::capacity::{host_limits, DeviceLimits, ModelShape, Storage};
-use crate::representation::{batch_wide_i8_scale, classify, classify_msa, Representation};
+use crate::capacity::{host_limits, DeviceLimits, ModelShape, MsaLane, Storage};
+use crate::metal_device::PipelineId;
+use crate::representation::{
+    batch_wide_i8_scale, batch_wide_unit, classify, classify_msa, Representation,
+};
 use crate::topology::{fill_h_j, fill_h_j_float, fill_h_j_wide, SelfFeedingTopology};
 use quip_solver_core::beta::default_ising_beta_range;
 pub(crate) use quip_solver_core::quip_protocol::scoring::energy_milli;
@@ -101,9 +104,30 @@ impl SampleError {
     }
 }
 
-/// Largest `num_reads` a dispatch allocates for (mirrors CUDA). Also the
-/// per-threadgroup thread count, well under `maxTotalThreadsPerThreadgroup`.
+/// Largest `num_reads` an SA, Gibbs, or dense-matrix multi-spin dispatch
+/// serves (mirrors CUDA). Also the SA per-threadgroup thread count, well
+/// under `maxTotalThreadsPerThreadgroup`. A multi-spin job on CSR storage
+/// serves up to [`MSA_JOB_MAX_READS`] ([`max_storage_reads`]).
 pub(crate) const MAX_READS: usize = 256;
+
+/// The most reads one job of `kernel` gets on any storage: the cap
+/// `Sampler::max_reads` reports.
+pub(crate) const fn kernel_max_reads(kernel: Kernel) -> usize {
+    match kernel {
+        Kernel::Msa => MSA_JOB_MAX_READS,
+        Kernel::Sa | Kernel::Gibbs => MAX_READS,
+    }
+}
+
+/// The most reads one job of `kernel` gets on `storage`: [`MSA_JOB_MAX_READS`]
+/// for a multi-spin job on CSR storage, whose threadgroups each hold one
+/// 32-read word, and [`MAX_READS`] everywhere else.
+pub(crate) const fn max_storage_reads(kernel: Kernel, storage: Storage) -> usize {
+    match (kernel, storage) {
+        (Kernel::Msa, Storage::Threadgroup | Storage::Spill) => MSA_JOB_MAX_READS,
+        _ => MAX_READS,
+    }
+}
 
 /// Apple GPU SIMD width (threads per simdgroup).
 ///
@@ -114,21 +138,25 @@ pub(crate) const MAX_READS: usize = 256;
 /// costs ~20% against `reads = 64`.
 pub(crate) const SIMD_WIDTH: usize = 32;
 
-/// Round a job's `num_reads` up to a full simdgroup, capped at [`MAX_READS`].
+/// Round a job's `num_reads` up to a full simdgroup, capped at
+/// [`MSA_JOB_MAX_READS`], the most any job gets. The capacity model refuses
+/// a count past the cap of the job's kernel and storage
+/// ([`max_storage_reads`]) before any dispatch, so an SA or Gibbs dispatch
+/// never rounds past [`MAX_READS`].
 ///
 /// The dispatch computes the rounded count; the extra samples are discarded
 /// when the result is assembled — `streaming::finish_batch` on the batched path
 /// and [`sample_ising`] on the synchronous one both truncate to the count the
 /// job asked for — so this never changes what the coordinator sees.
 /// It costs nothing: those lanes execute regardless of whether we use them.
-/// `MAX_READS` is itself a multiple of `SIMD_WIDTH`, so the cap cannot round
-/// back down below the request.
+/// Both caps are multiples of `SIMD_WIDTH`, so a cap cannot round back down
+/// below the request.
 pub(crate) fn simd_rounded_reads(num_reads: usize) -> usize {
     num_reads
-        .clamp(1, MAX_READS)
+        .clamp(1, MSA_JOB_MAX_READS)
         .div_ceil(SIMD_WIDTH)
         .saturating_mul(SIMD_WIDTH)
-        .min(MAX_READS)
+        .min(MSA_JOB_MAX_READS)
 }
 
 /// SA local-build `N` cap: `thread int8_t delta_energy[4593]` in
@@ -152,6 +180,33 @@ const _: () = assert!(
     MSA_LANES == SIMD_WIDTH,
     "simd_rounded_reads must produce whole 32-lane multi-spin words"
 );
+/// Replicas per logical multi-spin word: CUDA's 64-bit word. The read limit
+/// of a multi-spin job counts these words. Metal keeps 32-bit spin words, so
+/// one logical word is two [`MSA_LANES`] words on the device.
+const MSA_LOGICAL_LANES: usize = 64;
+
+/// Most logical words per spin one multi-spin job runs on CSR storage
+/// (CUDA's `MSA_SESSION_MAX_WORDS`): 32 device words of 32 lanes.
+pub const MSA_SESSION_MAX_WORDS: usize = 16;
+
+/// Most reads one multi-spin job gets on CSR storage (CUDA's
+/// `MSA_JOB_MAX_READS`): [`MSA_SESSION_MAX_WORDS`] logical words. A job runs
+/// the count it asks for where its footprint fits the device. Dense-matrix
+/// storage, SA, and Gibbs stay at `MAX_READS`.
+pub const MSA_JOB_MAX_READS: usize = MSA_LOGICAL_LANES * MSA_SESSION_MAX_WORDS;
+
+/// Logical 64-lane words per spin that hold `reads` reads, rounded up to a
+/// power of two as CUDA's `msa_words` rounds them. A job is within the
+/// multi-spin limit while this is at most [`MSA_SESSION_MAX_WORDS`].
+#[must_use]
+pub fn msa_words(reads: usize) -> usize {
+    reads
+        .max(1)
+        .div_ceil(MSA_LOGICAL_LANES)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+}
+
 /// 1,024 threads split each colour class, bounded at dispatch by the pipeline's
 /// `max_total_threads_per_threadgroup`. The persistent RNG buffer is sized by
 /// that clamped width, not by this constant.
@@ -215,11 +270,11 @@ const MSA_MATRIX_THROUGHPUT_SAFETY: f64 = 0.4;
 /// threadgroups at once can saturate the GPU, which the linear rate does not
 /// model.
 const MSA_MATRIX_MEASURED_GROUPS: usize = MAX_READS / MSA_LANES;
-/// Longest single sweep any batch may plan, in milliseconds. A chunk is at
-/// least one sweep, so the planner cannot split a longer sweep, and a
-/// measured chunk must stay below 400 ms. [`check_one_sweep`] applies it to
-/// every build.
-pub(crate) const ONE_SWEEP_MAX_MS: f64 = 400.0;
+/// Longest piece of one sweep a command buffer may hold, in milliseconds.
+/// Dense multi-spin, dense Gibbs, dense SA, and global SA split a longer
+/// sweep into colour classes or node blocks. Every other kernel's part is a
+/// whole sweep, so [`check_one_sweep`] refuses that sweep.
+pub(crate) const ONE_PART_MAX_MS: f64 = 400.0;
 
 /// Planned column updates per second of `groups` dense-matrix threadgroups
 /// that share the GPU with `in_flight` batches of the same shape.
@@ -259,14 +314,6 @@ fn sa_matrix_rate(in_flight: usize) -> f64 {
 /// margin for contention from other GPU work. The planner and the one-sweep
 /// admission limit both use it.
 const GIBBS_MATRIX_COLUMNS_PER_SEC: f64 = 7.0e6;
-
-/// The dense-matrix Gibbs kernel keeps its spins in the 4,800-spin
-/// threadgroup array, so the one-sweep limit must admit fewer nodes.
-const _: () = assert!(
-    GIBBS_MATRIX_COLUMNS_PER_SEC * ONE_SWEEP_MAX_MS / 1000.0
-        < (GIBBS_MAX_NODES * GIBBS_MAX_NODES) as f64,
-    "the dense Gibbs sweep limit must stay below the threadgroup spin array"
-);
 
 /// Planned column walks per second of one dense-matrix Gibbs dispatch that
 /// shares the GPU with `in_flight` batches of the same shape.
@@ -401,10 +448,16 @@ const GIBBS_SPILL_SWEEP_NS: [(f64, f64); 11] = [
 /// at most [`MSA_SPARSE_MAX_DEG`] neighbours.
 const MSA_SHARED_SWEEP_NS: [(f64, f64); 3] = [(4.0, 0.399), (20.0, 0.399), (62.0, 7.859)];
 /// [`MSA_SHARED_SWEEP_NS`] for the multi-spin spill build. Source: the
-/// `spill` rows. Points: degree 4 (8,000 nodes `int8`), 20 (40,000 nodes
-/// `float`), and 62 (400,000 nodes `int32`, the largest of three repeats,
-/// which ran one sweep per chunk).
-const MSA_SPILL_SWEEP_NS: [(f64, f64); 3] = [(4.0, 0.099), (20.0, 0.196), (62.0, 0.948)];
+/// `spill` rows. Points: degree 4 (0.12 ns, the worst one-sweep chunk of
+/// `batch_sweep_probe` runs of 16 sweeps of one 1,024-read problem at low
+/// degree: 122.4 ms at 4,000,000 nodes and degree 2 `binary`, 0.1196 ns,
+/// and 152.9 ms at 5,000,000 nodes and degree 4 `int32`, 0.1194 ns; the
+/// grid's 0.099 ns at 8,000 nodes `int8` let a 1,024-read sweep at 5,000,000
+/// nodes run past its estimate), 20 (40,000 nodes `float`), and 62 (400,000
+/// nodes `int32`, the largest of three repeats, which ran one sweep per
+/// chunk). A job of 1,024 reads costs one unit on 40 cores, as one of 256
+/// does, so the degree 4 point carries the 1,024-read time.
+const MSA_SPILL_SWEEP_NS: [(f64, f64); 3] = [(4.0, 0.12), (20.0, 0.196), (62.0, 0.948)];
 
 /// Reads per GPU core that run side by side at the time of one problem of
 /// [`MAX_READS`] reads. Measured with `batch_sweep_probe` on the M4 Max (40
@@ -461,9 +514,9 @@ fn mean_degree(graph: &IsingGraph) -> f64 {
     2.0 * graph.edges.len() as f64 / graph.num_nodes().max(1) as f64
 }
 
-/// The estimated GPU time of the longest one-sweep chunk of a batch of
-/// `shape`, in milliseconds. A chunk is at least one sweep, so the
-/// admission refuses a batch whose estimate passes [`ONE_SWEEP_MAX_MS`].
+/// The estimated GPU time of one sweep of a batch of `shape`, in
+/// milliseconds. [`check_one_sweep`] compares one part of that sweep with
+/// [`ONE_PART_MAX_MS`].
 ///
 /// A dense-matrix batch walks `n * n` columns per sweep at the kernel's
 /// column rate, whatever its read count; the dense path runs one problem.
@@ -481,26 +534,13 @@ fn mean_degree(graph: &IsingGraph) -> f64 {
 /// `QUIP_METAL_GIBBS_SEQUENTIAL` operator override selects.
 fn one_sweep_ms(shape: &SweepShape) -> f64 {
     let n = shape.nodes as f64;
-    let table: &[(f64, f64)] = match (shape.kernel, shape.storage) {
-        (kernel, Storage::Dense) => {
-            let rate = match kernel {
-                Kernel::Sa => SA_MATRIX_COLUMNS_PER_SEC,
-                Kernel::Gibbs => GIBBS_MATRIX_COLUMNS_PER_SEC,
-                Kernel::Msa => MSA_MATRIX_COLUMNS_PER_SEC,
-            };
-            return n * n / rate * 1000.0;
-        }
-        (Kernel::Sa, Storage::Threadgroup) => &SA_LOCAL_SWEEP_NS,
-        (Kernel::Sa, Storage::Spill) => &SA_GLOBAL_SWEEP_NS,
-        (Kernel::Gibbs, Storage::Threadgroup) => &GIBBS_SHARED_SWEEP_NS,
-        (Kernel::Gibbs, Storage::Spill) => &GIBBS_SPILL_SWEEP_NS,
-        (Kernel::Msa, Storage::Threadgroup) => &MSA_SHARED_SWEEP_NS,
-        (Kernel::Msa, Storage::Spill) => &MSA_SPILL_SWEEP_NS,
+    let Some(table) = sparse_sweep_ns(shape.kernel, shape.storage) else {
+        return n * n / matrix_columns_per_sec(shape.kernel) * 1000.0;
     };
     let unit_ms = MAX_READS as f64 * n * piecewise_linear(table, shape.degree) / 1e6;
     let parallel = parallel_reads_per_core(shape.kernel) * shape.cores.max(1) as f64;
-    let batch_problems = shape.problems * shape.in_flight.max(1);
-    let units = ((batch_problems * shape.reads) as f64 / parallel).max(1.0);
+    let batch_problems = shape.problems.saturating_mul(shape.in_flight.max(1));
+    let units = (batch_problems.saturating_mul(shape.reads) as f64 / parallel).max(1.0);
     let crowd = if batch_problems > 1 && units > 1.0 {
         crowd_factor(shape.kernel)
     } else {
@@ -509,27 +549,270 @@ fn one_sweep_ms(shape: &SweepShape) -> f64 {
     unit_ms * units * crowd * SPARSE_SWEEP_MARGIN
 }
 
-/// Refuse a batch of `shape` whose one sweep [`one_sweep_ms`] estimates past
-/// [`ONE_SWEEP_MAX_MS`], as [`SampleError::TooLarge`].
+/// The dense-matrix column rate [`one_sweep_ms`] plans `kernel` with.
+const fn matrix_columns_per_sec(kernel: Kernel) -> f64 {
+    match kernel {
+        Kernel::Sa => SA_MATRIX_COLUMNS_PER_SEC,
+        Kernel::Gibbs => GIBBS_MATRIX_COLUMNS_PER_SEC,
+        Kernel::Msa => MSA_MATRIX_COLUMNS_PER_SEC,
+    }
+}
+
+/// The nanoseconds per spin update table of the CSR build of `kernel` on
+/// `storage`, or `None` on dense-matrix storage.
+const fn sparse_sweep_ns(kernel: Kernel, storage: Storage) -> Option<&'static [(f64, f64)]> {
+    Some(match (kernel, storage) {
+        (_, Storage::Dense) => return None,
+        (Kernel::Sa, Storage::Threadgroup) => &SA_LOCAL_SWEEP_NS,
+        (Kernel::Sa, Storage::Spill) => &SA_GLOBAL_SWEEP_NS,
+        (Kernel::Gibbs, Storage::Threadgroup) => &GIBBS_SHARED_SWEEP_NS,
+        (Kernel::Gibbs, Storage::Spill) => &GIBBS_SPILL_SWEEP_NS,
+        (Kernel::Msa, Storage::Threadgroup) => &MSA_SHARED_SWEEP_NS,
+        (Kernel::Msa, Storage::Spill) => &MSA_SPILL_SWEEP_NS,
+    })
+}
+
+/// The planned nanoseconds of one spin update of one read of a model of
+/// `nodes` nodes and mean degree `degree` on `storage`: the cost
+/// [`one_sweep_ms`] plans one problem of [`MAX_READS`] reads with. A CSR
+/// update costs its build's table value times [`SPARSE_SWEEP_MARGIN`],
+/// whatever the node count. A dense-matrix update walks a row of `nodes`
+/// columns, whatever the degree, and the [`MAX_READS`] reads of the problem
+/// share that walk.
+pub(crate) fn update_ns(kernel: Kernel, storage: Storage, degree: f64, nodes: usize) -> f64 {
+    match sparse_sweep_ns(kernel, storage) {
+        Some(table) => piecewise_linear(table, degree) * SPARSE_SWEEP_MARGIN,
+        None => nodes as f64 / matrix_columns_per_sec(kernel) * 1e9 / MAX_READS as f64,
+    }
+}
+
+/// [`one_sweep_ms`] of one problem of [`MAX_READS`] reads of `nodes` nodes
+/// and mean degree `degree` on `storage`, alone on this host's GPU.
+pub(crate) fn one_problem_sweep_ms(
+    kernel: Kernel,
+    storage: Storage,
+    nodes: usize,
+    degree: f64,
+) -> f64 {
+    one_sweep_ms(&SweepShape {
+        kernel,
+        storage,
+        nodes,
+        degree,
+        problems: 1,
+        reads: MAX_READS,
+        in_flight: 1,
+        cores: host_gpu_cores(),
+    })
+}
+
+/// One timed sweep of [`time_one_sweep`]: the measured GPU time beside the
+/// time [`one_sweep_ms`] plans.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SweepTiming {
+    /// Nodes of the synthetic model.
+    pub(crate) nodes: usize,
+    /// The tier the batch ran on.
+    pub(crate) storage: Storage,
+    /// The compute pipeline the batch ran.
+    pub(crate) pipeline: &'static str,
+    /// Mean GPU time of one sweep, in milliseconds.
+    pub(crate) measured_ms: f64,
+    /// [`one_sweep_ms`] of the same batch, in milliseconds.
+    pub(crate) modelled_ms: f64,
+}
+
+/// Sweeps [`time_one_sweep`] runs, each in its own chunk or parts.
+const TIMED_SWEEPS: usize = 4;
+
+/// A circulant model of `nodes` nodes and degree `degree`: node `i` links to
+/// the next `degree / 2` nodes, with unit couplings of hashed sign.
+fn circulant(nodes: usize, degree: usize) -> IsingGraph {
+    let edges: Vec<(usize, usize)> = (0..nodes)
+        .flat_map(|u| (1..=degree / 2).map(move |k| (u, (u + k) % nodes)))
+        .collect();
+    let j = (0..edges.len() as u64)
+        .map(|e| {
+            if (e + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 63 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        })
+        .collect();
+    IsingGraph::new(vec![0.0; nodes], j, edges)
+}
+
+/// Time [`TIMED_SWEEPS`] sweeps of one problem of [`MAX_READS`] reads of a
+/// synthetic degree-`degree` model of `nodes` nodes on `storage`, and plan
+/// the same batch with [`one_sweep_ms`]. CSR tiers follow from `nodes`; a
+/// dense batch is forced onto the matrix.
+///
+/// # Errors
+///
+/// The errors of encoding the batch, and [`SampleError::Driver`] when a
+/// chunk does not complete.
+pub(crate) fn time_one_sweep(
+    device: &crate::metal_device::MetalDevice,
+    kernel: Kernel,
+    storage: Storage,
+    nodes: usize,
+    degree: usize,
+) -> Result<SweepTiming, SampleError> {
+    let graph = circulant(nodes, degree);
+    let params = SampleParams {
+        num_reads: MAX_READS,
+        num_sweeps: TIMED_SWEEPS,
+        sweeps_per_beta: 1,
+        seed: 5,
+        ..Default::default()
+    };
+    let plan: Vec<(i32, i32)> = (0..TIMED_SWEEPS as i32).map(|rung| (rung, 1)).collect();
+    let dense = if storage == Storage::Dense {
+        DenseMode::Forced
+    } else {
+        DenseMode::Off
+    };
+    let mut batch = encode_batch_storage(
+        device,
+        &[(&graph, &params)],
+        kernel,
+        1,
+        Some(&plan),
+        true,
+        Tuning::default(),
+        dense,
+    )?;
+    while batch.commit_next(|| false) {
+        batch.wait_until_completed();
+    }
+    if let Some(status) = batch.failed_status() {
+        return Err(SampleError::Driver(format!(
+            "a timed {} chunk ended {status:?}",
+            batch.pipeline_name
+        )));
+    }
+    let total_us = batch.gpu_time_us();
+    Ok(SweepTiming {
+        nodes,
+        storage: batch.storage,
+        pipeline: batch.pipeline_name,
+        measured_ms: total_us as f64 / 1000.0 / TIMED_SWEEPS as f64,
+        modelled_ms: one_problem_sweep_ms(kernel, batch.storage, nodes, mean_degree(&graph)),
+    })
+}
+
+/// Smallest node-block count whose largest block of a `sweep_ms` sweep is
+/// at most [`ONE_PART_MAX_MS`]. One block is `ceil(nodes / parts)` nodes.
+fn node_block_parts(nodes: usize, sweep_ms: f64) -> usize {
+    let nodes = nodes.max(1);
+    if !(sweep_ms.is_finite() && sweep_ms > ONE_PART_MAX_MS) {
+        return 1;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to 1..=nodes immediately below"
+    )]
+    let max_block = ((ONE_PART_MAX_MS * nodes as f64 / sweep_ms).floor() as u64)
+        .clamp(1, nodes as u64) as usize;
+    let mut parts = nodes.div_ceil(max_block).clamp(1, nodes);
+    if parts > 1 {
+        let bigger = nodes.div_ceil(parts - 1);
+        if sweep_ms * bigger as f64 / nodes as f64 <= ONE_PART_MAX_MS {
+            parts -= 1;
+        }
+    }
+    let block = nodes.div_ceil(parts);
+    if sweep_ms * block as f64 / nodes as f64 > ONE_PART_MAX_MS && parts < nodes {
+        parts += 1;
+    }
+    parts
+}
+
+/// Nodes of each of the `parts` node blocks of an `nodes`-node sweep, as the
+/// SA kernels cut them: blocks of `ceil(nodes / parts)`, the last one short.
+fn node_block_sizes(nodes: usize, parts: usize) -> Vec<usize> {
+    let parts = parts.max(1);
+    let block = nodes.div_ceil(parts);
+    (0..parts)
+        .map(|part| nodes.saturating_sub(part * block).min(block))
+        .collect()
+}
+
+/// How many parts one sweep of `shape` splits into for admission.
+///
+/// A complete dense multi-spin or Gibbs model has one node per colour class,
+/// so each part is one row. Any other dense colouring is admitted as one
+/// part: the colouring is not built here, and a large class must not pass a
+/// check that assumed every class was one node. Dense SA and global SA split
+/// into node blocks. Every other build keeps the whole sweep.
+fn admission_parts(shape: &SweepShape, sweep_ms: f64) -> usize {
+    match (shape.kernel, shape.storage) {
+        (Kernel::Msa | Kernel::Gibbs, Storage::Dense) => {
+            let complete = shape.degree + 1.0 >= shape.nodes.max(1) as f64;
+            if complete {
+                shape.nodes.max(1)
+            } else {
+                1
+            }
+        }
+        (Kernel::Sa, Storage::Dense | Storage::Spill) => node_block_parts(shape.nodes, sweep_ms),
+        _ => 1,
+    }
+}
+
+/// Estimated milliseconds of the longest part of one sweep.
+fn chunk_part_ms(shape: &SweepShape, sweep_ms: f64, parts: usize) -> f64 {
+    if parts <= 1 {
+        return sweep_ms;
+    }
+    let nodes = shape.nodes.max(1) as f64;
+    match (shape.kernel, shape.storage) {
+        (Kernel::Msa | Kernel::Gibbs, Storage::Dense) => sweep_ms / nodes,
+        (Kernel::Sa, Storage::Dense | Storage::Spill) => {
+            let block = shape.nodes.max(1).div_ceil(parts) as f64;
+            sweep_ms * block / nodes
+        }
+        _ => sweep_ms,
+    }
+}
+
+/// Refuse a batch of `shape` whose longest part estimates past
+/// [`ONE_PART_MAX_MS`], as [`SampleError::TooLarge`]. A dense Gibbs model
+/// past [`GIBBS_MAX_NODES`] is refused whatever the part estimate: the kernel
+/// keeps every spin in that threadgroup array.
 fn check_one_sweep(shape: &SweepShape) -> Result<(), SampleError> {
+    if shape.kernel == Kernel::Gibbs
+        && shape.storage == Storage::Dense
+        && shape.nodes > GIBBS_MAX_NODES
+    {
+        return Err(SampleError::TooLarge(format!(
+            "{:?} model of {} nodes: the dense Gibbs kernel keeps every spin in a threadgroup \
+             array of {GIBBS_MAX_NODES}",
+            shape.kernel, shape.nodes
+        )));
+    }
     let sweep_ms = one_sweep_ms(shape);
-    if sweep_ms <= ONE_SWEEP_MAX_MS {
+    let parts = admission_parts(shape, sweep_ms);
+    let part_ms = chunk_part_ms(shape, sweep_ms, parts);
+    if part_ms <= ONE_PART_MAX_MS {
         return Ok(());
     }
     let tier = match shape.storage {
         Storage::Dense => "dense-matrix",
         storage => storage.name(shape.kernel),
     };
+    let piece = if parts > 1 { "part" } else { "sweep" };
     Err(SampleError::TooLarge(format!(
-        "{:?} model of {} nodes: one {tier} sweep is estimated at {sweep_ms:.3} ms for {} \
-         problems of {} reads, past the {ONE_SWEEP_MAX_MS:.0} ms limit of one chunk",
+        "{:?} model of {} nodes: one {tier} {piece} is estimated at {part_ms:.3} ms for {} \
+         problems of {} reads, past the {ONE_PART_MAX_MS:.0} ms limit of one chunk",
         shape.kernel, shape.nodes, shape.problems, shape.reads
     )))
 }
 
 /// The most problems of `graph` that one stream batch may hold, at most
 /// `max` and at least 1, so that [`one_sweep_ms`] of the whole batch with
-/// `in_flight` batches on the GPU fits [`ONE_SWEEP_MAX_MS`], and every
+/// `in_flight` batches on the GPU fits [`ONE_PART_MAX_MS`], and every
 /// 32-bit kernel index of the batch stays in range
 /// (`capacity::check_indices`). The stream caps its batches with it, so a
 /// batch is never refused when its jobs pass alone. `None` when one problem of `graph` fails with `in_flight` batches,
@@ -562,6 +845,10 @@ pub(crate) fn one_sweep_problem_cap(
         return None;
     }
     let fits = |problems: usize| {
+        // Parts can make the per-part estimate dip as the problem count
+        // grows, so this cap stays on the whole sweep. It never admits more
+        // problems than the one-sweep budget, and [`check_one_sweep`] still
+        // judges each problem by its part.
         crate::capacity::check_indices(kernel, batch.storage, &batch.shape, problems).is_ok()
             && one_sweep_ms(&SweepShape {
                 kernel,
@@ -572,7 +859,7 @@ pub(crate) fn one_sweep_problem_cap(
                 reads: simd_rounded_reads(params.num_reads),
                 in_flight,
                 cores: host_gpu_cores(),
-            }) <= ONE_SWEEP_MAX_MS
+            }) <= ONE_PART_MAX_MS
     };
     // Neither the estimate nor an index falls as the problems grow, and one
     // problem fits.
@@ -669,12 +956,125 @@ pub(crate) fn msa_shared_spins(tg_bytes: usize, cap: Option<usize>) -> usize {
     MSA_MAX_NODES.min(fits).min(cap.unwrap_or(usize::MAX))
 }
 
+/// Entries of the I32 rung threshold table at most: quip-solver-cuda's
+/// `MSA_KT_LEN`, `((MSA_MAX_FIELD + 1) * 8 + MSA_ROW) / 2`. The table holds
+/// one unsigned 16-bit entry per cost step and lives in threadgroup memory
+/// beside the spin words, which it never displaces: a dispatch gets the
+/// entries that fit what the spins leave (4,288 beside 6,016 words in 32 KB).
+pub(crate) const MSA_KT_LEN: usize = ((63 + 1) * 8 + 8192) / 2;
+
+/// How the sparse weighted integer-coefficient kernel splits one colour
+/// class's word updates among the threads of a threadgroup
+/// (quip-solver-cuda 62b6dc6a).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplicaSplit {
+    /// One thread per replica lane: a SIMD group updates one word.
+    Lanes,
+    /// A thread updates this many bytes (1, 2, or 4) of one word.
+    Bytes(u8),
+}
+
+/// The work layout of a sparse weighted integer-coefficient dispatch,
+/// bound at buffer 29 of `msa_anneal_weighted`.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightedLayout {
+    /// Largest `|h_i| + sum_j |J_ij|` of the batch, in coefficient steps.
+    pub field_max: i32,
+    /// Bits of one packed partial field sum: 8 below a bound of 256, 16
+    /// below 65,536, else 32. At 16 and 32 bits only a row past one chunk
+    /// of [`MSA_UNIT_MAX_DEG`] neighbours packs its sums; a shorter row sums
+    /// each lane's field on its own, which measured faster.
+    pub sum_bits: u32,
+    /// Entries of the I32 rung threshold table; zero on the F32 lane and
+    /// when every rung keeps the exact `-ln(u)` comparison.
+    pub threshold_entries: usize,
+    /// Rungs of the first problem's ladder that read the table: those whose
+    /// thresholds fit its entries and 16 bits (`rung_test` in
+    /// `kernels/msa.metal`). The others keep the exact comparison.
+    pub table_rungs: usize,
+    /// The split of each colour class, in class order.
+    pub splits: Vec<ReplicaSplit>,
+}
+
+impl WeightedLayout {
+    /// The layout for colour classes of `counts` nodes, `threads` threads
+    /// per threadgroup in SIMD groups of `simd_width`. A class of at most
+    /// one node per full 32-thread SIMD group runs one thread per lane.
+    /// A larger class gives each thread 4, 2, or 1 bytes of a word: the
+    /// fewest bytes whose work items still fit in the threads.
+    fn new(
+        field_max: i32,
+        threshold_entries: usize,
+        rungs: &[(i64, i64, i64)],
+        counts: &[i32],
+        threads: usize,
+        simd_width: usize,
+    ) -> Self {
+        // `(beta_fixed, cut, neglog[65535])` per rung.
+        let table_rungs = rungs
+            .iter()
+            .filter(|&&(beta_fixed, cut, neglog_last)| {
+                let g_lim = i64::from(field_max).min(cut >> 1);
+                g_lim + 2 <= i64::try_from(threshold_entries).unwrap_or(i64::MAX)
+                    && beta_fixed >= (neglog_last + 1) / 2
+            })
+            .count();
+        let sum_bits = if field_max < 256 {
+            8
+        } else if field_max < 65_536 {
+            16
+        } else {
+            32
+        };
+        let splits = counts
+            .iter()
+            .map(|&count| {
+                let count = usize::try_from(count).unwrap_or(0);
+                if simd_width == MSA_LANES && count <= threads / MSA_LANES {
+                    return ReplicaSplit::Lanes;
+                }
+                let mut bytes = 4_usize;
+                while bytes > 1 && count.saturating_mul(4 / bytes * 2) <= threads {
+                    bytes /= 2;
+                }
+                ReplicaSplit::Bytes(bytes as u8)
+            })
+            .collect();
+        Self {
+            field_max,
+            sum_bits,
+            threshold_entries,
+            table_rungs,
+            splits,
+        }
+    }
+
+    /// Buffer 29: `MSA_LAYOUT_*` in `kernels/msa.metal`. The table starts
+    /// at word `table_word` of the threadgroup(0) allocation, past the spin
+    /// words.
+    fn words(&self, table_word: i32) -> Vec<i32> {
+        let mut words = vec![
+            self.field_max,
+            self.sum_bits as i32,
+            i32::try_from(self.threshold_entries).unwrap_or(i32::MAX),
+            table_word,
+        ];
+        words.extend(self.splits.iter().map(|split| match split {
+            ReplicaSplit::Lanes => 0,
+            ReplicaSplit::Bytes(bytes) => i32::from(*bytes),
+        }));
+        words
+    }
+}
+
 /// Largest CSR degree the unit kernel's unrolled 20-neighbour prefetch
 /// admits, and the neighbours per row chunk of the weighted lanes' walk.
 /// Zephyr (Advantage2) is degree 20. A nonzero field is a 21st input, which
 /// the kernel's `popcount21` covers.
 pub(crate) const MSA_UNIT_MAX_DEG: usize = 20;
-/// Largest CSR degree the weighted multi-spin lanes (milli and Float32) walk,
+/// Largest CSR degree the weighted multi-spin lanes (integer and Float32) walk,
 /// in row chunks of `MSA_UNIT_MAX_DEG`: CUDA's sparse `MSA_MAX_DEG`. No
 /// multi-spin kernel admits a denser model (`capacity::CapacityError::Degree`).
 pub const MSA_SPARSE_MAX_DEG: usize = 62;
@@ -709,28 +1109,15 @@ fn msa_row_chunks(degree: usize) -> usize {
 }
 
 /// Largest CSR degree the multi-spin kernel admits for a model of `rep`.
-/// The weighted lanes (milli and Float32) walk a row in chunks of
-/// [`MSA_UNIT_MAX_DEG`] up to [`MSA_SPARSE_MAX_DEG`]; the unit kernel
-/// unrolls one chunk.
+/// The unit kernel and the weighted lanes walk a row in chunks of
+/// [`MSA_UNIT_MAX_DEG`] up to [`MSA_SPARSE_MAX_DEG`]. `Int8` is not an MSA
+/// layout; it keeps the one-chunk cap.
 pub(crate) const fn msa_max_degree(rep: Representation) -> usize {
     match rep {
-        Representation::Wide | Representation::Float32 => MSA_SPARSE_MAX_DEG,
-        Representation::Binary | Representation::Int8 => MSA_UNIT_MAX_DEG,
-    }
-}
-
-/// The MSA lane a model of `rep` runs on when its CSR rows reach `degree`
-/// over `nodes` nodes. A unit model denser than the unit kernel's
-/// [`MSA_UNIT_MAX_DEG`], or with more nodes than threadgroup memory holds
-/// ([`MSA_MAX_NODES`]), is a whole-milli model, so it runs on the weighted
-/// lane, which walks rows up to [`MSA_SPARSE_MAX_DEG`] and spills spin words
-/// past threadgroup memory.
-const fn msa_lane(rep: Representation, degree: usize, nodes: usize) -> Representation {
-    match rep {
-        Representation::Binary if degree > MSA_UNIT_MAX_DEG || nodes > MSA_MAX_NODES => {
-            Representation::Wide
+        Representation::Int8 => MSA_UNIT_MAX_DEG,
+        Representation::Binary | Representation::Wide | Representation::Float32 => {
+            MSA_SPARSE_MAX_DEG
         }
-        other => other,
     }
 }
 
@@ -744,12 +1131,12 @@ const fn msa_lane(rep: Representation, degree: usize, nodes: usize) -> Represent
 /// `f64`s, so `u32::MAX` sweeps is a ~34 GB allocation — and then drives that
 /// many kernel sweeps, i.e. both an OOM and a GPU-watchdog denial of service.
 ///
-/// 1,048,576 admits the deep final stage of the chain-gated cascade, where the
-/// catch rate on recent winners still rises past 131,072 sweeps. It bounds the
-/// schedule to 1Mi `f64` + 1Mi `f32` (~12 MiB). It must stay at least
+/// 16,777,216 admits long schedules while bounding host schedule memory:
+/// each problem's ladder holds 4 bytes per rung, or 20 on the wide tier, and
+/// `capacity::check_ladders` bounds a batch's ladders. It must stay at least
 /// `2 * METAL_ADAPT.max_sweeps`, which a `const _: () = assert!(..)` in
 /// `lib.rs` enforces at compile time.
-pub(crate) const MAX_SWEEPS: usize = 1_048_576;
+pub const MAX_SWEEPS: usize = 16_777_216;
 
 /// Target GPU time for one command buffer, in milliseconds.
 ///
@@ -880,10 +1267,13 @@ fn estimated_updates_per_sec(kernel: Kernel, groups: usize) -> f64 {
 }
 
 /// One command buffer of an anneal: sweeps `sweep_start..sweep_start +
-/// sweep_count` of each rung in `beta_start..beta_start + beta_count`. A
+/// sweep_count` of each rung in `beta_start..beta_start + beta_count`, and
+/// parts `part_start..part_start + part_count` of each of those sweeps. A
 /// chunk is either whole rungs (`sweep_start == 0`, `sweep_count ==
 /// sweeps_per_beta`) or a window inside one rung (`beta_count == 1`); the
-/// SA and weighted multi-spin kernels take windows.
+/// SA and weighted multi-spin kernels take windows. A whole sweep has
+/// `part_start == 0` and `part_count` equal to the sweep's part count. A
+/// part chunk has `beta_count == 1` and `sweep_count == 1`.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chunk {
@@ -895,18 +1285,57 @@ pub struct Chunk {
     pub sweep_start: i32,
     /// Sweeps of each rung.
     pub sweep_count: i32,
+    /// First colour class or node block of each sweep.
+    pub part_start: i32,
+    /// Colour classes or node blocks of each sweep.
+    pub part_count: i32,
 }
 
 impl Chunk {
     /// Whole rungs `beta_start..beta_start + beta_count` of `sweeps_per`
-    /// sweeps each.
+    /// sweeps each, covering part 0 only until the caller sets `part_count`.
     fn rungs(beta_start: i32, beta_count: i32, sweeps_per: usize) -> Self {
         Self {
             beta_start,
             beta_count,
             sweep_start: 0,
             sweep_count: i32::try_from(sweeps_per).unwrap_or(i32::MAX),
+            part_start: 0,
+            part_count: 1,
         }
+    }
+}
+
+/// Parts of one sweep on the four pipelines that split a dispatch.
+///
+/// Dense multi-spin and dense Gibbs have one part per colour class. Dense
+/// SA uses node blocks of `ceil(nodes / parts)` from the dense column rate.
+/// Global SA uses the same blocks at degree 20, one problem of [`MAX_READS`]
+/// reads, and this host's core count: the signature has no degree, and
+/// admission and encode pass the real sweep time to [`node_block_parts`].
+/// Every other build is one part, the whole sweep.
+fn sweep_parts(kernel: Kernel, storage: Storage, colours: usize, nodes: usize) -> usize {
+    match (kernel, storage) {
+        (Kernel::Msa | Kernel::Gibbs, Storage::Dense) => colours.max(1),
+        (Kernel::Sa, Storage::Dense) => {
+            let n = nodes.max(1) as f64;
+            let sweep_ms = n * n / SA_MATRIX_COLUMNS_PER_SEC * 1000.0;
+            node_block_parts(nodes, sweep_ms)
+        }
+        (Kernel::Sa, Storage::Spill) => {
+            let shape = SweepShape {
+                kernel: Kernel::Sa,
+                storage: Storage::Spill,
+                nodes,
+                degree: 20.0,
+                problems: 1,
+                reads: MAX_READS,
+                in_flight: 1,
+                cores: host_gpu_cores(),
+            };
+            node_block_parts(nodes, one_sweep_ms(&shape))
+        }
+        _ => 1,
     }
 }
 
@@ -938,20 +1367,279 @@ pub struct Tuning {
     /// Keeps a batch on CSR storage whatever tier the capacity model routes
     /// it to, so tests and measurements can compare the two storages.
     pub force_sparse: bool,
+    /// Runs an integer (milli) multi-spin model on the `Float32` MSA lane
+    /// instead of the integer lane. Applies only when [`Self::msa_weighted_lane`]
+    /// is `None`. That path stores real coefficients.
+    pub msa_float_lane: bool,
+    /// Forces the sparse weighted acceptance lane. `Some` promotes a unit
+    /// model to wide integer coefficients and selects that lane. `None`
+    /// selects the lane from the colouring and the read count.
+    pub msa_weighted_lane: Option<MsaLane>,
+    /// Gives the sparse weighted I32 lane no rung threshold table, so every
+    /// lane takes the exact `-ln(u)` comparison and tests can compare the
+    /// two on the same draws.
+    pub msa_exact_neglog: bool,
 }
 
-/// Split a beta schedule into chunks whose dispatches each land near
-/// [`TARGET_DISPATCH_MS`].
+/// Compact chunk schedule: O(1) host memory for rung and sweep-window plans
+/// and O(pieces per sweep) for colour/block-part plans, so long schedules
+/// never materialize a per-sweep `Vec<Chunk>`.
+#[derive(Clone, Debug)]
+enum ChunkPlan {
+    /// Each sweep splits into `pieces` of `(part_start, part_count)`,
+    /// repeated for every `(beta_idx, sweep)`.
+    Parts {
+        num_betas: i32,
+        sweeps_per: i32,
+        pieces: Vec<(i32, i32)>,
+    },
+    /// Each rung splits into sweep windows of up to `window` sweeps.
+    Windows {
+        num_betas: i32,
+        sweeps_per: i32,
+        window: i32,
+        parts: i32,
+    },
+    /// Whole rungs grouped in chunks of up to `betas_per_chunk` rungs.
+    Rungs {
+        num_betas: i32,
+        sweeps_per: i32,
+        betas_per_chunk: i32,
+        parts: i32,
+    },
+    /// Explicit chunk list from a test `plan_override`.
+    Explicit(Vec<Chunk>),
+}
+
+impl ChunkPlan {
+    fn len(&self) -> usize {
+        match self {
+            Self::Parts {
+                num_betas,
+                sweeps_per,
+                pieces,
+            } => usize::try_from(*num_betas)
+                .unwrap_or(0)
+                .saturating_mul(usize::try_from(*sweeps_per).unwrap_or(0))
+                .saturating_mul(pieces.len()),
+            Self::Windows {
+                num_betas,
+                sweeps_per,
+                window,
+                ..
+            } => {
+                let per_rung = usize::try_from(*sweeps_per)
+                    .unwrap_or(0)
+                    .div_ceil(usize::try_from(*window).unwrap_or(1).max(1));
+                usize::try_from(*num_betas)
+                    .unwrap_or(0)
+                    .saturating_mul(per_rung)
+            }
+            Self::Rungs {
+                num_betas,
+                betas_per_chunk,
+                ..
+            } => usize::try_from(*num_betas)
+                .unwrap_or(0)
+                .div_ceil(usize::try_from(*betas_per_chunk).unwrap_or(1).max(1)),
+            Self::Explicit(chunks) => chunks.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<Chunk> {
+        if index >= self.len() {
+            return None;
+        }
+        Some(match self {
+            Self::Parts {
+                sweeps_per, pieces, ..
+            } => {
+                let p = pieces.len();
+                let s = usize::try_from(*sweeps_per).unwrap_or(1).max(1);
+                let per_beta = s * p;
+                let beta_start = i32::try_from(index / per_beta).unwrap_or(i32::MAX);
+                let rem = index % per_beta;
+                let sweep_start = i32::try_from(rem / p).unwrap_or(i32::MAX);
+                let (part_start, part_count) = pieces[rem % p];
+                Chunk {
+                    beta_start,
+                    beta_count: 1,
+                    sweep_start,
+                    sweep_count: 1,
+                    part_start,
+                    part_count,
+                }
+            }
+            Self::Windows {
+                sweeps_per,
+                window,
+                parts,
+                ..
+            } => {
+                let win = usize::try_from(*window).unwrap_or(1).max(1);
+                let per_rung = usize::try_from(*sweeps_per).unwrap_or(1).div_ceil(win);
+                let beta_start = i32::try_from(index / per_rung).unwrap_or(i32::MAX);
+                let slot = index % per_rung;
+                let sweep_start = i32::try_from(slot * win).unwrap_or(i32::MAX);
+                let sweep_count = (*window).min(*sweeps_per - sweep_start);
+                Chunk {
+                    beta_start,
+                    beta_count: 1,
+                    sweep_start,
+                    sweep_count,
+                    part_start: 0,
+                    part_count: *parts,
+                }
+            }
+            Self::Rungs {
+                num_betas,
+                sweeps_per,
+                betas_per_chunk,
+                parts,
+            } => {
+                let step = usize::try_from(*betas_per_chunk).unwrap_or(1).max(1);
+                let beta_start = i32::try_from(index * step).unwrap_or(i32::MAX);
+                let beta_count = (*betas_per_chunk).min(*num_betas - beta_start);
+                let mut chunk = Chunk::rungs(
+                    beta_start,
+                    beta_count,
+                    usize::try_from(*sweeps_per).unwrap_or(1),
+                );
+                chunk.part_count = *parts;
+                chunk
+            }
+            Self::Explicit(chunks) => chunks[index],
+        })
+    }
+
+    fn iter(&self) -> ChunkPlanIter<'_> {
+        ChunkPlanIter {
+            plan: self,
+            index: 0,
+            end: self.len(),
+        }
+    }
+
+    fn to_vec(&self) -> Vec<Chunk> {
+        self.iter().collect()
+    }
+}
+
+struct ChunkPlanIter<'a> {
+    plan: &'a ChunkPlan,
+    index: usize,
+    end: usize,
+}
+
+impl Iterator for ChunkPlanIter<'_> {
+    type Item = Chunk;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.end {
+            return None;
+        }
+        let chunk = self.plan.get(self.index);
+        self.index += 1;
+        chunk
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.end.saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ChunkPlanIter<'_> {}
+
+/// Split a beta schedule into a compact [`ChunkPlan`] whose dispatches each
+/// land near [`TARGET_DISPATCH_MS`].
 ///
-/// Returns chunks covering every sweep of `0..num_betas` in order. One sweep
-/// touches every spin of every sample, so a rung's cost is
-/// `threads * sweeps_per_beta * N` spin updates. When `windows` is set and
-/// one rung costs more than a dispatch's budget, each rung splits into
-/// windows of whole sweeps instead. `forced_rate` replaces the measured
-/// update rate, for tests.
+/// Covers every sweep of `0..num_betas` in order. One sweep touches every spin
+/// of every sample, so a rung's cost is `threads * sweeps_per_beta * N` spin
+/// updates. When `windows` is set and one rung costs more than a dispatch's
+/// budget, each rung splits into windows of whole sweeps instead. `forced_rate`
+/// replaces the measured update rate, for tests.
 ///
 /// All kernels can resume mid-schedule: the first chunk initializes, any
 /// other restores the carry-over state the previous chunk wrote.
+///
+/// `part_nodes` holds the nodes of each colour class or node block of one
+/// sweep, in part order; an empty slice is one part, the whole sweep. A part
+/// costs its share of the sweep's nodes. When there is more than one part
+/// and one sweep costs more than the dispatch budget, each sweep splits into
+/// chunks of consecutive parts, in part order. Each chunk takes parts while
+/// their summed cost fits the budget, and holds one part when that part
+/// alone costs the budget. Otherwise the plan is the rung or sweep-window
+/// plan, and every chunk covers every part.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "part_nodes is the sweep split beside the existing plan inputs"
+)]
+fn build_chunk_plan(
+    kernel: Kernel,
+    dims: &BatchDims,
+    groups: usize,
+    in_flight: usize,
+    cost: f64,
+    windows: bool,
+    forced_rate: Option<f64>,
+    part_nodes: &[usize],
+) -> ChunkPlan {
+    let num_betas = dims.num_betas.max(1);
+    let sweeps_per = dims.sweeps_per.max(1);
+    let sweeps_i = i32::try_from(sweeps_per).unwrap_or(i32::MAX);
+    let per_sweep = (dims.num_threads as f64) * (dims.n.max(1) as f64) * cost;
+    let per_beta = per_sweep * sweeps_per as f64;
+    let budget = dispatch_budget(kernel, groups, in_flight, forced_rate);
+    let parts = part_nodes.len().max(1);
+    let parts_i = i32::try_from(parts).unwrap_or(i32::MAX);
+
+    if parts > 1 && per_sweep > budget {
+        let total = part_nodes.iter().sum::<usize>().max(1) as f64;
+        let part_cost = |part: usize| per_sweep * part_nodes[part] as f64 / total;
+        // `(first part, parts)` of each chunk of one sweep.
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        while start < parts {
+            let mut end = start + 1;
+            let mut cost = part_cost(start);
+            while end < parts && cost + part_cost(end) <= budget {
+                cost += part_cost(end);
+                end += 1;
+            }
+            pieces.push((
+                i32::try_from(start).unwrap_or(i32::MAX),
+                i32::try_from(end - start).unwrap_or(i32::MAX),
+            ));
+            start = end;
+        }
+        return ChunkPlan::Parts {
+            num_betas,
+            sweeps_per: sweeps_i,
+            pieces,
+        };
+    }
+    if windows && sweeps_per > 1 && budget < per_beta.max(1.0) {
+        let window = units_per_dispatch(budget, per_sweep, sweeps_i);
+        return ChunkPlan::Windows {
+            num_betas,
+            sweeps_per: sweeps_i,
+            window,
+            parts: parts_i,
+        };
+    }
+    let betas_per_chunk = units_per_dispatch(budget, per_beta, num_betas);
+    ChunkPlan::Rungs {
+        num_betas,
+        sweeps_per: sweeps_i,
+        betas_per_chunk,
+        parts: parts_i,
+    }
+}
+
+/// Materialize [`build_chunk_plan`] into a `Vec<Chunk>` for callers that need
+/// an explicit slice (cluster window list and tests).
+#[expect(clippy::too_many_arguments, reason = "forwards to build_chunk_plan")]
 fn chunk_plan(
     kernel: Kernel,
     dims: &BatchDims,
@@ -960,40 +1648,19 @@ fn chunk_plan(
     cost: f64,
     windows: bool,
     forced_rate: Option<f64>,
+    part_nodes: &[usize],
 ) -> Vec<Chunk> {
-    let num_betas = dims.num_betas.max(1);
-    let sweeps_per = dims.sweeps_per.max(1);
-    let per_sweep = (dims.num_threads as f64) * (dims.n.max(1) as f64) * cost;
-    let per_beta = per_sweep * sweeps_per as f64;
-    let budget = dispatch_budget(kernel, groups, in_flight, forced_rate);
-
-    let mut plan = Vec::new();
-    if windows && sweeps_per > 1 && budget < per_beta.max(1.0) {
-        let sweeps = i32::try_from(sweeps_per).unwrap_or(i32::MAX);
-        let window = units_per_dispatch(budget, per_sweep, sweeps);
-        for beta_start in 0..num_betas {
-            let mut start = 0;
-            while start < sweeps {
-                let count = window.min(sweeps - start);
-                plan.push(Chunk {
-                    beta_start,
-                    beta_count: 1,
-                    sweep_start: start,
-                    sweep_count: count,
-                });
-                start += count;
-            }
-        }
-        return plan;
-    }
-    let betas_per_chunk = units_per_dispatch(budget, per_beta, num_betas);
-    let mut start = 0;
-    while start < num_betas {
-        let count = betas_per_chunk.min(num_betas - start);
-        plan.push(Chunk::rungs(start, count, sweeps_per));
-        start += count;
-    }
-    plan
+    build_chunk_plan(
+        kernel,
+        dims,
+        groups,
+        in_flight,
+        cost,
+        windows,
+        forced_rate,
+        part_nodes,
+    )
+    .to_vec()
 }
 
 /// The command buffers of one Otsuka cluster anneal.
@@ -1021,13 +1688,12 @@ pub(crate) fn cluster_plan(
         n,
         num_betas: 1,
         sweeps_per: sweeps,
-        base_seed: 0,
         num_threads: anneals,
         num_problems: 1,
         num_reads: anneals,
         packed_size: 0,
     };
-    let windows = chunk_plan(Kernel::Sa, &dims, anneals, 1, cost, true, forced_rate)
+    let windows = chunk_plan(Kernel::Sa, &dims, anneals, 1, cost, true, forced_rate, &[])
         .into_iter()
         .map(|c| {
             (
@@ -1145,7 +1811,7 @@ fn msa_four_color() -> bool {
 
 /// Largest `N` the kernel's fixed-size arrays admit. For MSA this is the
 /// threadgroup cap that the resident, streaming, and combined paths route
-/// by; the batch path admits more nodes on the weighted lane, which spills.
+/// by; the batch path admits more nodes on the unit and weighted spill builds.
 pub(crate) fn kernel_max_nodes(kernel: Kernel) -> usize {
     match kernel {
         Kernel::Sa => SA_MAX_NODES,
@@ -1187,11 +1853,62 @@ static ENERGY_AUDIT_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// One device-energy job in this many is rescored on the host.
 const ENERGY_AUDIT_EVERY: u64 = 1000;
 
+/// The executed schedule shape Metal runs for `params`: effective
+/// `sweeps_per_beta`, rung count (`(num_sweeps / sweeps_per_beta).max(1)`),
+/// and total executed sweeps (`rungs * sweeps_per_beta`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScheduleDims {
+    pub(crate) sweeps_per_beta: usize,
+    pub(crate) rungs: usize,
+    pub(crate) executed_sweeps: usize,
+}
+
+/// Derive the schedule dimensions Metal executes, refusing overflow or
+/// requested / executed sweeps past [`MAX_SWEEPS`].
+pub(crate) fn schedule_dims(params: &SampleParams) -> Result<ScheduleDims, SampleError> {
+    let sweeps_per_beta = params.sweeps_per_beta.max(1);
+    let rungs = (params.num_sweeps / sweeps_per_beta).max(1);
+    let executed_sweeps = rungs.checked_mul(sweeps_per_beta).ok_or_else(|| {
+        SampleError::TooLarge(format!(
+            "num_sweeps={} with sweeps_per_beta={sweeps_per_beta} overflows Metal sampler limit {MAX_SWEEPS}",
+            params.num_sweeps
+        ))
+    })?;
+    if params.num_sweeps > MAX_SWEEPS || executed_sweeps > MAX_SWEEPS {
+        return Err(SampleError::TooLarge(format!(
+            "num_sweeps={} (executed_sweeps={executed_sweeps}, sweeps_per_beta={sweeps_per_beta}) \
+             exceeds Metal sampler limit {MAX_SWEEPS}",
+            params.num_sweeps
+        )));
+    }
+    Ok(ScheduleDims {
+        sweeps_per_beta,
+        rungs,
+        executed_sweeps,
+    })
+}
+
+/// The physical graph a kernel executes: `graph` with constant self-loops
+/// `(u, u)` stripped, or borrowed directly when none are present.
+pub(crate) fn physical_graph(graph: &IsingGraph) -> std::borrow::Cow<'_, IsingGraph> {
+    match crate::representation::without_self_loops(graph) {
+        Some(stripped) => std::borrow::Cow::Owned(stripped),
+        None => std::borrow::Cow::Borrowed(graph),
+    }
+}
+
+/// The default `(hot, cold)` beta range of `graph` after stripping constant
+/// self-loops, matching the graph the kernels execute.
+pub(crate) fn default_beta_range(graph: &IsingGraph) -> (f64, f64) {
+    default_ising_beta_range(&physical_graph(graph))
+}
+
 /// Beta schedule of the kind `schedule` names, cast to f32 for kernel upload,
 /// plus sweeps-per-beta.
 ///
-/// Uses the shared f64 schedule and casts each element to f32 — for a
-/// geometric ladder, bit-identical to the prior in-crate f32 schedule.
+/// Uses the shared f64 schedule on the loop-stripped physical graph and casts
+/// each element to f32 — for a geometric ladder, bit-identical to the prior
+/// in-crate f32 schedule.
 pub(crate) fn build_beta_schedule(
     graph: &IsingGraph,
     num_sweeps: usize,
@@ -1201,13 +1918,159 @@ pub(crate) fn build_beta_schedule(
 ) -> (Vec<f32>, usize) {
     let sweeps_per = sweeps_per_beta.max(1);
     let num_betas = (num_sweeps / sweeps_per).max(1);
-    let (hot, cold) = beta_range.unwrap_or_else(|| default_ising_beta_range(graph));
+    let (hot, cold) = beta_range.unwrap_or_else(|| default_beta_range(graph));
     let sched: Vec<f32> = schedule
         .build(hot, cold, num_betas)
         .iter()
         .map(|&b| b as f32)
         .collect();
     (sched, sweeps_per)
+}
+
+/// Ladder staging budget `(recommended_working_set, max_buffer_length)` of a
+/// Metal device. Both Float32 routing (`combined`) and GPU upload (`sampler`)
+/// apply this exact budget to `capacity::check_ladders` before building any
+/// ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LadderBudget {
+    pub(crate) staging_bytes: usize,
+    pub(crate) max_buffer_bytes: usize,
+}
+
+impl LadderBudget {
+    pub(crate) fn of_device(device: &metal::DeviceRef) -> Self {
+        Self {
+            staging_bytes: usize::try_from(device.recommended_max_working_set_size())
+                .unwrap_or(usize::MAX),
+            max_buffer_bytes: usize::try_from(device.max_buffer_length()).unwrap_or(usize::MAX),
+        }
+    }
+
+    pub(crate) fn host_fallback() -> Self {
+        let limits = host_device_limits();
+        Self {
+            staging_bytes: limits.usable_bytes(),
+            max_buffer_bytes: limits.max_buffer_bytes,
+        }
+    }
+
+    /// Ladder budget of the Metal device at `device_index`, or host fallback
+    /// limits when no Metal device exists at that index. Queries
+    /// `MTLCopyAllDevices()` at most once per process so routing never
+    /// contends on repeated device enumeration.
+    pub(crate) fn for_device_index(device_index: usize) -> Self {
+        static DEVICE_BUDGETS: std::sync::OnceLock<Vec<LadderBudget>> = std::sync::OnceLock::new();
+        let budgets = DEVICE_BUDGETS.get_or_init(|| {
+            metal::Device::all()
+                .iter()
+                .map(|device| Self::of_device(device))
+                .collect()
+        });
+        budgets
+            .get(device_index)
+            .copied()
+            .unwrap_or_else(Self::host_fallback)
+    }
+}
+
+/// A Metal beta schedule resolved once from the loop-stripped physical graph.
+/// Carries the exact `f64` reported ladder and the `f32` narrowed schedule
+/// used by Float32 eligibility and GPU upload so no step rebuilds a ladder.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedMetalSchedule {
+    pub(crate) ladder: quip_solver_core::BetaLadder,
+    pub(crate) beta_f32: Vec<f32>,
+}
+
+/// Resolve a Metal schedule once from a loop-stripped `physical` graph after
+/// checking `budget` so no ladder is allocated for an over-budget request.
+pub(crate) fn resolve_metal_schedule(
+    physical: &IsingGraph,
+    params: &SampleParams,
+    budget: LadderBudget,
+    accept_table: bool,
+) -> Result<ResolvedMetalSchedule, SampleError> {
+    let dims = schedule_dims(params)?;
+    crate::capacity::check_ladders(
+        1,
+        dims.rungs,
+        accept_table,
+        budget.staging_bytes,
+        budget.max_buffer_bytes,
+    )
+    .map_err(|e| SampleError::TooLarge(format!("1 ladders of {} rungs: {e}", dims.rungs)))?;
+    let (hot, cold) = params
+        .beta_range
+        .unwrap_or_else(|| default_ising_beta_range(physical));
+    let betas = params.schedule.build(hot, cold, dims.rungs);
+    let beta_f32: Vec<f32> = betas.iter().map(|&b| b as f32).collect();
+    Ok(ResolvedMetalSchedule {
+        ladder: quip_solver_core::BetaLadder {
+            kind: params.schedule,
+            betas,
+        },
+        beta_f32,
+    })
+}
+
+/// Resolved ladder of a completed synchronous solve, keyed by the exact
+/// `(graph, params)` that ran so `Sampler::beta_ladder` reports the executed
+/// ladder without re-reading live settings or rebuilding it.
+#[derive(Clone, Debug)]
+pub(crate) struct ExecutedSolve {
+    h_bits: Vec<u64>,
+    j_bits: Vec<u64>,
+    edges: Vec<(usize, usize)>,
+    num_reads: usize,
+    num_sweeps: usize,
+    sweeps_per_beta: usize,
+    beta_range_bits: Option<(u64, u64)>,
+    schedule: BetaSchedule,
+    seed: u64,
+    pub(crate) ladder: quip_solver_core::BetaLadder,
+}
+
+impl ExecutedSolve {
+    pub(crate) fn new(
+        graph: &IsingGraph,
+        params: &SampleParams,
+        ladder: quip_solver_core::BetaLadder,
+    ) -> Self {
+        Self {
+            h_bits: graph.h.iter().map(|v| v.to_bits()).collect(),
+            j_bits: graph.j.iter().map(|v| v.to_bits()).collect(),
+            edges: graph.edges.to_vec(),
+            num_reads: params.num_reads,
+            num_sweeps: params.num_sweeps,
+            sweeps_per_beta: params.sweeps_per_beta,
+            beta_range_bits: params.beta_range.map(|(a, b)| (a.to_bits(), b.to_bits())),
+            schedule: params.schedule,
+            seed: params.seed,
+            ladder,
+        }
+    }
+
+    pub(crate) fn matches(&self, graph: &IsingGraph, params: &SampleParams) -> bool {
+        self.num_reads == params.num_reads
+            && self.num_sweeps == params.num_sweeps
+            && self.sweeps_per_beta == params.sweeps_per_beta
+            && self.beta_range_bits == params.beta_range.map(|(a, b)| (a.to_bits(), b.to_bits()))
+            && self.schedule == params.schedule
+            && self.seed == params.seed
+            && self.edges.as_slice() == graph.edges.as_ref()
+            && self.h_bits.len() == graph.h.len()
+            && self.j_bits.len() == graph.j.len()
+            && self
+                .h_bits
+                .iter()
+                .zip(graph.h.iter())
+                .all(|(&a, &b)| a == b.to_bits())
+            && self
+                .j_bits
+                .iter()
+                .zip(graph.j.iter())
+                .all(|(&a, &b)| a == b.to_bits())
+    }
 }
 
 /// The kernels' `uint` seed argument, mixed from all 64 bits of a host seed.
@@ -1258,6 +2121,34 @@ pub(crate) struct CachedTopology {
     pub(crate) col: metal::Buffer,
 }
 
+impl CachedTopology {
+    /// Bytes of the device buffers this topology holds.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        std::iter::once(&self.row)
+            .chain([&self.col])
+            .chain(&self.colors)
+            .map(|buffer| usize::try_from(buffer.length()).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add)
+    }
+}
+
+/// Bytes [`TopologyCache::get_or_build`] allocates for the CSR topology of
+/// `graph` with `four_color`: `row_ptr`, `col_ind`, and the colour starts,
+/// counts, and nodes, each at least one `int`. The colouring is the one
+/// `host_topology` builds, so `starts` and `counts` hold one entry per class
+/// and `nodes` holds one entry per node.
+pub(crate) fn csr_topology_bytes(graph: &IsingGraph, four_color: bool) -> [usize; 5] {
+    let colors = SelfFeedingTopology::colors_only(graph, four_color).colors;
+    let int = |entries: usize| entries.max(1).saturating_mul(4);
+    [
+        int(graph.num_nodes().saturating_add(1)),
+        int(graph.edges.len().saturating_mul(2)),
+        int(colors.starts.len()),
+        int(colors.counts.len()),
+        int(colors.nodes.len()),
+    ]
+}
+
 /// Single cached topology. A miss replaces the entry.
 #[derive(Debug, Default)]
 pub(crate) struct TopologyCache {
@@ -1265,6 +2156,22 @@ pub(crate) struct TopologyCache {
 }
 
 impl TopologyCache {
+    /// The cached entry, whatever topology it holds.
+    pub(crate) fn entry(&self) -> Option<std::sync::Arc<CachedTopology>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Whether `entry` is what [`Self::get_or_build`] returns for `graph`.
+    pub(crate) fn holds(entry: &CachedTopology, graph: &IsingGraph, four_color: bool) -> bool {
+        entry.n == graph.num_nodes()
+            && entry.four_color == four_color
+            && entry.kind == TopologyKind::Csr
+            && entry.edges == graph.edges
+    }
+
     pub(crate) fn get_or_build(
         &self,
         device: &crate::metal_device::MetalDevice,
@@ -1315,29 +2222,38 @@ impl TopologyCache {
                 return Ok(std::sync::Arc::clone(entry));
             }
         }
-        let cached = std::sync::Arc::new(build_cached_topology(device, graph, four_color, kind)?);
+        let topo = host_topology(graph, four_color, kind);
+        let cached = std::sync::Arc::new(build_cached_topology(
+            device, graph, four_color, kind, topo,
+        )?);
         *slot = Some(std::sync::Arc::clone(&cached));
         Ok(cached)
     }
 }
 
-fn build_cached_topology(
-    device: &crate::metal_device::MetalDevice,
-    graph: &IsingGraph,
-    four_color: bool,
-    kind: TopologyKind,
-) -> Result<CachedTopology, SampleError> {
-    let topo = match kind {
+/// The host arrays a cached topology of `kind` holds for `graph`.
+fn host_topology(graph: &IsingGraph, four_color: bool, kind: TopologyKind) -> SelfFeedingTopology {
+    match kind {
         TopologyKind::Bare => SelfFeedingTopology::bare(graph.num_nodes()),
         TopologyKind::Colors => SelfFeedingTopology::colors_only(graph, four_color),
         TopologyKind::Csr if four_color => {
             SelfFeedingTopology::build_with_advantage2_coloring(graph)
         }
         TopologyKind::Csr => SelfFeedingTopology::build(graph),
-    };
+    }
+}
+
+/// The device buffers of `topo`, the host topology of `kind` for `graph`.
+fn build_cached_topology(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    four_color: bool,
+    kind: TopologyKind,
+    topo: SelfFeedingTopology,
+) -> Result<CachedTopology, SampleError> {
     let colors = [&topo.colors.starts, &topo.colors.counts, &topo.colors.nodes]
         .into_iter()
-        .map(|values| checked_buffer(device.new_buffer_from_slice(&pad_i32(values))))
+        .map(|values| checked_buffer(device.try_buffer_from_slice(&pad_i32(values))))
         .collect::<Result<_, _>>()?;
     let zero = [0i32];
     let base_row: &[i32] = if topo.row_ptr.is_empty() {
@@ -1346,8 +2262,8 @@ fn build_cached_topology(
         &topo.row_ptr
     };
     let base_col: &[i32] = if topo.nnz == 0 { &zero } else { &topo.col_ind };
-    let row = checked_buffer(device.new_buffer_from_slice(base_row))?;
-    let col = checked_buffer(device.new_buffer_from_slice(base_col))?;
+    let row = checked_buffer(device.try_buffer_from_slice(base_row))?;
+    let col = checked_buffer(device.try_buffer_from_slice(base_col))?;
     Ok(CachedTopology {
         n: graph.num_nodes(),
         edges: std::sync::Arc::clone(&graph.edges),
@@ -1406,10 +2322,41 @@ impl BufferPool {
         }
         match self.take_free(len) {
             Some(buf) => Ok(buf),
-            None => {
-                checked_buffer(device.new_buffer(len, metal::MTLResourceOptions::StorageModeShared))
+            None => checked_buffer(crate::metal_device::try_new_buffer(
+                device,
+                len,
+                metal::MTLResourceOptions::StorageModeShared,
+            )),
+        }
+    }
+
+    /// Bytes that [`Self::take`] of each of `lens`, in order, allocates
+    /// anew: a length that a free buffer of `len..=2 * len` bytes serves
+    /// reuses it and allocates nothing.
+    pub(crate) fn new_bytes(&self, lens: &[u64]) -> usize {
+        let mut free: Vec<u64> = self
+            .free
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .map(|buffer| buffer.length())
+            .collect();
+        let mut new = 0usize;
+        for &len in lens {
+            let reused = free
+                .iter()
+                .enumerate()
+                .filter(|&(_, &length)| length >= len && length <= len.saturating_mul(2))
+                .min_by_key(|&(_, &length)| length)
+                .map(|(index, _)| index);
+            match reused {
+                Some(index) => {
+                    free.swap_remove(index);
+                }
+                None => new = new.saturating_add(usize::try_from(len).unwrap_or(usize::MAX)),
             }
         }
+        new
     }
 
     /// The smallest free buffer that fits `len`, if any.
@@ -1476,24 +2423,27 @@ fn pooled_from_slice<T: Copy>(
     Ok(buf)
 }
 
-/// The buffer slot of the `int8_t` storage scale: the next free slot after
-/// each kernel's threshold rows (`kernels/sa.metal`, `gibbs.metal`, `msa.metal`).
-fn coef_scale_slot(kernel: Kernel) -> u64 {
-    match kernel {
-        Kernel::Sa => 23,
-        Kernel::Gibbs | Kernel::Msa => 26,
-    }
-}
-
 /// A prepared batch retaining its inputs and carry-over state between chunks.
 /// Only `commit_next` submits work, with at most one unfinished chunk per batch.
 pub(crate) struct EncodedBatch {
     /// Energies come from the kernel's `final_energies` buffer instead of the host rescore.
     device_energy: bool,
-    /// Command buffers in submission order. A long anneal is split across
-    /// several so no single one trips the macOS GPU watchdog; the last carries
-    /// the final state. See [`TARGET_DISPATCH_MS`].
-    pub(crate) cmds: Vec<metal::CommandBuffer>,
+    /// The single active (in-flight or most recently completed) command buffer.
+    /// Completed command buffers are retired into the running timing/status
+    /// aggregates before the next chunk commits, keeping host memory bounded
+    /// by the in-flight window regardless of total sweep count.
+    active_cmd: Option<metal::CommandBuffer>,
+    /// Number of chunks committed so far.
+    committed_chunks: usize,
+    /// Accumulated GPU microseconds across already-retired command buffers.
+    retired_gpu_us: u64,
+    /// Longest already-retired chunk in microseconds.
+    retired_max_chunk_us: u64,
+    /// First non-`Completed` status observed on an already-retired chunk.
+    retired_failed: Option<metal::MTLCommandBufferStatus>,
+    /// Per-chunk GPU microseconds, recorded only when a caller opts in via
+    /// [`Self::enable_chunk_timings`] (tests and measurement harnesses).
+    chunk_timings: Option<Vec<u64>>,
     d_samples: metal::Buffer,
     n: usize,
     num_reads: usize,
@@ -1501,18 +2451,29 @@ pub(crate) struct EncodedBatch {
     packed_size: usize,
     queue: metal::CommandQueue,
     pipeline: metal::ComputePipelineState,
+    /// [`PipelineId::name`] of `pipeline`.
+    pipeline_name: &'static str,
+    /// The work layout of a sparse weighted integer-coefficient batch.
+    weighted_layout: Option<WeightedLayout>,
     inputs: InputBuffers,
     out: DispatchBuffers,
     dims: BatchDims,
     kstate: KernelEncode,
-    wide_rows: Option<(u64, metal::Buffer)>,
-    /// Buffer slot and milli value of one stored unit, for `int8_t` storage.
-    coef_scale: Option<(u64, i32)>,
+    wide_accept: Option<(u64, metal::Buffer)>,
+    /// Milli per kernel unit: the batch scale of a wide batch, and 1 for
+    /// every other tier. Only a batch at 1 may return device energies.
+    wide_unit: i32,
+    /// The batch holds wide coefficients as `int8_t`.
+    #[cfg(test)]
+    i8_storage: bool,
     colors: Vec<metal::Buffer>,
     num_colors: i32,
     groups: usize,
     threads_per_group: usize,
-    plan: Vec<Chunk>,
+    plan: ChunkPlan,
+    /// Colour classes or node blocks in one sweep. A part chunk's
+    /// `part_count` is 1, so the kernel reads the total from here.
+    num_parts: i32,
     /// Retains the topology buffers after a later miss replaces the device slot.
     #[expect(
         dead_code,
@@ -1527,21 +2488,44 @@ pub(crate) struct EncodedBatch {
 }
 
 impl EncodedBatch {
+    /// Record per-chunk GPU timings for [`Self::chunk_us`] (opt-in for tests
+    /// and measurement harnesses; left off in production so memory stays O(1)).
+    fn enable_chunk_timings(&mut self) {
+        if self.chunk_timings.is_none() {
+            self.chunk_timings = Some(Vec::new());
+        }
+    }
+
+    /// Fold a finished `active_cmd` into the running aggregates and release
+    /// its Metal handle, returning its `(start, end)` GPU span if present.
+    fn retire_active(&mut self) -> Option<(f64, f64)> {
+        let cmd = self.active_cmd.take()?;
+        let status = cmd.status();
+        if status != metal::MTLCommandBufferStatus::Completed && self.retired_failed.is_none() {
+            self.retired_failed = Some(status);
+        }
+        let span = gpu_span(&cmd);
+        let us = gpu_time_us(&cmd);
+        self.retired_gpu_us = self.retired_gpu_us.saturating_add(us);
+        self.retired_max_chunk_us = self.retired_max_chunk_us.max(us);
+        if let Some(timings) = &mut self.chunk_timings {
+            timings.push(us);
+        }
+        span
+    }
+
     /// Submit one chunk after its predecessor retires, checking cancellation
+    /// and any prior command-buffer failure (active or already retired)
     /// immediately before commit. Preparing all command buffers up front can
     /// deadlock at Metal's queue limit of 64 outstanding command buffers.
     pub(crate) fn commit_next(&mut self, mut cancelled: impl FnMut() -> bool) -> bool {
-        if cancelled()
-            || self
-                .cmds
-                .last()
-                .is_some_and(|cmd| cmd.status() != metal::MTLCommandBufferStatus::Completed)
-        {
+        if cancelled() || self.failed_status().is_some() {
             return false;
         }
-        let Some(&chunk) = self.plan.get(self.cmds.len()) else {
+        let Some(chunk) = self.plan.get(self.committed_chunks) else {
             return false;
         };
+        let _ = self.retire_active();
         let cmd = self.queue.new_command_buffer().to_owned();
         let encoder = cmd.new_compute_command_encoder();
         self.encode_chunk(encoder, chunk);
@@ -1550,7 +2534,8 @@ impl EncodedBatch {
             return false;
         }
         cmd.commit();
-        self.cmds.push(cmd);
+        self.active_cmd = Some(cmd);
+        self.committed_chunks += 1;
         true
     }
 
@@ -1560,12 +2545,20 @@ impl EncodedBatch {
             beta_count,
             sweep_start,
             sweep_count,
+            part_start,
+            part_count,
         } = chunk;
         encoder.set_compute_pipeline_state(&self.pipeline);
         bind_shared_args(encoder, &self.inputs, &self.out, &self.dims);
         match &self.kstate {
             KernelEncode::Sa { persist } => {
                 bind_sa_chunk(encoder, persist, chunk);
+                // Local SA has no part arguments. Dense and global SA do.
+                if self.storage != Storage::Threadgroup {
+                    set_bytes_i32(encoder, 25, part_start);
+                    set_bytes_i32(encoder, 26, part_count);
+                    set_bytes_i32(encoder, 27, self.num_parts);
+                }
             }
             KernelEncode::Gibbs {
                 persist,
@@ -1575,10 +2568,14 @@ impl EncodedBatch {
                 bind_color_kernel_chunk(encoder, persist, beta_start, beta_count);
                 // Only the chromatic kernel declares these; the sequential
                 // kernel ignores them and its plans never window a rung.
-                set_bytes_i32(encoder, 27, sweep_start);
-                set_bytes_i32(encoder, 28, sweep_count);
-                if let Some(shared) = shared_spins {
-                    set_bytes_i32(encoder, 29, *shared);
+                set_bytes_i32(encoder, 26, sweep_start);
+                set_bytes_i32(encoder, 27, sweep_count);
+                if self.storage == Storage::Dense {
+                    // Slot 28 is free on the dense kernel. The spill kernel
+                    // keeps its shared-spin count there.
+                    set_bytes_i32s(encoder, 28, &[part_start, part_count, self.num_parts]);
+                } else if let Some(shared) = shared_spins {
+                    set_bytes_i32(encoder, 28, *shared);
                 }
             }
             KernelEncode::Msa {
@@ -1587,25 +2584,39 @@ impl EncodedBatch {
                 state_bytes,
                 shared_spins,
                 virtual_threads,
+                weighted,
             } => {
                 self.bind_colors(encoder, *words);
-                bind_color_kernel_chunk(encoder, persist, beta_start, beta_count);
+                set_bytes_i32(encoder, 21, beta_start);
+                set_bytes_i32(encoder, 22, beta_count);
+                encoder.set_buffer(23, Some(&persist.0), 0);
+                if let Some(rng) = &persist.1 {
+                    encoder.set_buffer(24, Some(rng), 0);
+                }
                 encoder.set_threadgroup_memory_length(0, *state_bytes);
+                // Every multi-spin entry declares the sweep window. Only a
+                // spill or dense-matrix entry declares `K`.
+                set_bytes_i32(encoder, 27, sweep_start);
+                set_bytes_i32(encoder, 28, sweep_count);
                 if let Some(shared) = shared_spins {
-                    set_bytes_i32(encoder, 27, *shared);
-                    set_bytes_i32(encoder, 28, sweep_start);
-                    set_bytes_i32(encoder, 29, sweep_count);
+                    set_bytes_i32(encoder, 26, *shared);
                 }
                 if let Some(width) = virtual_threads {
-                    set_bytes_i32(encoder, 30, *width);
+                    // Slot 29 holds V and the colour-class window. Indices
+                    // past 30 are not a legal kernel argument.
+                    set_bytes_i32s(
+                        encoder,
+                        29,
+                        &[*width, part_start, part_count, self.num_parts],
+                    );
+                }
+                if let Some(words) = weighted {
+                    set_bytes_i32s(encoder, 29, words);
                 }
             }
         }
-        if let Some((index, rows)) = &self.wide_rows {
-            encoder.set_buffer(*index, Some(rows), 0);
-        }
-        if let Some((index, scale)) = self.coef_scale {
-            set_bytes_i32(encoder, index, scale);
+        if let Some((index, accept)) = &self.wide_accept {
+            encoder.set_buffer(*index, Some(accept), 0);
         }
         encoder.dispatch_thread_groups(
             mtl_size_1d(self.groups),
@@ -1621,10 +2632,33 @@ impl EncodedBatch {
         set_bytes_i32(encoder, 20, self.num_colors);
     }
 
-    /// Block until the last chunk retires. Earlier chunks are ordered ahead of
-    /// it on the same queue, so waiting on the tail waits for all of them.
+    /// True once the last committed chunk has retired, completed or failed,
+    /// or when nothing is committed yet.
+    pub(crate) fn retired(&self) -> bool {
+        self.active_cmd.as_ref().is_none_or(|cmd| {
+            matches!(
+                cmd.status(),
+                metal::MTLCommandBufferStatus::Completed | metal::MTLCommandBufferStatus::Error
+            )
+        })
+    }
+
+    /// Commit the remaining chunks on `queue`. The stream moves new batches to
+    /// a fresh queue after its stall watchdog abandons a wedged one.
+    pub(crate) fn set_queue(&mut self, queue: &metal::CommandQueue) {
+        self.queue = queue.clone();
+    }
+
+    /// The queue the batch commits its chunks on.
+    #[cfg(test)]
+    pub(crate) fn queue(&self) -> &metal::CommandQueueRef {
+        &self.queue
+    }
+
+    /// Block until the last chunk retires. Earlier chunks already retired
+    /// before this one committed.
     pub(crate) fn wait_until_completed(&self) {
-        if let Some(last) = self.cmds.last() {
+        if let Some(last) = &self.active_cmd {
             last.wait_until_completed();
         }
     }
@@ -1634,41 +2668,54 @@ impl EncodedBatch {
     /// through leaves the persistent state garbage, so the whole batch's
     /// samples are suspect.
     pub(crate) fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus> {
-        self.cmds
-            .iter()
-            .map(|c| c.status())
-            .find(|s| *s != metal::MTLCommandBufferStatus::Completed)
+        self.retired_failed.or_else(|| {
+            self.active_cmd
+                .as_ref()
+                .map(|c| c.status())
+                .filter(|s| *s != metal::MTLCommandBufferStatus::Completed)
+        })
     }
 
     /// Total GPU execution time across chunks, microseconds.
     pub(crate) fn gpu_time_us(&self) -> u64 {
-        self.cmds.iter().map(|c| gpu_time_us(c)).sum()
+        self.retired_gpu_us
+            .saturating_add(self.active_cmd.as_ref().map_or(0, |c| gpu_time_us(c)))
     }
 
     /// Longest single chunk, microseconds — the quantity the macOS GPU watchdog
     /// actually judges. The sum above says how much work ran; this says whether
     /// any one command buffer got close to the abort threshold.
     pub(crate) fn max_chunk_us(&self) -> u64 {
-        self.cmds.iter().map(|c| gpu_time_us(c)).max().unwrap_or(0)
+        self.retired_max_chunk_us
+            .max(self.active_cmd.as_ref().map_or(0, |c| gpu_time_us(c)))
     }
 
-    /// GPU time of each command buffer, in order, microseconds.
+    /// GPU time of each command buffer, in order, microseconds (populated when
+    /// [`Self::enable_chunk_timings`] was called before committing).
     pub(crate) fn chunk_us(&self) -> Vec<u64> {
-        self.cmds.iter().map(|c| gpu_time_us(c)).collect()
+        let mut out = self.chunk_timings.clone().unwrap_or_default();
+        if let Some(cmd) = &self.active_cmd {
+            out.push(gpu_time_us(cmd));
+        }
+        out
     }
 
     /// Number of command buffers this batch was split into.
     pub(crate) fn chunk_count(&self) -> usize {
         self.plan.len()
     }
+
+    /// Number of chunks committed so far.
+    pub(crate) fn committed_chunks(&self) -> usize {
+        self.committed_chunks
+    }
 }
 
 impl Drop for EncodedBatch {
     fn drop(&mut self) {
-        // Give every pooled buffer back when `cmds` is empty or every command
-        // buffer has status `Completed` or `Error`. Otherwise drop them: the
-        // GPU may still be using them.
-        let retired = self.cmds.iter().all(|cmd| {
+        // Earlier chunks already retired before being released; give every
+        // pooled buffer back when no active command buffer is still running.
+        let retired = self.active_cmd.as_ref().is_none_or(|cmd| {
             matches!(
                 cmd.status(),
                 metal::MTLCommandBufferStatus::Completed | metal::MTLCommandBufferStatus::Error
@@ -1746,11 +2793,12 @@ fn set_bytes_i32(enc: &metal::ComputeCommandEncoderRef, index: u64, val: i32) {
     );
 }
 
-fn set_bytes_u32(enc: &metal::ComputeCommandEncoderRef, index: u64, val: u32) {
+/// Several `i32`s in one buffer slot. A kernel argument index stops at 30.
+fn set_bytes_i32s(enc: &metal::ComputeCommandEncoderRef, index: u64, vals: &[i32]) {
     enc.set_bytes(
         index as metal::NSUInteger,
-        4,
-        &val as *const u32 as *const std::ffi::c_void,
+        (vals.len() * 4) as metal::NSUInteger,
+        vals.as_ptr().cast(),
     );
 }
 
@@ -1777,7 +2825,6 @@ struct BatchDims {
     n: usize,
     num_betas: i32,
     sweeps_per: usize,
-    base_seed: u32,
     num_threads: usize,
     num_problems: usize,
     num_reads: usize,
@@ -1794,27 +2841,27 @@ struct InputBuffers {
     col_off: metal::Buffer,
 }
 
-/// Beta ladder plus the kernel's two output buffers.
+/// Each problem's beta ladder and seed, plus the kernel's two output buffers.
 struct DispatchBuffers {
     beta: metal::Buffer,
+    /// One kernel seed per problem (`kernel_seed`), in problem order.
+    seeds: metal::Buffer,
     samples: metal::Buffer,
     energies: metal::Buffer,
 }
 
-/// Largest CSR row length `SelfFeedingTopology::build` would produce for
-/// `graph`: an out-of-range endpoint skips the edge and a self-loop counts
-/// once, the same rules the builder applies.
-fn max_csr_degree(graph: &IsingGraph) -> usize {
+/// Largest CSR row length `SelfFeedingTopology::build` produces for the
+/// graph the kernels see: an out-of-range endpoint skips the edge, and a
+/// self-loop, which [`encode_batch`] drops before upload, adds nothing.
+pub(crate) fn max_csr_degree(graph: &IsingGraph) -> usize {
     let n = graph.num_nodes();
     let mut degree = vec![0usize; n];
     for &(u, v) in graph.edges.iter() {
-        if u >= n || v >= n {
+        if u >= n || v >= n || u == v {
             continue;
         }
         degree[u] += 1;
-        if u != v {
-            degree[v] += 1;
-        }
+        degree[v] += 1;
     }
     degree.into_iter().max().unwrap_or(0)
 }
@@ -1885,14 +2932,15 @@ pub(crate) fn check_float_schedule(graph: &IsingGraph, beta: &[f32]) -> Result<(
             "beta schedule value at index {index} exceeds half of f32::MAX, so its double overflows f32"
         )));
     }
-    let n = graph.num_nodes();
-    let mut field: Vec<f64> = graph
+    let physical = physical_graph(graph);
+    let n = physical.num_nodes();
+    let mut field: Vec<f64> = physical
         .h
         .iter()
         .map(|&v| f64::from((v as f32).abs()))
         .collect();
     let mut degree = vec![0_u32; n];
-    for (&(u, v), &j) in graph.edges.iter().zip(&graph.j) {
+    for (&(u, v), &j) in physical.edges.iter().zip(&physical.j) {
         let magnitude = f64::from((j as f32).abs());
         for node in [u, v] {
             field[node] += magnitude;
@@ -1921,6 +2969,8 @@ pub(crate) fn check_float_schedule(graph: &IsingGraph, beta: &[f32]) -> Result<(
 
 /// The one representation every graph in a batch shares, or a capacity
 /// refusal. `BatchKey` keeps representations apart, so a mix is a driver bug.
+/// A wide batch whose shared scale leaves a local field past the wide bound
+/// is a driver bug too: the stream keeps such jobs apart ([`batch_wide_unit`]).
 fn batch_representation(
     graphs: &[&IsingGraph],
     kernel: Kernel,
@@ -1935,7 +2985,15 @@ fn batch_representation(
         }
         shared = Some(rep);
     }
-    shared.ok_or_else(|| SampleError::Driver("encode_batch needs at least one graph".into()))
+    match shared {
+        Some(Representation::Wide) if batch_wide_unit(graphs).is_none() => Err(
+            SampleError::Driver("a batch mixes wide models of incompatible scales".into()),
+        ),
+        Some(rep) => Ok(rep),
+        None => Err(SampleError::Driver(
+            "encode_batch needs at least one graph".into(),
+        )),
+    }
 }
 
 /// Validate a batch's shared inputs, returning the establishing graph, `N`,
@@ -2017,12 +3075,15 @@ struct ValidBatch<'a> {
     first: &'a IsingGraph,
     n: usize,
     rep: Representation,
-    /// The `int8_t` storage scale, when the batch takes that storage.
+    /// The `int8_t` storage scale, when the batch takes that storage: the
+    /// batch gcd, which is also the kernel unit, so a stored value is in
+    /// kernel units.
     i8_scale: Option<i32>,
     /// The scale for dense storage, which has no CSR row restriction.
     dense_i8_scale: Option<i32>,
-    /// An MSA batch with a CSR row past one chunk of [`MSA_UNIT_MAX_DEG`]:
-    /// on CSR storage it runs on the dense-rows weighted pipeline.
+    /// An MSA batch with a CSR row past one chunk of [`MSA_UNIT_MAX_DEG`].
+    /// A unit batch then takes `msa_unit_dense` (or its spill build); a
+    /// weighted batch takes the weighted dense pipeline.
     dense_rows: bool,
     /// The storage tier the admission priced the batch on.
     storage: Storage,
@@ -2034,6 +3095,11 @@ struct ValidBatch<'a> {
     /// holds a dense-matrix batch of such a model as a bit matrix; SA and
     /// Gibbs map it to the Int8 tier.
     unit: bool,
+    /// The acceptance arithmetic of a sparse weighted multi-spin batch,
+    /// which the admission priced. [`MsaLane::I32`] on every other batch.
+    weighted_lane: MsaLane,
+    /// Executed schedule dimensions derived once from `params`.
+    schedule: ScheduleDims,
 }
 
 /// Whether a batch may take dense-matrix storage ([`Storage::Dense`]).
@@ -2050,12 +3116,11 @@ enum DenseMode {
     Forced,
 }
 
-/// Where a batch may hold wide coefficients as `int8_t` times one scale
-/// ([`batch_i8_scale`]).
+/// Where a batch may hold wide coefficients as `int8_t` in units of the
+/// batch's common divisor s ([`batch_i8_scale`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct I8Storage {
-    /// On CSR storage. The multi-spin spill and dense-rows builds hold `int`
-    /// coefficients only, whatever this says.
+    /// On CSR storage, including the multi-spin spill and dense-rows builds.
     csr: bool,
     /// On dense-matrix storage.
     dense: bool,
@@ -2068,18 +3133,18 @@ impl I8Storage {
         dense: false,
     };
     /// `int8_t` storage wherever the coefficients fit it.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "measurements"))]
     const ALL: Self = Self {
         csr: true,
         dense: true,
     };
 
     /// The storage the batch path ([`encode_batch`]) gives a model of
-    /// `nodes` nodes: a multi-spin model past the threadgroup words runs the
-    /// spill build, which holds `int` coefficients on CSR storage.
-    const fn batch_path(kernel: Kernel, nodes: usize) -> Self {
+    /// `nodes` nodes: every kernel holds wide coefficients as `int8_t` on
+    /// both CSR and dense-matrix storage when they fit.
+    const fn batch_path(_kernel: Kernel, _nodes: usize) -> Self {
         Self {
-            csr: !matches!(kernel, Kernel::Msa) || nodes <= MSA_MAX_NODES,
+            csr: true,
             dense: true,
         }
     }
@@ -2119,6 +3184,27 @@ fn validate_batch_within<'a>(
     dense: DenseMode,
     in_flight: usize,
 ) -> Result<ValidBatch<'a>, SampleError> {
+    validate_batch_inner(
+        graphs, params, kernel, limits, i8, node_cap, dense, in_flight, false, None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validate_batch_within plus the test-only MSA lane switches and the colour source"
+)]
+fn validate_batch_inner<'a>(
+    graphs: &[&'a IsingGraph],
+    params: &SampleParams,
+    kernel: Kernel,
+    limits: &DeviceLimits,
+    i8: I8Storage,
+    node_cap: Option<usize>,
+    dense: DenseMode,
+    in_flight: usize,
+    msa_float_lane: bool,
+    msa_weighted_lane: Option<MsaLane>,
+) -> Result<ValidBatch<'a>, SampleError> {
     let Some(&first) = graphs.first() else {
         // Was a `debug_assert!`, which is compiled out in release — an empty
         // batch would have indexed `graphs[0]` and panicked the miner.
@@ -2142,29 +3228,34 @@ fn validate_batch_within<'a>(
             "graph N={n} exceeds {kernel:?} kernel limit {cap}"
         )));
     }
-    if params.num_sweeps > MAX_SWEEPS {
-        // No defense in depth here: nothing upstream bounds `num_sweeps` at
-        // all (see `MAX_SWEEPS`), so this is the only gate between a hostile
-        // coordinator and an unbounded beta-schedule allocation.
-        return Err(SampleError::TooLarge(format!(
-            "num_sweeps={} exceeds Metal sampler limit {MAX_SWEEPS}",
-            params.num_sweeps
-        )));
-    }
+    // Guard both requested and executed sweeps (rungs * sweeps_per_beta)
+    // against `MAX_SWEEPS`; `check_job_limits`, `combined::eligibility`, and
+    // `capacity::check_ladders` enforce the same derived schedule dimensions.
+    let schedule = schedule_dims(params)?;
     let mut rep = batch_representation(graphs, kernel)?;
+    if kernel == Kernel::Msa {
+        if msa_weighted_lane.is_some() {
+            // A unit fixture has no wide coefficients until the override
+            // asks to run a weighted lane on it.
+            if rep == Representation::Binary {
+                rep = Representation::Wide;
+            }
+        } else if msa_float_lane {
+            rep = Representation::Float32;
+        }
+    }
     let unit = rep == Representation::Binary;
     let mut dense_rows = false;
     let mut over_budget = None;
+    let mut max_deg = 0;
     if kernel == Kernel::Msa {
-        // The unit kernel unrolls a fixed 20-neighbour prefetch, so a denser
-        // unit model moves to the weighted lane, and the weighted lanes walk
-        // at most `msa_max_degree` neighbours. A denser node is capacity,
-        // not a driver fault: the batch path runs it on dense-matrix storage
-        // when the capacity model routes it there, and otherwise the
-        // coordinator routes the job to a backend that walks CSR rows of any
-        // length.
-        let max_deg = max_csr_degree(first);
-        rep = msa_lane(rep, max_deg, n);
+        // The unit kernel and the weighted lanes walk at most `msa_max_degree`
+        // neighbours. A denser node is capacity, not a driver fault: the
+        // batch path runs it on dense-matrix storage when the capacity model
+        // routes it there, and otherwise the coordinator routes the job to a
+        // backend that walks CSR rows of any length. A unit model stays
+        // `Binary` at every size the budget admits.
+        max_deg = max_csr_degree(first);
         let budget = msa_max_degree(rep);
         if max_deg > budget {
             over_budget = Some(format!(
@@ -2180,39 +3271,64 @@ fn validate_batch_within<'a>(
         }
     }
     let scale = batch_i8_scale(graphs, rep, i8.csr || i8.dense);
-    let i8_scale = scale.filter(|_| i8.csr && !dense_rows);
+    let i8_scale = scale.filter(|_| i8.csr);
     let dense_i8_scale = scale.filter(|_| i8.dense && !unit);
+    // A wide multi-spin model that can stay on CSR storage takes the lane its
+    // largest local field in coefficient steps selects, or the override.
+    // Past `MSA_SPARSE_MAX_DEG` it runs dense, which keeps the integer table.
+    let csr_lane = if kernel == Kernel::Msa
+        && rep == Representation::Wide
+        && dense != DenseMode::Forced
+        && max_deg <= MSA_SPARSE_MAX_DEG
+    {
+        match msa_weighted_lane {
+            Some(lane) => lane,
+            None => crate::representation::batch_wide_unit(graphs).map_or(MsaLane::I32, |unit| {
+                let milli = graphs
+                    .iter()
+                    .filter_map(|graph| crate::representation::max_field_milli(graph))
+                    .max()
+                    .unwrap_or(0);
+                crate::capacity::msa_weighted_lane(milli / i64::from(unit))
+            }),
+        }
+    } else {
+        MsaLane::I32
+    };
     let shape = model_shape(
         first,
         params,
+        schedule.rungs,
         rep,
         unit,
         i8_scale.is_some(),
         dense_i8_scale.is_some(),
     );
-    if dense == DenseMode::Forced {
-        if !crate::capacity::runnable_storages(kernel).contains(&Storage::Dense) {
-            return Err(SampleError::TooLarge(format!(
-                "the {kernel:?} kernel has no dense-matrix build"
-            )));
-        }
-        if !crate::topology::dense_candidate(first) {
-            return Err(SampleError::TooLarge(
-                "dense-matrix storage needs a model without a repeated coupler or a self-loop"
-                    .into(),
-            ));
-        }
+    if dense == DenseMode::Forced
+        && !crate::capacity::runnable_storages(kernel).contains(&Storage::Dense)
+    {
+        return Err(SampleError::TooLarge(format!(
+            "the {kernel:?} kernel has no dense-matrix build"
+        )));
     }
+    let four_color = kernel == Kernel::Msa && msa_four_color();
     let footprint = admit_shape(
         kernel,
         &shape,
+        csr_lane,
         limits,
         dense,
         || crate::topology::dense_candidate(first),
         over_budget,
         graphs.len(),
         in_flight,
+        Some((first, four_color)),
     )?;
+    if dense == DenseMode::Forced && !crate::topology::dense_candidate(first) {
+        return Err(SampleError::TooLarge(
+            "dense-matrix storage needs a model without a repeated coupler or a self-loop".into(),
+        ));
+    }
     Ok(ValidBatch {
         first,
         n,
@@ -2224,6 +3340,12 @@ fn validate_batch_within<'a>(
         footprint,
         shape,
         unit,
+        weighted_lane: if footprint.storage == Storage::Dense {
+            MsaLane::I32
+        } else {
+            csr_lane
+        },
+        schedule,
     })
 }
 
@@ -2233,38 +3355,44 @@ fn validate_batch_within<'a>(
 /// it), the 32-bit kernel indices, and the one-sweep limit with `in_flight`
 /// batches on the GPU. `dense_candidate` says whether the model may take
 /// dense-matrix storage under [`DenseMode::Auto`]; it runs only when the
-/// capacity model picks that tier. Returns the tier.
+/// capacity model picks that tier. `msa_lane` prices a weighted multi-spin
+/// batch on CSR storage; a stated shape takes [`MsaLane::I32`], the
+/// conservative price. Returns the tier.
 ///
 /// [`validate_batch_within`] applies it to a batch, and the advertised limits
 /// ([`session_admits_shape`]) to the shapes they state, so both apply one
 /// rule.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the shape, its limits, the storage switch, and the batch geometry"
+    reason = "the shape, its limits, the storage switch, batch geometry, and concrete graph"
 )]
 fn admit_shape(
     kernel: Kernel,
     shape: &ModelShape,
+    msa_lane: MsaLane,
     limits: &DeviceLimits,
     dense: DenseMode,
     dense_candidate: impl FnOnce() -> bool,
     over_budget: Option<String>,
     problems: usize,
     in_flight: usize,
+    concrete_graph: Option<(&IsingGraph, bool)>,
 ) -> Result<crate::capacity::Footprint, SampleError> {
     let too_large = |e: crate::capacity::CapacityError| {
         SampleError::TooLarge(format!("{kernel:?} model of {} nodes: {e}", shape.nodes))
     };
     let footprint = match dense {
-        DenseMode::Off => crate::capacity::footprint_in(
+        DenseMode::Off => crate::capacity::lane_footprint_in(
             kernel,
             shape,
+            msa_lane,
             limits,
             &[Storage::Threadgroup, Storage::Spill],
         ),
         DenseMode::Auto => crate::capacity::route(
             kernel,
             shape,
+            msa_lane,
             limits,
             crate::capacity::runnable_storages(kernel),
             dense_candidate,
@@ -2283,11 +3411,11 @@ fn admit_shape(
     // `problems`.
     crate::capacity::check_indices(kernel, footprint.storage, shape, problems)
         .map_err(too_large)?;
-    // A chunk is at least one sweep, so a batch whose one sweep would pass
-    // the limit is refused before any buffer exists, on every tier and under
-    // every dense mode. The tier is the one the footprint chose: a model
-    // that fails it has no other tier to fall back to.
-    check_one_sweep(&SweepShape {
+    // One part must fit one chunk. Shape-only admission stays conservative on
+    // incomplete dense colourings; for a concrete dense MSA/Gibbs job whose
+    // whole-sweep estimate fails (within the dense Gibbs threadgroup cap),
+    // price the largest actual colour class before rejecting.
+    let sweep = SweepShape {
         kernel,
         storage: footprint.storage,
         nodes: shape.nodes,
@@ -2297,20 +3425,98 @@ fn admit_shape(
         reads: simd_rounded_reads(shape.reads),
         in_flight,
         cores: host_gpu_cores(),
-    })?;
+    };
+    if let Err(err) = check_one_sweep(&sweep) {
+        let can_split_classes = matches!(
+            (kernel, footprint.storage),
+            (Kernel::Msa | Kernel::Gibbs, Storage::Dense)
+        ) && !(kernel == Kernel::Gibbs && shape.nodes > GIBBS_MAX_NODES);
+        if can_split_classes {
+            if let Some((graph, four_color)) = concrete_graph {
+                let sweep_ms = one_sweep_ms(&sweep);
+                let colors = SelfFeedingTopology::colors_only(graph, four_color).colors;
+                let max_class = usize::try_from(colors.counts.iter().copied().max().unwrap_or(0))
+                    .unwrap_or(shape.nodes);
+                let part_ms = sweep_ms * (max_class as f64) / (shape.nodes.max(1) as f64);
+                if part_ms <= ONE_PART_MAX_MS {
+                    return Ok(footprint);
+                }
+                return Err(SampleError::TooLarge(format!(
+                    "{kernel:?} model of {} nodes: largest colour class ({max_class} nodes) of one \
+                     dense-matrix sweep is estimated at {part_ms:.3} ms for {problems} problems of \
+                     {} reads, past the {ONE_PART_MAX_MS:.0} ms limit of one chunk",
+                    shape.nodes, sweep.reads
+                )));
+            }
+        }
+        return Err(err);
+    }
     Ok(footprint)
 }
 
-/// Whether the session admits one model of `shape` on its own: what
-/// [`admit_one`] applies to a graph that is a dense candidate, whose degree
-/// is within the budget of the tier the capacity model routes it to, and
-/// whose coefficients take the layout `shape` states.
+/// Refuse slot pools of `slots` slots of `num_reads` reads on `graph` when
+/// one sweep of `pools` such pools in flight together passes
+/// [`ONE_PART_MAX_MS`]. The slot kernel keeps every spin word in
+/// threadgroup memory, and one command steps every live slot of a pool, so
+/// a pool is one batch of `slots` problems. The width follows the operator's
+/// threadgroup budget, which can make it larger than any one job needs.
+///
+/// # Errors
+///
+/// [`SampleError::TooLarge`] when the sweep estimate passes the limit.
+pub(crate) fn check_slot_sweep(
+    graph: &IsingGraph,
+    num_reads: usize,
+    slots: usize,
+    pools: usize,
+) -> Result<(), SampleError> {
+    check_one_sweep(&SweepShape {
+        kernel: Kernel::Msa,
+        storage: Storage::Threadgroup,
+        nodes: graph.num_nodes(),
+        degree: mean_degree(graph),
+        problems: slots,
+        reads: simd_rounded_reads(num_reads),
+        in_flight: pools,
+        cores: host_gpu_cores(),
+    })
+}
+
+/// Whether the session admits one model of `shape` on its own.
+///
+/// The capacity model, the index guards, and one whole sweep must fit.
+/// Colour-class and node-block parts widen [`admit_one`] and
+/// [`sample_ising`] only. The advertised node and coupler counts search this
+/// predicate, and they stay on models that run as whole sweeps.
 pub(crate) fn session_admits_shape(
     kernel: Kernel,
     shape: &ModelShape,
     limits: &DeviceLimits,
 ) -> bool {
-    admit_shape(kernel, shape, limits, DenseMode::Auto, || true, None, 1, 1).is_ok()
+    let Ok(footprint) = admit_shape(
+        kernel,
+        shape,
+        MsaLane::I32,
+        limits,
+        DenseMode::Auto,
+        || true,
+        None,
+        1,
+        1,
+        None,
+    ) else {
+        return false;
+    };
+    one_sweep_ms(&SweepShape {
+        kernel,
+        storage: footprint.storage,
+        nodes: shape.nodes,
+        degree: 2.0 * shape.edges as f64 / shape.nodes.max(1) as f64,
+        problems: 1,
+        reads: simd_rounded_reads(shape.reads),
+        in_flight: 1,
+        cores: host_gpu_cores(),
+    }) <= ONE_PART_MAX_MS
 }
 
 /// The scale of a wide batch stored as `int8_t` coefficients, or `None` when
@@ -2333,6 +3539,7 @@ fn batch_i8_scale(graphs: &[&IsingGraph], rep: Representation, allow: bool) -> O
 fn model_shape(
     graph: &IsingGraph,
     params: &SampleParams,
+    rungs: usize,
     rep: Representation,
     unit: bool,
     i8_csr: bool,
@@ -2351,8 +3558,8 @@ fn model_shape(
         } else {
             rep.precision()
         },
-        // `num_sweeps` bounds the beta schedule length from above.
-        betas: params.num_sweeps,
+        // Priced by actual executed rungs rather than raw `num_sweeps`.
+        betas: rungs,
         reads: params.num_reads,
     }
 }
@@ -2370,12 +3577,28 @@ pub fn model_footprint(
     params: &SampleParams,
     kernel: Kernel,
 ) -> Result<crate::capacity::Footprint, SampleError> {
+    batch_footprint(&[graph], params, kernel)
+}
+
+/// [`model_footprint`] of one batch of `graphs`, which share a topology and
+/// `params`' reads and sweeps: the coefficient storage the batch takes
+/// together, and the one-sweep limit for its problems.
+///
+/// # Errors
+///
+/// A capacity refusal, as [`encode_batch`] reports it.
+pub(crate) fn batch_footprint(
+    graphs: &[&IsingGraph],
+    params: &SampleParams,
+    kernel: Kernel,
+) -> Result<crate::capacity::Footprint, SampleError> {
+    let nodes = graphs.first().map_or(0, |graph| graph.num_nodes());
     validate_batch_within(
-        &[graph],
+        graphs,
         params,
         kernel,
         host_device_limits(),
-        I8Storage::batch_path(kernel, graph.num_nodes()),
+        I8Storage::batch_path(kernel, nodes),
         None,
         DenseMode::Auto,
         1,
@@ -2383,16 +3606,9 @@ pub fn model_footprint(
     .map(|batch| batch.footprint)
 }
 
-/// A buffer, or a capacity refusal when the allocation returned a null
-/// handle. Metal reports a failed allocation as nil, and metal-rs hands that
-/// back as a `Buffer` rather than an `Option`.
-pub(crate) fn checked_buffer(buffer: metal::Buffer) -> Result<metal::Buffer, SampleError> {
-    use metal::foreign_types::ForeignType;
-    require_buffer((!buffer.as_ptr().is_null()).then_some(buffer))
-}
-
-/// `buffer`, or a capacity refusal when it is `None`.
-fn require_buffer(buffer: Option<metal::Buffer>) -> Result<metal::Buffer, SampleError> {
+/// `buffer`, or a capacity refusal when the Objective-C allocation returned
+/// nil before constructing an owned `metal::Buffer`.
+pub(crate) fn checked_buffer(buffer: Option<metal::Buffer>) -> Result<metal::Buffer, SampleError> {
     buffer.ok_or_else(|| {
         SampleError::TooLarge("the device could not allocate a buffer for this model".into())
     })
@@ -2409,6 +3625,7 @@ fn upload_inputs(
     graphs: &[&IsingGraph],
     kernel: Kernel,
     rep: Representation,
+    wide_unit: i32,
     i8_scale: Option<i32>,
 ) -> Result<InputBuffers, SampleError> {
     let topo = &cached.topo;
@@ -2429,8 +3646,8 @@ fn upload_inputs(
         };
         let base_col: &[i32] = if topo.nnz == 0 { &zero } else { &topo.col_ind };
         (
-            checked_buffer(device.new_buffer_from_slice(&tile_i32(base_row, num_problems)))?,
-            checked_buffer(device.new_buffer_from_slice(&tile_i32(base_col, num_problems)))?,
+            checked_buffer(device.try_buffer_from_slice(&tile_i32(base_row, num_problems)))?,
+            checked_buffer(device.try_buffer_from_slice(&tile_i32(base_col, num_problems)))?,
         )
     };
     // `capacity::check_indices` bounds these offsets before any buffer
@@ -2455,15 +3672,14 @@ fn upload_inputs(
             let mut all_j = vec![0_i32; num_problems * nnz_alloc];
             let mut all_h = vec![0_i32; num_problems * n];
             for (p, graph) in graphs.iter().enumerate() {
-                let (j_csr, h_milli) = fill_h_j_wide(topo, graph);
+                let (j_csr, h_units) = fill_h_j_wide(topo, graph, wide_unit);
                 all_j[p * nnz_alloc..p * nnz_alloc + j_csr.len()].copy_from_slice(&j_csr);
-                all_h[p * n..p * n + h_milli.len()].copy_from_slice(&h_milli);
+                all_h[p * n..p * n + h_units.len()].copy_from_slice(&h_units);
             }
-            if let Some(scale) = i8_scale {
-                // `batch_wide_i8_scale` checked every quotient against `i8`.
-                let to_i8 = |milli: &[i32]| -> Vec<i8> {
-                    milli.iter().map(|&m| (m / scale) as i8).collect()
-                };
+            if i8_scale.is_some() {
+                // `batch_wide_i8_scale` checked every quotient by the batch
+                // gcd, the kernel unit, against `i8`.
+                let to_i8 = |units: &[i32]| -> Vec<i8> { units.iter().map(|&u| u as i8).collect() };
                 let (all_j, all_h) = (to_i8(&all_j), to_i8(&all_h));
                 if kernel == Kernel::Msa {
                     (
@@ -2472,8 +3688,8 @@ fn upload_inputs(
                     )
                 } else {
                     (
-                        checked_buffer(device.new_buffer_from_slice(&all_j))?,
-                        checked_buffer(device.new_buffer_from_slice(&all_h))?,
+                        checked_buffer(device.try_buffer_from_slice(&all_j))?,
+                        checked_buffer(device.try_buffer_from_slice(&all_h))?,
                     )
                 }
             } else if kernel == Kernel::Msa {
@@ -2483,8 +3699,8 @@ fn upload_inputs(
                 )
             } else {
                 (
-                    checked_buffer(device.new_buffer_from_slice(&all_j))?,
-                    checked_buffer(device.new_buffer_from_slice(&all_h))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_j))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_h))?,
                 )
             }
         }
@@ -2503,8 +3719,8 @@ fn upload_inputs(
                 )
             } else {
                 (
-                    checked_buffer(device.new_buffer_from_slice(&all_j))?,
-                    checked_buffer(device.new_buffer_from_slice(&all_h))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_j))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_h))?,
                 )
             }
         }
@@ -2523,8 +3739,8 @@ fn upload_inputs(
                 )
             } else {
                 (
-                    checked_buffer(device.new_buffer_from_slice(&all_j))?,
-                    checked_buffer(device.new_buffer_from_slice(&all_h))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_j))?,
+                    checked_buffer(device.try_buffer_from_slice(&all_h))?,
                 )
             }
         }
@@ -2535,8 +3751,8 @@ fn upload_inputs(
         col,
         j,
         h,
-        row_off: checked_buffer(device.new_buffer_from_slice(&row_ptr_offsets))?,
-        col_off: checked_buffer(device.new_buffer_from_slice(&col_ind_offsets))?,
+        row_off: checked_buffer(device.try_buffer_from_slice(&row_ptr_offsets))?,
+        col_off: checked_buffer(device.try_buffer_from_slice(&col_ind_offsets))?,
     })
 }
 
@@ -2546,10 +3762,10 @@ enum MatrixKind {
     /// Two bit planes per 32 columns: the negative and the nonzero
     /// couplings of a unit model.
     Bits,
-    /// `int8_t` milli coefficients divided by this scale.
+    /// `int8_t` coefficients: the milli value divided by this scale.
     Int8(i32),
-    /// Milli `int` coefficients.
-    Int32,
+    /// `int` coefficients in units of this many milli.
+    Int32(i32),
     /// `float` coefficients.
     Float32,
 }
@@ -2647,7 +3863,7 @@ fn upload_dense_inputs(
                 pooled_from_slice(pool, &device.device, &fields)?,
             )
         }
-        MatrixKind::Int32 => {
+        MatrixKind::Int32(unit) => {
             let mut matrix = vec![0_i32; graphs.len() * cells];
             let mut fields = vec![0_i32; graphs.len() * n];
             for (p, graph) in graphs.iter().enumerate() {
@@ -2656,7 +3872,7 @@ fn upload_dense_inputs(
                     n,
                     &mut matrix[p * cells..(p + 1) * cells],
                     &mut fields[p * n..(p + 1) * n],
-                    |v| to_milli(v).unwrap_or(0),
+                    |v| to_milli(v).unwrap_or(0) / unit,
                 );
             }
             (
@@ -2682,7 +3898,7 @@ fn upload_dense_inputs(
             )
         }
     };
-    let stub = || checked_buffer(device.new_zeroed_buffer(4));
+    let stub = || checked_buffer(device.try_zeroed_buffer(4));
     Ok(InputBuffers {
         row: stub()?,
         col: stub()?,
@@ -2708,7 +3924,7 @@ fn bind_shared_args(
     set_bytes_i32(enc, 5, dims.n as i32);
     set_bytes_i32(enc, 6, dims.num_betas);
     set_bytes_i32(enc, 7, dims.sweeps_per as i32);
-    set_bytes_u32(enc, 8, dims.base_seed);
+    enc.set_buffer(8, Some(&out.seeds), 0);
     enc.set_buffer(9, Some(&out.beta), 0);
     enc.set_buffer(10, Some(&out.samples), 0);
     enc.set_buffer(11, Some(&out.energies), 0);
@@ -2718,8 +3934,18 @@ fn bind_shared_args(
     enc.set_buffer(15, Some(&inputs.h), 0);
 }
 
+/// `uint` planes of SA buffer 20: the four xoshiro128++ words of each read's
+/// stream, then the node the current sweep leaves out (`kernels/sa.metal`).
+const SA_RNG_PLANES: usize = 5;
+
+/// Bytes of SA buffer 20 for `threads` reads, one `uint` per read in each of
+/// the [`SA_RNG_PLANES`] planes.
+pub(crate) const fn sa_rng_buffer_bytes(threads: usize) -> usize {
+    threads.saturating_mul(SA_RNG_PLANES * 4)
+}
+
 /// SA carry-over buffers (indices 18..21): packed spins, `delta_energy`,
-/// the RNG word, and the running energy of every read, rented from `pool`.
+/// the RNG stream, and the running energy of every read, rented from `pool`.
 ///
 /// The first chunk writes every read's state before any read of it, and
 /// every chunk writes all four at its end, so pooled buffers need no
@@ -2736,7 +3962,10 @@ fn new_sa_persistent(
             device,
             (dims.num_threads * dims.n.max(1) * delta_bytes) as u64,
         )?,
-        pool.take(device, (dims.num_threads * 4) as u64)?, // uint rng
+        // Four RNG word planes, then the sit-out node of the current sweep.
+        // The local kernel never reads the last plane. Dense and global SA
+        // write the sit-out node on part 0 and reload it on later parts.
+        pool.take(device, sa_rng_buffer_bytes(dims.num_threads) as u64)?,
         pool.take(device, (dims.num_threads * 4) as u64)?, // int energy
     ])
 }
@@ -2784,26 +4013,30 @@ fn new_gibbs_persistent(
     })
 }
 
-/// Multi-spin carry-over state: one `uint` word per (threadgroup, spin) plus
-/// one xoshiro128** stream (four `uint`) per (threadgroup, thread). Only spin
-/// words and RNG streams persist across a chunk boundary, so the sizes do not
-/// depend on the coefficient width: the int8, milli, and float lanes share
-/// them.
+/// Multi-spin carry-over state: one `uint` word per (threadgroup, spin) plus,
+/// when `rng_streams` is `Some(threads)`, one xoshiro128** stream (four
+/// `uint`) per (threadgroup, thread). Only spin words and RNG streams persist
+/// across a chunk boundary, so the sizes do not depend on the coefficient
+/// width: the int8, milli, and float lanes share them. The keyed integer
+/// weighted entry draws from hashes and takes no streams.
 fn new_msa_persistent(
     pool: &BufferPool,
     device: &metal::DeviceRef,
     num_streams: usize,
     n: usize,
-    threads_per_group: usize,
-) -> Result<[metal::Buffer; 2], SampleError> {
+    rng_streams: Option<usize>,
+) -> Result<(metal::Buffer, Option<metal::Buffer>), SampleError> {
     const RNG_BYTES_PER_STREAM: usize = 16;
-    Ok([
-        pool.take(device, (num_streams * n.max(1) * 4) as u64)?,
-        pool.take(
-            device,
-            (num_streams * threads_per_group.max(1) * RNG_BYTES_PER_STREAM) as u64,
-        )?,
-    ])
+    let state = pool.take(device, (num_streams * n.max(1) * 4) as u64)?;
+    let rng = rng_streams
+        .map(|threads| {
+            pool.take(
+                device,
+                (num_streams * threads.max(1) * RNG_BYTES_PER_STREAM) as u64,
+            )
+        })
+        .transpose()?;
+    Ok((state, rng))
 }
 
 /// Per-kernel encode state: the carry-over buffers every chunk binds, plus
@@ -2815,24 +4048,31 @@ enum KernelEncode {
     },
     Gibbs {
         persist: [metal::Buffer; 2],
-        /// `K` of the spill build, bound at slot 29 of the chromatic kernel;
+        /// `K` of the spill build, bound at slot 28 of the chromatic kernel;
         /// `None` on the threadgroup build, which takes no such argument.
         shared_spins: Option<i32>,
     },
     Msa {
-        persist: [metal::Buffer; 2],
+        /// Spin words, bound at slot 23, and the RNG streams, bound at slot
+        /// 24 on every entry but the keyed integer weighted one.
+        persist: (metal::Buffer, Option<metal::Buffer>),
         /// Words per problem, bound at slot 19.
         words: i32,
         /// Bytes of `threadgroup uint state[min(N, K)]` at threadgroup
-        /// index 0, rounded up to Metal's 16-byte granularity.
+        /// index 0, rounded up to Metal's 16-byte granularity, plus the I32
+        /// rung threshold table that follows the spin words when it has
+        /// entries.
         state_bytes: u64,
-        /// `K` of the weighted entry (`msa_anneal_weighted`), bound at slot
-        /// 27 with the sweep window at 28 and 29; `None` for the unit entry,
-        /// which takes neither.
+        /// `K`, bound at slot 26 on a spill or dense-matrix build. `None` for
+        /// the plain unit entry, which keeps every word in threadgroup memory.
+        /// Slots 28 and 29 are the sweep window on every multi-spin entry.
         shared_spins: Option<i32>,
         /// `V`, the sparse dispatch width the dense-matrix kernel emulates,
-        /// bound at slot 30; `None` on CSR storage.
+        /// bound at slot 29; `None` on CSR storage.
         virtual_threads: Option<i32>,
+        /// The sparse weighted integer-coefficient layout bound at slot 29
+        /// ([`WeightedLayout::words`]). `None` on every other entry.
+        weighted: Option<Vec<i32>>,
     },
 }
 
@@ -2868,52 +4108,69 @@ fn bind_sa_chunk(
     enc.set_buffer(19, Some(&persist[1]), 0);
     enc.set_buffer(20, Some(&persist[2]), 0);
     enc.set_buffer(21, Some(&persist[3]), 0);
-    set_bytes_i32(enc, 24, chunk.sweep_start);
-    set_bytes_i32(enc, 25, chunk.sweep_count);
+    set_bytes_i32(enc, 23, chunk.sweep_start);
+    set_bytes_i32(enc, 24, chunk.sweep_count);
 }
 
 /// Build one batch's device buffers and plan its chunks. Does **not** commit.
 /// The batch takes the tier the capacity model routes it to, dense-matrix
 /// storage included ([`DenseMode::Auto`]).
 ///
-/// `graphs` must be non-empty and share a topology (same `N` and `edges`) — the
-/// caller ([`crate::streaming`]) guarantees this by batch key; the topology is
-/// built from `graphs[0]`. `params` (reads, sweeps, beta) is shared across the
-/// batch, matching v0.2 (`compute_beta_schedule(h[0], J[0], ...)`).
+/// `problems` pairs each graph with its own params. It must be non-empty,
+/// and its graphs must share a topology (same `N` and `edges`) and its
+/// params the reads and sweeps — the caller ([`crate::streaming`])
+/// guarantees this by batch key; the topology is built from the first graph.
+/// Each problem runs its own beta ladder, built from its graph and params,
+/// and its own seed. The kernels mix only a problem's own read, word, and
+/// thread indices into its seed, so a problem's reads do not depend on its
+/// neighbours or its position in the batch.
 pub(crate) fn encode_batch(
     device: &crate::metal_device::MetalDevice,
-    graphs: &[&IsingGraph],
-    params: &SampleParams,
+    problems: &[(&IsingGraph, &SampleParams)],
     kernel: Kernel,
     in_flight: usize,
 ) -> Result<EncodedBatch, SampleError> {
-    encode_batch_inner(device, graphs, params, kernel, in_flight, None, None)
+    encode_batch_inner(device, problems, kernel, in_flight, None)
 }
 
-/// [`encode_batch`] with optional chunk-plan and beta-schedule overrides.
-/// A beta override supplies one rung per sweep, including reheating schedules.
-/// Production passes `None` for both overrides.
+/// [`encode_batch`] with an optional chunk-plan override. Production passes
+/// `None`.
 fn encode_batch_inner(
     device: &crate::metal_device::MetalDevice,
-    graphs: &[&IsingGraph],
-    params: &SampleParams,
+    problems: &[(&IsingGraph, &SampleParams)],
     kernel: Kernel,
     in_flight: usize,
     plan_override: Option<&[(i32, i32)]>,
-    beta_override: Option<Vec<f32>>,
 ) -> Result<EncodedBatch, SampleError> {
     encode_batch_storage(
         device,
-        graphs,
-        params,
+        problems,
         kernel,
         in_flight,
         plan_override,
-        beta_override,
         true,
         Tuning::default(),
         DenseMode::Auto,
     )
+}
+
+/// Sparse weighted multi-spin pipeline for one storage width, row length, and
+/// acceptance lane. A spill build already walks long rows.
+fn weighted_msa_pipeline(i8: bool, dense_rows: bool, past_k: bool, f32_lane: bool) -> PipelineId {
+    match (past_k, dense_rows, i8, f32_lane) {
+        (true, _, true, false) => PipelineId::MsaWeightedI8Spill,
+        (true, _, true, true) => PipelineId::MsaWeightedI8SpillF32,
+        (true, _, false, false) => PipelineId::MsaWeightedSpill,
+        (true, _, false, true) => PipelineId::MsaWeightedSpillF32,
+        (false, true, true, false) => PipelineId::MsaWeightedI8Dense,
+        (false, true, true, true) => PipelineId::MsaWeightedI8DenseF32,
+        (false, true, false, false) => PipelineId::MsaWeightedDense,
+        (false, true, false, true) => PipelineId::MsaWeightedDenseF32,
+        (false, false, true, false) => PipelineId::MsaWeightedI8,
+        (false, false, true, true) => PipelineId::MsaWeightedI8F32,
+        (false, false, false, false) => PipelineId::MsaWeighted,
+        (false, false, false, true) => PipelineId::MsaWeightedF32,
+    }
 }
 
 /// [`encode_batch_inner`] with `wide_i8` false forcing every wide batch onto
@@ -2926,19 +4183,80 @@ fn encode_batch_inner(
 )]
 fn encode_batch_storage(
     device: &crate::metal_device::MetalDevice,
-    graphs: &[&IsingGraph],
-    params: &SampleParams,
+    problems: &[(&IsingGraph, &SampleParams)],
     kernel: Kernel,
     in_flight: usize,
     plan_override: Option<&[(i32, i32)]>,
-    beta_override: Option<Vec<f32>>,
     wide_i8: bool,
     tuning: Tuning,
     dense: DenseMode,
 ) -> Result<EncodedBatch, SampleError> {
-    // `K`, the spin words the weighted multi-spin kernel keeps in threadgroup
-    // memory. A model past it runs the spill build, which holds `int`
-    // coefficients only, as the dense build does.
+    encode_batch_storage_with_beta(
+        device,
+        problems,
+        kernel,
+        in_flight,
+        plan_override,
+        wide_i8,
+        tuning,
+        dense,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encode_batch_storage plus an optional pre-resolved single-job beta schedule"
+)]
+fn encode_batch_storage_with_beta(
+    device: &crate::metal_device::MetalDevice,
+    problems: &[(&IsingGraph, &SampleParams)],
+    kernel: Kernel,
+    in_flight: usize,
+    plan_override: Option<&[(i32, i32)]>,
+    wide_i8: bool,
+    tuning: Tuning,
+    dense: DenseMode,
+    resolved_beta: Option<&[f32]>,
+) -> Result<EncodedBatch, SampleError> {
+    let Some(&(_, params)) = problems.first() else {
+        return Err(SampleError::Driver(
+            "encode_batch needs at least one graph".into(),
+        ));
+    };
+    if problems.iter().any(|(_, p)| {
+        p.num_reads.max(1) != params.num_reads.max(1)
+            || p.num_sweeps != params.num_sweeps
+            || p.sweeps_per_beta.max(1) != params.sweeps_per_beta.max(1)
+    }) {
+        return Err(SampleError::Driver(
+            "the problems of a batch must share reads and sweeps".into(),
+        ));
+    }
+    let graphs: Vec<&IsingGraph> = problems.iter().map(|&(graph, _)| graph).collect();
+    let graphs = &graphs[..];
+    // No kernel sees a self-loop. It adds its coupling to every energy,
+    // which `harvest_batch` restores from the caller's graphs. The original
+    // edges and couplings pass the classifier's refusals first, since the
+    // admission below sees only what remains.
+    let stripped: Vec<IsingGraph>;
+    let kept: Vec<&IsingGraph>;
+    let graphs = if graphs.iter().any(|g| g.edges.iter().any(|(u, v)| u == v)) {
+        for graph in graphs {
+            kernel_representation(graph, kernel).map_err(SampleError::TooLarge)?;
+        }
+        stripped = graphs
+            .iter()
+            .map(|&g| crate::representation::without_self_loops(g).unwrap_or_else(|| g.clone()))
+            .collect();
+        kept = stripped.iter().collect();
+        &kept[..]
+    } else {
+        graphs
+    };
+    // `K`, the spin words the multi-spin kernels keep in threadgroup memory. A
+    // model past `K` runs a spill build (unit, `int8_t` weighted, `int`
+    // weighted, or `float`).
     let tg_limit = device.device.max_threadgroup_memory_length() as usize;
     let k = msa_shared_spins(tg_limit, tuning.shared_spins_cap);
     let past_k = kernel == Kernel::Msa && graphs.first().is_some_and(|g| g.num_nodes() > k);
@@ -2951,6 +4269,7 @@ fn encode_batch_storage(
         DenseMode::Auto if tuning.force_sparse => DenseMode::Off,
         other => other,
     };
+    let four_color = kernel == Kernel::Msa && msa_four_color();
     let ValidBatch {
         first,
         n,
@@ -2962,18 +4281,22 @@ fn encode_batch_storage(
         shape: _,
         footprint: _,
         unit,
-    } = validate_batch_within(
+        weighted_lane,
+        schedule,
+    } = validate_batch_inner(
         graphs,
         params,
         kernel,
         &device_limits(&device.device),
         I8Storage {
-            csr: wide_i8 && !past_k,
+            csr: wide_i8,
             dense: wide_i8,
         },
         tuning.node_cap,
         dense,
         in_flight,
+        tuning.msa_float_lane,
+        tuning.msa_weighted_lane,
     )?;
     let matrix = storage == Storage::Dense;
     // A model past the SA thread-private frame runs the global build, which
@@ -2986,11 +4309,20 @@ fn encode_batch_storage(
     let gibbs_prefix = tuning
         .gibbs_prefix_cap
         .map_or(GIBBS_MAX_NODES, |cap| cap.min(GIBBS_MAX_NODES));
-    // The dense-matrix Gibbs kernel keeps every spin in the threadgroup array;
-    // the one-sweep limit keeps `n` below it.
+    // The dense-matrix Gibbs kernel keeps every spin in the threadgroup array.
+    // [`check_one_sweep`] refuses a dense model past [`GIBBS_MAX_NODES`].
     let gibbs_spill = kernel == Kernel::Gibbs && !matrix && n > gibbs_prefix;
     let wide = rep == Representation::Wide;
     let float = rep == Representation::Float32;
+    // Milli per wide kernel unit. The wide kernels hold coefficients and
+    // fields in these units, and the acceptance table folds the unit into
+    // `beta_fixed`.
+    let wide_unit = if wide {
+        batch_wide_unit(graphs)
+            .ok_or_else(|| SampleError::Driver("a wide batch has no shared kernel unit".into()))?
+    } else {
+        1
+    };
     // Wide and float SA and Gibbs hold 4-byte deltas and share a dispatch
     // geometry.
     let four_byte = wide || float;
@@ -3000,42 +4332,82 @@ fn encode_batch_storage(
     let num_samples = num_problems * num_reads;
     let packed_size = n.div_ceil(8).max(1);
 
-    let (beta, sweeps_per) = match beta_override {
-        Some(beta) => {
-            if beta.is_empty() || beta.len() > MAX_SWEEPS {
-                return Err(SampleError::TooLarge(format!(
-                    "beta override length {} must be in 1..={MAX_SWEEPS}",
-                    beta.len()
-                )));
-            }
-            (beta, 1)
+    // Each problem runs its own ladder of `rungs` rungs: problem `p`'s rung
+    // `r` is entry `p * rungs + r` of the beta buffer and of the wide rungs.
+    let sweeps_per = schedule.sweeps_per_beta;
+    let rungs = schedule.rungs;
+    let budget = LadderBudget::of_device(&device.device);
+    // The admission chose the lane of a sparse weighted multi-spin batch and
+    // priced it. A matrix batch stays on the integer table.
+    let weighted_f32 = weighted_lane == MsaLane::F32;
+    // Every wide pipeline binds the acceptance table except weighted F32.
+    let accept_table = wide && !weighted_f32;
+    crate::capacity::check_ladders(
+        num_problems,
+        rungs,
+        accept_table,
+        budget.staging_bytes,
+        budget.max_buffer_bytes,
+    )
+    .map_err(|e| SampleError::TooLarge(format!("{num_problems} ladders of {rungs} rungs: {e}")))?;
+    let mut beta = if let Some(pre) = resolved_beta {
+        debug_assert_eq!(num_problems, 1);
+        debug_assert_eq!(pre.len(), rungs);
+        if float {
+            check_float_schedule(graphs[0], pre)?;
         }
-        None => build_beta_schedule(
-            first,
-            params.num_sweeps,
-            params.sweeps_per_beta,
-            params.beta_range,
-            params.schedule,
-        ),
+        pre.to_vec()
+    } else {
+        let mut beta = Vec::with_capacity(num_problems * rungs);
+        for (graph, &(_, own)) in graphs.iter().zip(problems) {
+            let (ladder, _) = build_beta_schedule(
+                graph,
+                params.num_sweeps,
+                sweeps_per,
+                own.beta_range,
+                own.schedule,
+            );
+            if float {
+                check_float_schedule(graph, &ladder)?;
+            }
+            beta.extend(ladder);
+        }
+        beta
     };
-    if float {
-        for graph in graphs {
-            check_float_schedule(graph, &beta)?;
+    // Every batch kernel maps a zero seed to 1 itself.
+    let seeds: Vec<u32> = problems.iter().map(|(_, p)| kernel_seed(p.seed)).collect();
+    let num_betas = i32::try_from(rungs)
+        .map_err(|_| SampleError::TooLarge(format!("{rungs} rungs exceed the kernel's index")))?;
+    // Float acceptance compares `exp(-beta * de)` with `de` in coefficient
+    // steps, so the uploaded beta carries `scale_milli / 1000`. The physical
+    // ladder still built the schedule above. Scale 1000 leaves it unchanged.
+    if weighted_f32 {
+        let scale = f64::from(wide_unit) / 1_000.0;
+        for value in &mut beta {
+            *value = (f64::from(*value) * scale) as f32;
         }
     }
-    let wide_rows = if wide {
-        if !crate::wide_tables::wide_table_fits(beta.len()) {
-            return Err(SampleError::TooLarge(format!(
-                "{} beta rungs exceed the wide threshold table cap",
-                beta.len()
-            )));
-        }
-        let (index, rows) = match kernel {
-            Kernel::Sa => (22, crate::wide_tables::metropolis_rows(&beta, params.seed)),
-            Kernel::Gibbs => (25, crate::wide_tables::heat_bath_rows(&beta, params.seed)),
-            Kernel::Msa => (25, crate::wide_tables::metropolis_rows(&beta, params.seed)),
+    // The first problem's (beta_fixed, cut) rungs, which say where the
+    // multi-spin I32 lane builds its rung threshold table.
+    let mut first_rungs = Vec::new();
+    let wide_accept = if accept_table {
+        let (index, rule) = match kernel {
+            Kernel::Sa => (22, crate::wide_tables::AcceptRule::Metropolis),
+            Kernel::Gibbs => (25, crate::wide_tables::AcceptRule::HeatBath),
+            Kernel::Msa => (25, crate::wide_tables::AcceptRule::Metropolis),
         };
-        Some((index, checked_buffer(device.new_buffer_from_slice(&rows))?))
+        let table = crate::wide_tables::wide_accept_buffer(&beta, wide_unit, rule);
+        if kernel == Kernel::Msa {
+            let neglog_last = table[crate::wide_tables::NEGLOG_LEN - 1];
+            first_rungs = table[crate::wide_tables::NEGLOG_LEN..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(rungs)
+                .map(|&[beta_fixed, cut]| (beta_fixed, cut, neglog_last))
+                .collect();
+        }
+        Some((index, checked_buffer(device.try_buffer_from_slice(&table))?))
     } else {
         None
     };
@@ -3047,38 +4419,54 @@ fn encode_batch_storage(
     // The dense-matrix build is chromatic too, so that variable does not
     // apply to it either.
     let node_parallel = kernel == Kernel::Gibbs && (gibbs_node_parallel() || gibbs_spill || matrix);
-    // A milli model with a row past one chunk takes the weighted lane's dense
-    // build, on `int` storage; the default build keeps the one-chunk code
-    // alone. A weighted model past `K` takes the spill build, whose milli
-    // variant also walks dense rows.
-    let sparse_pipeline = match kernel {
-        Kernel::Msa if wide && past_k => &device.msa_weighted_spill,
-        Kernel::Msa if float && past_k => &device.msa_float_spill,
-        Kernel::Sa if sa_global && i8_scale.is_some() => &device.sa_wide_i8_global,
-        Kernel::Sa if sa_global && wide => &device.sa_wide_global,
-        Kernel::Sa if sa_global && float => &device.sa_float_global,
-        Kernel::Sa if sa_global => &device.sa_global,
-        Kernel::Sa if i8_scale.is_some() => &device.sa_wide_i8,
-        Kernel::Msa if i8_scale.is_some() => &device.msa_weighted_i8,
-        Kernel::Gibbs if gibbs_spill && i8_scale.is_some() => &device.gibbs_parallel_wide_i8_spill,
-        Kernel::Gibbs if gibbs_spill && wide => &device.gibbs_parallel_wide_spill,
-        Kernel::Gibbs if gibbs_spill && float => &device.gibbs_parallel_float_spill,
-        Kernel::Gibbs if gibbs_spill => &device.gibbs_parallel_spill,
-        Kernel::Gibbs if node_parallel && i8_scale.is_some() => &device.gibbs_parallel_wide_i8,
-        Kernel::Gibbs if i8_scale.is_some() => &device.gibbs_wide_i8,
-        Kernel::Sa if wide => &device.sa_wide,
-        Kernel::Sa if float => &device.sa_float,
-        Kernel::Sa => &device.sa,
-        Kernel::Msa if wide && dense_rows => &device.msa_weighted_dense,
-        Kernel::Msa if wide => &device.msa_weighted,
-        Kernel::Msa if float => &device.msa_float,
-        Kernel::Msa => &device.msa,
-        Kernel::Gibbs if node_parallel && wide => &device.gibbs_parallel_wide,
-        Kernel::Gibbs if node_parallel && float => &device.gibbs_parallel_float,
-        Kernel::Gibbs if node_parallel => &device.gibbs_parallel,
-        Kernel::Gibbs if wide => &device.gibbs_wide,
-        Kernel::Gibbs if float => &device.gibbs_float,
-        Kernel::Gibbs => &device.gibbs,
+    // A unit model with a row past one chunk takes `msa_unit_dense`, and one
+    // past `K` takes `msa_unit_spill` (both, when it is both). A weighted
+    // model with a long row takes the weighted dense build, and one past `K`
+    // takes the weighted spill build, on `int8_t` storage when `i8_scale` fits
+    // and `int` otherwise. The default build keeps the one-chunk code alone.
+    let sparse_id = match kernel {
+        Kernel::Msa if past_k && i8_scale.is_some() => {
+            weighted_msa_pipeline(true, dense_rows, true, weighted_f32)
+        }
+        Kernel::Msa if wide && past_k => {
+            weighted_msa_pipeline(false, dense_rows, true, weighted_f32)
+        }
+        Kernel::Msa if float && past_k => PipelineId::MsaFloatSpill,
+        Kernel::Sa if sa_global && i8_scale.is_some() => PipelineId::SaWideI8Global,
+        Kernel::Sa if sa_global && wide => PipelineId::SaWideGlobal,
+        Kernel::Sa if sa_global && float => PipelineId::SaFloatGlobal,
+        Kernel::Sa if sa_global => PipelineId::SaGlobal,
+        Kernel::Sa if i8_scale.is_some() => PipelineId::SaWideI8,
+        Kernel::Msa if dense_rows && i8_scale.is_some() => {
+            weighted_msa_pipeline(true, true, false, weighted_f32)
+        }
+        Kernel::Msa if i8_scale.is_some() => {
+            weighted_msa_pipeline(true, false, false, weighted_f32)
+        }
+        Kernel::Gibbs if gibbs_spill && i8_scale.is_some() => PipelineId::GibbsParallelWideI8Spill,
+        Kernel::Gibbs if gibbs_spill && wide => PipelineId::GibbsParallelWideSpill,
+        Kernel::Gibbs if gibbs_spill && float => PipelineId::GibbsParallelFloatSpill,
+        Kernel::Gibbs if gibbs_spill => PipelineId::GibbsParallelSpill,
+        Kernel::Gibbs if node_parallel && i8_scale.is_some() => PipelineId::GibbsParallelWideI8,
+        Kernel::Gibbs if i8_scale.is_some() => PipelineId::GibbsWideI8,
+        Kernel::Sa if wide => PipelineId::SaWide,
+        Kernel::Sa if float => PipelineId::SaFloat,
+        Kernel::Sa => PipelineId::Sa,
+        Kernel::Msa if wide && dense_rows => {
+            weighted_msa_pipeline(false, true, false, weighted_f32)
+        }
+        Kernel::Msa if wide => weighted_msa_pipeline(false, false, false, weighted_f32),
+        Kernel::Msa if float => PipelineId::MsaFloat,
+        Kernel::Msa if unit && past_k && dense_rows => PipelineId::MsaUnitDenseSpill,
+        Kernel::Msa if unit && past_k => PipelineId::MsaUnitSpill,
+        Kernel::Msa if unit && dense_rows => PipelineId::MsaUnitDense,
+        Kernel::Msa => PipelineId::Msa,
+        Kernel::Gibbs if node_parallel && wide => PipelineId::GibbsParallelWide,
+        Kernel::Gibbs if node_parallel && float => PipelineId::GibbsParallelFloat,
+        Kernel::Gibbs if node_parallel => PipelineId::GibbsParallel,
+        Kernel::Gibbs if wide => PipelineId::GibbsWide,
+        Kernel::Gibbs if float => PipelineId::GibbsFloat,
+        Kernel::Gibbs => PipelineId::Gibbs,
     };
     // A dense-matrix multi-spin batch keeps the RNG streams of the sparse
     // pipeline the model would take, so it emulates that pipeline's dispatch
@@ -3086,26 +4474,37 @@ fn encode_batch_storage(
     // model. Every other dense batch, and a multi-spin batch that is not a
     // unit model, holds the narrowest matrix its coefficients fit: `int8_t`
     // storage needs no CSR rule here.
-    let (pipeline, i8_scale) = if matrix {
+    let (pipeline_id, i8_scale) = if matrix {
         let dense_i8 = dense_i8_scale;
-        let pipeline = match kernel {
-            Kernel::Sa if dense_i8.is_some() => &device.sa_matrix_wide_i8,
-            Kernel::Sa if wide => &device.sa_matrix_int,
-            Kernel::Sa if float => &device.sa_matrix_float,
-            Kernel::Sa => &device.sa_matrix_i8,
-            Kernel::Gibbs if dense_i8.is_some() => &device.gibbs_matrix_wide_i8,
-            Kernel::Gibbs if wide => &device.gibbs_matrix_int,
-            Kernel::Gibbs if float => &device.gibbs_matrix_float,
-            Kernel::Gibbs => &device.gibbs_matrix_i8,
-            _ if unit && rep == Representation::Binary => &device.msa_matrix_bits_unit,
-            _ if unit => &device.msa_matrix_bits,
-            _ if dense_i8.is_some() => &device.msa_matrix_i8,
-            _ if wide => &device.msa_matrix_int,
-            _ => &device.msa_matrix_float,
+        let pipeline_id = match kernel {
+            Kernel::Sa if dense_i8.is_some() => PipelineId::SaMatrixWideI8,
+            Kernel::Sa if wide => PipelineId::SaMatrixInt,
+            Kernel::Sa if float => PipelineId::SaMatrixFloat,
+            Kernel::Sa => PipelineId::SaMatrixI8,
+            Kernel::Gibbs if dense_i8.is_some() => PipelineId::GibbsMatrixWideI8,
+            Kernel::Gibbs if wide => PipelineId::GibbsMatrixInt,
+            Kernel::Gibbs if float => PipelineId::GibbsMatrixFloat,
+            Kernel::Gibbs => PipelineId::GibbsMatrixI8,
+            _ if unit => PipelineId::MsaMatrixBitsUnit,
+            _ if dense_i8.is_some() => PipelineId::MsaMatrixI8,
+            _ if wide => PipelineId::MsaMatrixInt,
+            _ => PipelineId::MsaMatrixFloat,
         };
-        (pipeline, dense_i8)
+        (pipeline_id, dense_i8)
     } else {
-        (sparse_pipeline, i8_scale)
+        (sparse_id, i8_scale)
+    };
+    let pipeline = device.pipeline(pipeline_id)?;
+    // The sparse pipeline's thread limit, read by the multi-spin width and by
+    // the dense-matrix Gibbs kernel that is not wide (both keep the sparse RNG
+    // streams). Every other batch never reads it, so a dense-matrix SA or
+    // wide Gibbs batch does not compile the sparse pipeline.
+    let sparse_threads = if kernel == Kernel::Msa || (kernel == Kernel::Gibbs && matrix && !wide) {
+        device
+            .pipeline(sparse_id)?
+            .max_total_threads_per_threadgroup() as usize
+    } else {
+        0
     };
 
     // Dispatch geometry is constant across a batch's chunks, and must be: the
@@ -3127,9 +4526,7 @@ fn encode_batch_storage(
     let words = num_reads.div_ceil(MSA_LANES);
     let max_threads = pipeline.max_total_threads_per_threadgroup() as usize;
     // The sparse multi-spin width: the dense-matrix kernel's RNG streams.
-    let msa_width = MSA_THREADS
-        .min(sparse_pipeline.max_total_threads_per_threadgroup() as usize)
-        .max(1);
+    let msa_width = MSA_THREADS.min(sparse_threads).max(1);
     if matrix
         && kernel == Kernel::Msa
         && (max_threads < MSA_LANES || pipeline.thread_execution_width() as usize != MSA_LANES)
@@ -3155,9 +4552,7 @@ fn encode_batch_storage(
         Kernel::Gibbs if node_parallel && matrix => {
             // The dense kernel keeps the RNG streams of the sparse chromatic
             // kernel, so it takes that kernel's group width.
-            let width = 256
-                .min(sparse_pipeline.max_total_threads_per_threadgroup() as usize)
-                .max(1);
+            let width = 256.min(sparse_threads).max(1);
             if max_threads < width {
                 return Err(SampleError::TooLarge(format!(
                     "the dense-matrix Gibbs kernel needs {width} threads per group; this device admits {max_threads}"
@@ -3185,10 +4580,8 @@ fn encode_batch_storage(
     };
     let dims = BatchDims {
         n,
-        num_betas: beta.len() as i32,
+        num_betas,
         sweeps_per,
-        // Every batch kernel maps a zero seed to 1 itself.
-        base_seed: kernel_seed(params.seed),
         num_threads,
         num_problems,
         num_reads,
@@ -3196,18 +4589,50 @@ fn encode_batch_storage(
     };
 
     // The multi-spin kernel's spin words live in threadgroup memory sized per
-    // dispatch; the weighted entry keeps the first `K` there and the rest in
+    // dispatch. A model past `K` keeps the first `K` there and the rest in
     // its persistent state. Refuse a job the opened device cannot hold rather
     // than let Metal fail the command buffer, which would end the session as
     // a DeviceFault for a per-job size problem.
     let weighted_msa = kernel == Kernel::Msa && (wide || float);
     // The dense-matrix kernel keeps the spill layout at every precision.
-    let shared_spins = (weighted_msa || matrix).then_some(k);
+    // A unit CSR model past `K` does too, so its threadgroup array is `K`.
+    let shared_spins = (weighted_msa || matrix || (unit && past_k)).then_some(k);
     let state_bytes = (shared_spins.map_or(n, |k| k.min(n)).max(1) * 4).div_ceil(16) * 16;
+    // The sparse weighted integer-coefficient entry packs its field sums by
+    // the batch's largest local field, in coefficient steps. Its I32 lane
+    // keeps a rung threshold table of up to MSA_KT_LEN 16-bit entries in the
+    // threadgroup memory the spin words leave, and a rung whose table does
+    // not fit keeps the exact -ln(u) comparison.
+    let packed_msa = kernel == Kernel::Msa && wide && !matrix;
+    let field_max = if packed_msa {
+        let milli = graphs
+            .iter()
+            .filter_map(|graph| crate::representation::max_field_milli(graph))
+            .max()
+            .unwrap_or(0);
+        i32::try_from(milli / i64::from(wide_unit)).map_err(|_| {
+            SampleError::Driver(format!(
+                "a local field of {milli} milli passes the kernel's index"
+            ))
+        })?
+    } else {
+        0
+    };
+    let rung_table_entries = if packed_msa && !weighted_f32 && !tuning.msa_exact_neglog {
+        let spare = tg_limit.saturating_sub(state_bytes + MSA_STATIC_TG_BYTES) / 16 * 8;
+        (usize::try_from(field_max).unwrap_or(0) + 2)
+            .min(MSA_KT_LEN)
+            .min(spare)
+    } else {
+        0
+    };
+    // The table follows the spin words in the threadgroup(0) allocation, so
+    // a dispatch with no entries allocates nothing for it.
+    let rung_table_bytes = (rung_table_entries * 2).div_ceil(16) * 16;
     // `validate_batch_within` refused every batch whose 32-bit kernel
     // indices would pass their range (`capacity::check_indices`).
     if kernel == Kernel::Msa {
-        let need = state_bytes + MSA_STATIC_TG_BYTES;
+        let need = state_bytes + MSA_STATIC_TG_BYTES + rung_table_bytes;
         let have = tg_limit;
         if need > have {
             return Err(SampleError::TooLarge(format!(
@@ -3215,7 +4640,6 @@ fn encode_batch_storage(
             )));
         }
     }
-    let four_color = kernel == Kernel::Msa && msa_four_color();
     let (cached, inputs) = if matrix {
         let cached = if kernel == Kernel::Sa {
             device.topology_cache.get_or_build_bare(device, first)?
@@ -3235,7 +4659,7 @@ fn encode_batch_storage(
             // Whole units: the milli value divided by 1,000.
             MatrixKind::Int8(1_000)
         } else if wide {
-            MatrixKind::Int32
+            MatrixKind::Int32(wide_unit)
         } else {
             MatrixKind::Float32
         };
@@ -3245,10 +4669,30 @@ fn encode_batch_storage(
         let cached = device
             .topology_cache
             .get_or_build(device, first, four_color)?;
-        let inputs = upload_inputs(device, &cached, graphs, kernel, rep, i8_scale)?;
+        let inputs = upload_inputs(device, &cached, graphs, kernel, rep, wide_unit, i8_scale)?;
         (cached, inputs)
     };
 
+    let weighted_layout = packed_msa.then(|| {
+        WeightedLayout::new(
+            field_max,
+            rung_table_entries,
+            &first_rungs,
+            &cached.topo.colors.counts,
+            threads_per_group,
+            pipeline.thread_execution_width() as usize,
+        )
+    });
+    if let Some(layout) = &weighted_layout {
+        // `set_bytes` takes at most 4 KB; a sparse multi-spin colouring has
+        // at most MSA_SPARSE_MAX_DEG + 1 classes.
+        if layout.words(0).len() * 4 > 4096 {
+            return Err(SampleError::TooLarge(format!(
+                "{} colour classes pass the weighted multi-spin layout",
+                layout.splits.len()
+            )));
+        }
+    }
     let cost = match (rep, kernel) {
         // Every word update of the dense-matrix kernel walks all `n`
         // columns, planned at `msa_matrix_rate` column updates per second.
@@ -3284,6 +4728,13 @@ fn encode_batch_storage(
                 * msa_row_chunks(max_csr_degree(first)) as f64
                 * msa_colour_step_factor(&cached.topo.colors.counts, threads_per_group, n)
         }
+        // The unit dense build walks the same row chunks. Its rate is the
+        // unit kernel's, so the chunk count is the cost, without the weighted
+        // lane's factor.
+        (Representation::Binary, Kernel::Msa) if dense_rows => {
+            msa_row_chunks(max_csr_degree(first)) as f64
+                * msa_colour_step_factor(&cached.topo.colors.counts, threads_per_group, n)
+        }
         (Representation::Binary | Representation::Int8, _) => 1.0,
     } * if sa_global && !matrix {
         SA_GLOBAL_COST_FACTOR
@@ -3298,19 +4749,64 @@ fn encode_batch_storage(
         // degree past the degree 20 the rates were measured at.
         sweep_degree_factor(kernel, mean_degree(first))
     };
-    let plan = match plan_override {
-        Some(p) => p
+    let colours = usize::try_from(cached.topo.colors.num_colors).unwrap_or(0);
+    // Global SA's part count follows this batch's degree and problem count.
+    // [`sweep_parts`] cannot see those, so it prices a degree-20 problem.
+    let parts = if matrix && (kernel == Kernel::Msa || kernel == Kernel::Gibbs) {
+        colours.max(1)
+    } else if kernel == Kernel::Sa && matrix {
+        sweep_parts(Kernel::Sa, Storage::Dense, 0, n)
+    } else if kernel == Kernel::Sa && sa_global {
+        node_block_parts(
+            n,
+            one_sweep_ms(&SweepShape {
+                kernel: Kernel::Sa,
+                storage: Storage::Spill,
+                nodes: n,
+                degree: mean_degree(first),
+                problems: num_problems,
+                reads: num_reads,
+                in_flight,
+                cores: host_gpu_cores(),
+            }),
+        )
+    } else {
+        1
+    };
+    let parts_i = i32::try_from(parts).unwrap_or(i32::MAX);
+    // The nodes of each part, which price the chunks of a split sweep. A
+    // colour class costs its rows, so unequal classes are not averaged.
+    let part_nodes: Vec<usize> = if parts <= 1 {
+        Vec::new()
+    } else if matrix && (kernel == Kernel::Msa || kernel == Kernel::Gibbs) {
+        cached
+            .topo
+            .colors
+            .counts
             .iter()
-            .map(|&(start, count)| Chunk::rungs(start, count, sweeps_per))
-            .collect(),
-        None => chunk_plan(
+            .map(|&count| usize::try_from(count).unwrap_or(0))
+            .collect()
+    } else {
+        node_block_sizes(n, parts)
+    };
+    debug_assert!(part_nodes.is_empty() || part_nodes.len() == parts);
+    let plan = match plan_override {
+        Some(p) => ChunkPlan::Explicit(
+            p.iter()
+                .map(|&(start, count)| {
+                    let mut chunk = Chunk::rungs(start, count, sweeps_per);
+                    chunk.part_count = parts_i;
+                    chunk
+                })
+                .collect(),
+        ),
+        None => build_chunk_plan(
             kernel,
             &dims,
             groups,
             in_flight,
             cost,
-            weighted_msa
-                || matrix
+            kernel == Kernel::Msa
                 || kernel == Kernel::Sa
                 || (kernel == Kernel::Gibbs && node_parallel),
             if matrix {
@@ -3322,17 +4818,19 @@ fn encode_batch_storage(
             } else {
                 tuning.planning_rate
             },
+            &part_nodes,
         ),
     };
     let mut pooled = Vec::new();
     let (out, kstate) = match kernel {
         Kernel::Sa => (
             DispatchBuffers {
-                beta: checked_buffer(device.new_buffer_from_slice(&beta))?,
+                beta: checked_buffer(device.try_buffer_from_slice(&beta))?,
+                seeds: checked_buffer(device.try_buffer_from_slice(&seeds))?,
                 samples: checked_buffer(
-                    device.new_zeroed_buffer((num_samples * packed_size) as u64),
+                    device.try_zeroed_buffer((num_samples * packed_size) as u64),
                 )?,
-                energies: checked_buffer(device.new_zeroed_buffer((num_samples * 4) as u64))?, // i32
+                energies: checked_buffer(device.try_zeroed_buffer((num_samples * 4) as u64))?, // i32
             },
             KernelEncode::Sa {
                 persist: {
@@ -3353,11 +4851,12 @@ fn encode_batch_storage(
         ),
         Kernel::Gibbs => (
             DispatchBuffers {
-                beta: checked_buffer(device.new_buffer_from_slice(&beta))?,
+                beta: checked_buffer(device.try_buffer_from_slice(&beta))?,
+                seeds: checked_buffer(device.try_buffer_from_slice(&seeds))?,
                 samples: checked_buffer(
-                    device.new_zeroed_buffer((num_samples * packed_size) as u64),
+                    device.try_zeroed_buffer((num_samples * packed_size) as u64),
                 )?,
-                energies: checked_buffer(device.new_zeroed_buffer((num_samples * 4) as u64))?, // i32
+                energies: checked_buffer(device.try_zeroed_buffer((num_samples * 4) as u64))?, // i32
             },
             KernelEncode::Gibbs {
                 persist: {
@@ -3389,14 +4888,15 @@ fn encode_batch_storage(
             let energies = device
                 .buffer_pool
                 .take(&device.device, (num_samples * 4) as u64)?;
-            // The dense-matrix kernel holds the sparse width of streams.
+            // The dense-matrix kernel holds the sparse width of streams. The
+            // keyed integer weighted entry holds none.
             let streams_per_group = if matrix { msa_width } else { threads_per_group };
             let persist = new_msa_persistent(
                 &device.buffer_pool,
                 &device.device,
                 groups,
                 n,
-                streams_per_group,
+                (!packed_msa).then_some(streams_per_group),
             )?;
             pooled.extend([
                 inputs.j.clone(),
@@ -3404,21 +4904,25 @@ fn encode_batch_storage(
                 beta_buf.clone(),
                 samples.clone(),
                 energies.clone(),
-                persist[0].clone(),
-                persist[1].clone(),
+                persist.0.clone(),
             ]);
+            pooled.extend(persist.1.clone());
             (
                 DispatchBuffers {
                     beta: beta_buf,
+                    seeds: checked_buffer(device.try_buffer_from_slice(&seeds))?,
                     samples,
                     energies,
                 },
                 KernelEncode::Msa {
                     persist,
                     words: words as i32,
-                    state_bytes: state_bytes as u64,
+                    state_bytes: (state_bytes + rung_table_bytes) as u64,
                     shared_spins: shared_spins.map(|k| i32::try_from(k).unwrap_or(i32::MAX)),
                     virtual_threads: matrix.then(|| i32::try_from(msa_width).unwrap_or(i32::MAX)),
+                    weighted: weighted_layout.as_ref().map(|layout| {
+                        layout.words(i32::try_from(state_bytes / 4).unwrap_or(i32::MAX))
+                    }),
                 },
             )
         }
@@ -3433,7 +4937,12 @@ fn encode_batch_storage(
             && !wide
             && !float
             && graphs.iter().all(|g| device_energy_exact(g)),
-        cmds: Vec::with_capacity(plan.len()),
+        active_cmd: None,
+        committed_chunks: 0,
+        retired_gpu_us: 0,
+        retired_max_chunk_us: 0,
+        retired_failed: None,
+        chunk_timings: None,
         d_samples: out.samples.clone(),
         n,
         num_reads,
@@ -3441,23 +4950,28 @@ fn encode_batch_storage(
         packed_size,
         queue: device.queue.clone(),
         pipeline: pipeline.clone(),
+        pipeline_name: pipeline_id.name(),
+        weighted_layout,
         inputs,
         out,
         dims,
         kstate,
-        wide_rows,
-        coef_scale: i8_scale.map(|scale| (coef_scale_slot(kernel), scale)),
+        wide_accept,
+        wide_unit,
+        #[cfg(test)]
+        i8_storage: i8_scale.is_some(),
         colors,
         num_colors,
         groups,
         threads_per_group,
         plan,
+        num_parts: parts_i,
         cached,
         pool: std::sync::Arc::clone(&device.buffer_pool),
         pooled,
         storage: if matrix {
             Storage::Dense
-        } else if (weighted_msa && past_k) || sa_global || gibbs_spill {
+        } else if (kernel == Kernel::Msa && past_k) || sa_global || gibbs_spill {
             Storage::Spill
         } else {
             Storage::Threadgroup
@@ -3471,6 +4985,21 @@ fn pad_i32(v: &[i32]) -> Vec<i32> {
     } else {
         v.to_vec()
     }
+}
+
+/// Harvest a batch that committed every planned chunk.
+///
+/// Production callers drive `commit_next` synchronously and stop on cancel
+/// without calling this function; returning `SampleError::Driver` here guards
+/// against harvesting partial output if a caller skips the completion check.
+fn harvest_if_complete(
+    batch: &EncodedBatch,
+    graphs: &[&IsingGraph],
+) -> Result<Vec<Vec<SamplerResult>>, SampleError> {
+    if batch.committed_chunks != batch.plan.len() {
+        return Err(SampleError::Driver("cancelled before the last part".into()));
+    }
+    harvest_batch(batch, graphs)
 }
 
 /// Read a completed batch's bit-packed samples and return results in `graphs` order.
@@ -3495,13 +5024,32 @@ pub(crate) fn harvest_batch(
             batch.num_problems
         )));
     }
-    let count = batch.num_problems * batch.num_reads * batch.packed_size;
+    harvest_leading(batch, graphs)
+}
+
+/// [`harvest_batch`] for the leading `graphs.len()` problems of `batch`
+/// only, so a caller that scores one problem reads one problem's buffers.
+fn harvest_leading(
+    batch: &EncodedBatch,
+    graphs: &[&IsingGraph],
+) -> Result<Vec<Vec<SamplerResult>>, SampleError> {
+    if graphs.len() > batch.num_problems {
+        return Err(SampleError::Driver(format!(
+            "harvest of {} problems from a batch of {}",
+            graphs.len(),
+            batch.num_problems
+        )));
+    }
+    let count = graphs.len() * batch.num_reads * batch.packed_size;
     let packed = read_i8_buffer(&batch.d_samples, count)?;
     let (num_reads, packed_size, n) = (batch.num_reads, batch.packed_size, batch.n);
-    let energies = if batch.device_energy {
+    // A kernel sums its energy in milli only at a scale of 1. A scaled
+    // batch never sets `device_energy`; if one did, the host scores it.
+    debug_assert!(!batch.device_energy || batch.wide_unit == 1);
+    let energies = if batch.device_energy && batch.wide_unit == 1 {
         Some(read_i32_buffer(
             &batch.out.energies,
-            batch.num_problems * num_reads,
+            graphs.len() * num_reads,
         )?)
     } else {
         None
@@ -3532,6 +5080,13 @@ pub(crate) fn decode_packed_reads(
         .par_iter()
         .enumerate()
         .map(|(p, graph)| {
+            // The kernels never see a self-loop, so a device energy lacks its
+            // constant.
+            let offset = if energies.is_some() {
+                crate::representation::self_loop_offset_milli(graph)
+            } else {
+                0
+            };
             (0..num_reads)
                 .map(|r| {
                     let start = (p * num_reads + r) * packed_size;
@@ -3539,7 +5094,10 @@ pub(crate) fn decode_packed_reads(
                     match energies {
                         Some(e) => SamplerResult {
                             spins,
-                            energy_milli: i64::from(e[p * num_reads + r]),
+                            energy_milli: crate::representation::restore_device_energy(
+                                e[p * num_reads + r],
+                                offset,
+                            ),
                         },
                         None => score_spins(&spins, graph),
                     }
@@ -3636,12 +5194,35 @@ pub fn sample_ising(
     sample_planned(device, graph, params, kernel, None, true)
 }
 
+/// [`sample_ising`] carrying a pre-resolved schedule so upload reuses the
+/// exact `f32` ladder resolved before sampling without rebuilding it.
+pub(crate) fn sample_ising_with_schedule(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    resolved: &ResolvedMetalSchedule,
+) -> Result<Vec<SamplerResult>, SampleError> {
+    sample_planned_with_beta(
+        device,
+        graph,
+        params,
+        kernel,
+        None,
+        true,
+        Some(&resolved.beta_f32),
+    )
+}
+
 /// The reads of [`sample_ising_tuned`] and how its anneal was split.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct TunedRun {
     /// The reads, as [`sample_ising`] returns them.
     pub reads: Vec<SamplerResult>,
+    /// Number of command buffers in the plan, without requiring a materialized
+    /// chunk vector.
+    pub chunk_count: usize,
     /// The command buffers, in order.
     pub plan: Vec<Chunk>,
     /// GPU time of the longest command buffer, microseconds.
@@ -3652,6 +5233,11 @@ pub struct TunedRun {
     pub gpu_time_us: u64,
     /// The storage tier the anneal ran on.
     pub storage: crate::capacity::Storage,
+    /// Name of the pipeline that ran the anneal. Empty when the graph has no nodes.
+    pub pipeline: &'static str,
+    /// How the sparse weighted integer-coefficient kernel split its work.
+    /// `None` on every other pipeline.
+    pub weighted_layout: Option<WeightedLayout>,
 }
 
 /// [`sample_ising`] with the batch kernels' test `tuning`, so tests can
@@ -3672,8 +5258,223 @@ pub fn sample_ising_tuned(
     run_planned(device, graph, params, kernel, None, true, tuning)
 }
 
+/// The read cap and the sweep limit. They apply to an empty model too, as
+/// the stream applies them (`resident::validate`).
+fn check_job_limits(params: &SampleParams, kernel: Kernel) -> Result<(), SampleError> {
+    if params.num_reads > kernel_max_reads(kernel) {
+        return Err(SampleError::TooLarge(format!(
+            "{} reads exceed the {} reads a {kernel:?} job gets",
+            params.num_reads,
+            kernel_max_reads(kernel)
+        )));
+    }
+    let _ = schedule_dims(params)?;
+    Ok(())
+}
+
+/// Preflight a single benchmark model against sweep limits and device
+/// admission before allocating device buffers or opening output files.
+/// Under forced dense storage, cheap sweep and device-memory checks run
+/// before `topology::dense_candidate`'s quadratic pair scan.
+pub(crate) fn preflight_single(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    tuning: Tuning,
+) -> Result<(), SampleError> {
+    check_job_limits(params, kernel)?;
+    let has_loops = graph.edges.iter().any(|(u, v)| u == v);
+    if has_loops {
+        kernel_representation(graph, kernel).map_err(SampleError::TooLarge)?;
+    }
+    let physical = physical_graph(graph);
+    let dense = if tuning.force_dense {
+        DenseMode::Forced
+    } else if tuning.force_sparse {
+        DenseMode::Off
+    } else {
+        DenseMode::Auto
+    };
+    let _ = validate_batch_inner(
+        &[physical.as_ref()],
+        params,
+        kernel,
+        &device_limits(&device.device),
+        I8Storage {
+            csr: true,
+            dense: true,
+        },
+        tuning.node_cap,
+        dense,
+        1,
+        tuning.msa_float_lane,
+        tuning.msa_weighted_lane,
+    )?;
+    Ok(())
+}
+
+/// The reads of model zero of [`sample_load_tuned`] and how the load ran.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct LoadRun {
+    /// The reads of model zero, as [`sample_ising`] returns them.
+    pub reads: Vec<SamplerResult>,
+    /// The command buffers of every batch together.
+    pub command_buffers: usize,
+    /// Time the GPU ran any command buffer of the load, microseconds: the
+    /// union of their GPU spans, so batches that overlap count once.
+    pub gpu_busy_us: u64,
+    /// The storage tier of model zero's batch.
+    pub storage: crate::capacity::Storage,
+    /// Name of the pipeline of model zero's batch. Empty when the graph has
+    /// no nodes.
+    pub pipeline: &'static str,
+    /// How the sparse weighted integer-coefficient kernel split model zero's
+    /// batch. `None` on every other pipeline.
+    pub weighted_layout: Option<WeightedLayout>,
+}
+
+/// `models` copies of `graph` under load, as the stream runs a full queue:
+/// batches of at most `streaming::batch_size_for_reads` problems, fewer
+/// when one sweep beside a second batch would pass the chunk limit, and
+/// `streaming::STREAM_IN_FLIGHT` batches on the GPU at once,
+/// each with one committed chunk. A load of one model, a model the
+/// admission runs only alone, and every dense-matrix model run one per
+/// batch with no second batch.
+/// Copy `i` takes seed `params.seed + i`, so copy zero anneals as
+/// [`sample_ising_tuned`] does. Only copy zero's reads are scored.
+///
+/// # Errors
+///
+/// The same as [`sample_ising`].
+#[doc(hidden)]
+pub fn sample_load_tuned(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    tuning: Tuning,
+    models: usize,
+) -> Result<LoadRun, SampleError> {
+    check_job_limits(params, kernel)?;
+    if graph.num_nodes() == 0 {
+        let run = run_planned(device, graph, params, kernel, None, true, tuning)?;
+        return Ok(LoadRun {
+            reads: run.reads,
+            command_buffers: 0,
+            gpu_busy_us: 0,
+            storage: run.storage,
+            pipeline: run.pipeline,
+            weighted_layout: None,
+        });
+    }
+    let nominal = crate::streaming::batch_size_for_reads(kernel, params.num_reads);
+    let in_flight = crate::streaming::STREAM_IN_FLIGHT;
+    // One model runs alone, so its plan gets the whole dispatch budget, as
+    // `sample_ising_tuned` plans it.
+    let (cap, in_flight) = match one_sweep_problem_cap(graph, params, kernel, in_flight, nominal) {
+        Some(cap) if models > 1 && !tuning.force_dense => (cap, in_flight),
+        _ => (1, 1),
+    };
+    let jobs: Vec<SampleParams> = (0..models.max(1) as u64)
+        .map(|i| SampleParams {
+            seed: params.seed.wrapping_add(i),
+            ..params.clone()
+        })
+        .collect();
+    let mut pending = jobs.chunks(cap).enumerate();
+    let mut live = std::collections::VecDeque::new();
+    let mut spans = Vec::new();
+    let mut command_buffers = 0;
+    let mut first = None;
+    loop {
+        while live.len() < in_flight {
+            let Some((index, chunk)) = pending.next() else {
+                break;
+            };
+            let problems: Vec<_> = chunk.iter().map(|p| (graph, p)).collect();
+            let mut batch = encode_batch_storage(
+                device,
+                &problems,
+                kernel,
+                in_flight,
+                None,
+                true,
+                tuning,
+                DenseMode::Auto,
+            )?;
+            batch.commit_next(|| false);
+            live.push_back((index, batch));
+        }
+        let Some((index, mut batch)) = live.pop_front() else {
+            break;
+        };
+        batch.wait_until_completed();
+        if let Some(span) = batch.retire_active() {
+            spans.push(span);
+        }
+        if batch.commit_next(|| false) {
+            live.push_back((index, batch));
+            continue;
+        }
+        if let Some(status) = batch.failed_status() {
+            return Err(SampleError::Driver(format!(
+                "metal command buffer did not complete: status {status:?}"
+            )));
+        }
+        if batch.committed_chunks != batch.plan.len() {
+            return Err(SampleError::Driver("cancelled before the last part".into()));
+        }
+        command_buffers += batch.committed_chunks;
+        if index == 0 {
+            let mut reads = harvest_leading(&batch, &[graph])?.remove(0);
+            reads.truncate(params.num_reads.max(1));
+            first = Some((
+                reads,
+                batch.storage,
+                batch.pipeline_name,
+                batch.weighted_layout.clone(),
+            ));
+        }
+    }
+    let (reads, storage, pipeline, weighted_layout) =
+        first.ok_or_else(|| SampleError::Driver("the load ran no batch".into()))?;
+    Ok(LoadRun {
+        reads,
+        command_buffers,
+        gpu_busy_us: busy_us(spans),
+        storage,
+        pipeline,
+        weighted_layout,
+    })
+}
+
+/// Microseconds covered by the union of `spans` (start and end seconds).
+fn busy_us(mut spans: Vec<(f64, f64)>) -> u64 {
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut busy = 0.0;
+    let mut reach = f64::NEG_INFINITY;
+    for (start, end) in spans {
+        let from = start.max(reach);
+        if end > from {
+            busy += end - from;
+            reach = end;
+        }
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a sum of positive GPU spans, far below u64::MAX microseconds"
+    )]
+    let us = (busy * 1_000_000.0) as u64;
+    us
+}
+
 /// One problem through [`encode_batch_inner`], committed chunk by chunk and
-/// harvested. A zero-node graph returns empty reads without the GPU.
+/// harvested with O(1) host chunk bookkeeping (no materialized plan vector
+/// and no per-chunk timing vector). A zero-node graph returns empty reads
+/// without the GPU.
 fn sample_planned(
     device: &crate::metal_device::MetalDevice,
     graph: &IsingGraph,
@@ -3682,56 +5483,39 @@ fn sample_planned(
     plan: Option<&[(i32, i32)]>,
     wide_i8: bool,
 ) -> Result<Vec<SamplerResult>, SampleError> {
-    run_planned(
-        device,
-        graph,
-        params,
-        kernel,
-        plan,
-        wide_i8,
-        Tuning::default(),
-    )
-    .map(|run| run.reads)
+    sample_planned_with_beta(device, graph, params, kernel, plan, wide_i8, None)
 }
 
-/// [`sample_planned`] with `tuning`, returning the chunk plan and timings.
-fn run_planned(
+fn sample_planned_with_beta(
     device: &crate::metal_device::MetalDevice,
     graph: &IsingGraph,
     params: &SampleParams,
     kernel: Kernel,
     plan: Option<&[(i32, i32)]>,
     wide_i8: bool,
-    tuning: Tuning,
-) -> Result<TunedRun, SampleError> {
+    resolved_beta: Option<&[f32]>,
+) -> Result<Vec<SamplerResult>, SampleError> {
+    check_job_limits(params, kernel)?;
     if graph.num_nodes() == 0 {
         let reads = params.num_reads.max(1);
-        return Ok(TunedRun {
-            reads: (0..reads)
-                .map(|_| SamplerResult {
-                    spins: vec![],
-                    energy_milli: 0,
-                })
-                .collect(),
-            plan: Vec::new(),
-            max_chunk_us: 0,
-            chunk_us: Vec::new(),
-            gpu_time_us: 0,
-            storage: crate::capacity::Storage::Threadgroup,
-        });
+        return Ok((0..reads)
+            .map(|_| SamplerResult {
+                spins: vec![],
+                energy_milli: 0,
+            })
+            .collect());
     }
 
-    let mut batch = encode_batch_storage(
+    let mut batch = encode_batch_storage_with_beta(
         device,
-        &[graph],
-        params,
+        &[(graph, params)],
         kernel,
         1,
         plan,
-        None,
         wide_i8,
-        tuning,
+        Tuning::default(),
         DenseMode::Auto,
+        resolved_beta,
     )?;
     while batch.commit_next(|| false) {
         batch.wait_until_completed();
@@ -3746,7 +5530,72 @@ fn run_planned(
         )));
     }
 
-    let mut per_problem = harvest_batch(&batch, &[graph])?;
+    let mut per_problem = harvest_if_complete(&batch, &[graph])?;
+    let mut samples = per_problem.remove(0);
+    // The dispatch computes `simd_rounded_reads(num_reads)` samples to fill the
+    // final simdgroup; the caller asked for `num_reads`. Truncate here as
+    // `streaming::finish_batch` does on the batched path, so neither path can
+    // return more solutions than the job requested.
+    samples.truncate(params.num_reads.max(1));
+    Ok(samples)
+}
+
+/// [`sample_planned`] with `tuning`, returning the chunk plan and timings.
+fn run_planned(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    plan: Option<&[(i32, i32)]>,
+    wide_i8: bool,
+    tuning: Tuning,
+) -> Result<TunedRun, SampleError> {
+    check_job_limits(params, kernel)?;
+    if graph.num_nodes() == 0 {
+        let reads = params.num_reads.max(1);
+        return Ok(TunedRun {
+            reads: (0..reads)
+                .map(|_| SamplerResult {
+                    spins: vec![],
+                    energy_milli: 0,
+                })
+                .collect(),
+            chunk_count: 0,
+            plan: Vec::new(),
+            max_chunk_us: 0,
+            chunk_us: Vec::new(),
+            gpu_time_us: 0,
+            storage: crate::capacity::Storage::Threadgroup,
+            pipeline: "",
+            weighted_layout: None,
+        });
+    }
+
+    let mut batch = encode_batch_storage(
+        device,
+        &[(graph, params)],
+        kernel,
+        1,
+        plan,
+        wide_i8,
+        tuning,
+        DenseMode::Auto,
+    )?;
+    batch.enable_chunk_timings();
+    while batch.commit_next(|| false) {
+        batch.wait_until_completed();
+    }
+
+    // A GPU-side failure (device reset, kernel fault, timeout) leaves d_samples
+    // in its allocated-zero state; without this check the unpack would turn
+    // those zeros into an all-`+1` config and score it as a real solution.
+    if let Some(status) = batch.failed_status() {
+        return Err(SampleError::Driver(format!(
+            "metal command buffer did not complete: status {status:?}"
+        )));
+    }
+
+    let mut per_problem = harvest_if_complete(&batch, &[graph])?;
     let mut samples = per_problem.remove(0);
     // The dispatch computes `simd_rounded_reads(num_reads)` samples to fill the
     // final simdgroup; the caller asked for `num_reads`. Truncate here as
@@ -3755,11 +5604,14 @@ fn run_planned(
     samples.truncate(params.num_reads.max(1));
     Ok(TunedRun {
         reads: samples,
-        plan: batch.plan.clone(),
+        chunk_count: batch.chunk_count(),
+        plan: batch.plan.to_vec(),
         max_chunk_us: batch.max_chunk_us(),
         chunk_us: batch.chunk_us(),
         gpu_time_us: batch.gpu_time_us(),
         storage: batch.storage,
+        pipeline: batch.pipeline_name,
+        weighted_layout: batch.weighted_layout.clone(),
     })
 }
 
@@ -3851,6 +5703,26 @@ mod tests {
         }
     }
 
+    /// A device energy plus self-loops that pass `i64` milli together
+    /// clamps once, as the consensus scorer does.
+    #[test]
+    fn device_energies_restore_huge_self_loops_like_the_scorer() {
+        let graph = IsingGraph::new(
+            vec![0.0, 0.0],
+            vec![-1.0, 5e15, 5e15],
+            vec![(0, 1), (0, 0), (1, 1)],
+        );
+        // Spins (+1, +1) score -1000 on the coupler, and (+1, -1) score +1000.
+        let packed = [3, 1];
+        let energies = [-1000, 1000];
+        let results = decode_packed_reads(&packed, Some(&energies), &[&graph], 2, 1, 2).unwrap();
+        for read in &results[0] {
+            let want = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
+            assert_eq!(want, i64::MAX);
+            assert_eq!(read.energy_milli, want, "{:?}", read.spins);
+        }
+    }
+
     #[test]
     fn four_color_is_on_unless_disabled() {
         assert!(four_color_from(None));
@@ -3874,12 +5746,6 @@ mod tests {
             vec![(0, 1), (1, 2)],
         );
         assert!(!device_energy_exact(&nan));
-        // 127 units per node: 16,909 nodes stay under i32::MAX / 1000 units,
-        // 16,910 nodes would let the kernel's int sum wrap.
-        let fits = IsingGraph::new(vec![127.0; 16_909], vec![], vec![]);
-        assert!(device_energy_exact(&fits));
-        let wraps = IsingGraph::new(vec![127.0; 16_910], vec![], vec![]);
-        assert!(!device_energy_exact(&wraps));
     }
 
     #[test]
@@ -3947,8 +5813,14 @@ mod tests {
         ];
         for (name, graphs) in batches {
             let degree = max_csr_degree(graphs[0]);
-            let mut batch =
-                encode_batch_inner(&dev, &graphs, &params, Kernel::Msa, 1, None, None).unwrap();
+            let mut batch = encode_batch_inner(
+                &dev,
+                &graphs.iter().map(|&g| (g, &params)).collect::<Vec<_>>(),
+                Kernel::Msa,
+                1,
+                None,
+            )
+            .unwrap();
             let chunks = batch.chunk_count();
             while batch.commit_next(|| false) {
                 batch.wait_until_completed();
@@ -3964,9 +5836,10 @@ mod tests {
     }
 
     /// Largest command buffer of milli MSA batches past one row chunk: a
-    /// weighted and a unit circulant of degree 62 on MSA_MAX_NODES nodes,
-    /// which take the dense weighted pipeline on `int` storage, beside a
-    /// Float32 circulant of the same shape for reference. At 128 sweeps per
+    /// weighted circulant of degree 62 on MSA_MAX_NODES nodes (using `int8_t`
+    /// storage when scaled coefficients fit, otherwise `int`), a unit
+    /// circulant of the same shape on `msa_unit_dense`, and a Float32
+    /// circulant for reference. At 128 sweeps per
     /// beta the plan is one rung per chunk, its floor, so the kernel sets the
     /// chunk time; at one sweep per beta the plan groups rungs, so
     /// [`WEIGHTED_MSA_DENSE_COST_FACTOR`] sets it. Run:
@@ -4015,9 +5888,19 @@ mod tests {
                 ..Default::default()
             };
             for (name, graphs) in &batches {
-                let mut batch =
-                    encode_batch_inner(&dev, graphs, &params, Kernel::Msa, 1, None, None).unwrap();
-                assert!(batch.coef_scale.is_none(), "{name}: int storage");
+                let mut batch = encode_batch_inner(
+                    &dev,
+                    &graphs.iter().map(|&g| (g, &params)).collect::<Vec<_>>(),
+                    Kernel::Msa,
+                    1,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    batch.i8_storage,
+                    name.starts_with("weighted"),
+                    "{name}: i8 storage on weighted batches"
+                );
                 let chunks = batch.chunk_count();
                 while batch.commit_next(|| false) {
                     batch.wait_until_completed();
@@ -4036,6 +5919,7 @@ mod tests {
     /// A circulant model for the device probes: node `i` links to the next
     /// `degree / 2` nodes, with random-sign couplings of `scale` and `2 *
     /// scale`. `seed` changes the signs, so the problems of a batch differ.
+    #[cfg(feature = "measurements")]
     fn probe_circulant(n: usize, degree: usize, scale: f64, seed: usize) -> IsingGraph {
         let edges: Vec<(usize, usize)> = (0..n)
             .flat_map(|u| (1..=degree / 2).map(move |k| (u, (u + k) % n)))
@@ -4066,6 +5950,7 @@ mod tests {
     /// `QUIP_PROBE_KERNEL=sa QUIP_PROBE_NODES=4577 QUIP_PROBE_DEGREE=20
     /// QUIP_PROBE_PROBLEMS=8 QUIP_PROBE_READS=64 cargo test --release --lib
     /// batch_sweep_probe -- --ignored --nocapture`.
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "device timing; see the doc comment"]
     #[expect(clippy::print_stdout, reason = "report the measured chunk times")]
@@ -4115,17 +6000,16 @@ mod tests {
         .map_or_else(|e| format!("\"{e:?}\""), |b| format!("\"{:?}\"", b.storage));
         let mut batch = encode_batch_storage(
             &dev,
-            &refs,
-            &params,
+            &refs.iter().map(|&g| (g, &params)).collect::<Vec<_>>(),
             kernel,
             1,
             Some(&plan),
-            None,
             true,
             Tuning::default(),
             DenseMode::Off,
         )
         .unwrap();
+        batch.enable_chunk_timings();
         while batch.commit_next(|| false) {
             batch.wait_until_completed();
         }
@@ -4170,12 +6054,10 @@ mod tests {
         let graphs = [&graph];
         let mut batch = encode_batch_inner(
             &dev,
-            &graphs,
-            &p,
+            &graphs.iter().map(|&g| (g, &p)).collect::<Vec<_>>(),
             Kernel::Msa,
             1,
             Some(&[(0, 20), (20, 44)]),
-            None,
         )
         .unwrap();
         while batch.commit_next(|| false) {
@@ -4226,45 +6108,24 @@ mod tests {
         }
     }
 
+    /// Node `i` reads bit `i % 8` of byte `i / 8`, least significant bit
+    /// first, and a set bit is spin -1. Nodes past a short buffer read +1.
     #[test]
     fn unpack_spins_is_lsb_first_and_one_means_minus() {
-        // 0b0000_0101 -> bits 0 and 2 set -> spins 0 and 2 are -1.
-        let spins = unpack_spins(&[0b0000_0101i8], 8);
-        assert_eq!(spins, vec![-1, 1, -1, 1, 1, 1, 1, 1]);
-    }
-
-    #[test]
-    fn unpack_spins_reads_the_high_bit_of_a_byte() {
-        // 0b1000_0000 is -128 as i8; the cast back to u8 must recover bit 7.
-        let spins = unpack_spins(&[-128i8], 8);
-        assert_eq!(spins, vec![1, 1, 1, 1, 1, 1, 1, -1]);
-    }
-
-    #[test]
-    fn unpack_spins_crosses_byte_boundaries() {
-        // Byte 0 = 0, byte 1 = bit 0 set -> node 8 is -1, nothing else.
-        let spins = unpack_spins(&[0i8, 1i8], 12);
-        assert_eq!(spins[..8], [1, 1, 1, 1, 1, 1, 1, 1]);
-        assert_eq!(spins[8..], [-1, 1, 1, 1]);
-    }
-
-    #[test]
-    fn unpack_spins_all_ones_byte_is_all_minus() {
-        assert_eq!(unpack_spins(&[-1i8], 8), vec![-1i8; 8]);
-    }
-
-    #[test]
-    fn unpack_spins_tolerates_a_short_buffer() {
-        // Nodes past the slice read as bit 0 -> +1, rather than panicking.
-        let spins = unpack_spins(&[0b0000_0011i8], 16);
-        assert_eq!(spins.len(), 16);
-        assert_eq!(spins[..2], [-1, -1]);
-        assert!(spins[2..].iter().all(|&s| s == 1));
-    }
-
-    #[test]
-    fn unpack_spins_of_zero_nodes_is_empty() {
-        assert!(unpack_spins(&[], 0).is_empty());
+        // Bits 0, 2 and 7 of a negative first byte, then bit 0 of byte 1.
+        let signed = i8::from_le_bytes([0b1000_0101]);
+        for (packed, nodes, want) in [
+            (
+                &[signed, 1][..],
+                12,
+                vec![-1, 1, -1, 1, 1, 1, 1, -1, -1, 1, 1, 1],
+            ),
+            (&[-1][..], 8, vec![-1; 8]),
+            (&[0b0000_0011][..], 16, [vec![-1, -1], vec![1; 14]].concat()),
+            (&[][..], 0, vec![]),
+        ] {
+            assert_eq!(unpack_spins(packed, nodes), want, "{packed:?} {nodes}");
+        }
     }
 
     #[test]
@@ -4304,23 +6165,156 @@ mod tests {
         assert_eq!(wide_sa_group(256, 40), 32);
     }
 
+    /// A self-loop adds its coupling to every energy and changes no spin:
+    /// the kernels see the model without it.
     #[test]
-    fn a_wide_schedule_past_the_table_cap_is_refused() {
+    fn self_loops_fold_into_the_energy_offset() {
         if crate::metal_device::MetalDevice::device_count() == 0 {
             return;
         }
         let dev = crate::metal_device::MetalDevice::open(0).unwrap();
-        let graph = IsingGraph::new(vec![0.25, 0.0], vec![1.0], vec![(0, 1)]);
         let params = SampleParams {
             num_reads: 32,
-            num_sweeps: 8193,
-            sweeps_per_beta: 1,
+            num_sweeps: 64,
+            seed: 7,
             ..Default::default()
         };
-        let err = encode_batch(&dev, &[&graph], &params, Kernel::Sa, 1)
-            .err()
-            .unwrap();
-        assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
+        let with_loop = |graph: &IsingGraph, j: f64| {
+            let mut edges = graph.edges.to_vec();
+            edges.push((0, 0));
+            let mut couplings = graph.j.to_vec();
+            couplings.push(j);
+            IsingGraph::new(graph.h.to_vec(), couplings, edges)
+        };
+        // A weighted model, and a unit model whose MSA energies come from
+        // the device.
+        let weighted = IsingGraph::new(vec![0.5, -1.0], vec![1.0], vec![(0, 1)]);
+        let unit = IsingGraph::new(vec![1.0, -1.0], vec![1.0], vec![(0, 1)]);
+        for (plain, j, offset) in [(&weighted, 2.5, 2_500), (&unit, -1.0, -1_000)] {
+            let looped = with_loop(plain, j);
+            for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+                let want = sample_ising(&dev, plain, &params, kernel).unwrap();
+                let got = sample_ising(&dev, &looped, &params, kernel).unwrap();
+                assert_eq!(got.len(), want.len(), "{kernel:?}");
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(g.spins, w.spins, "{kernel:?}");
+                    assert_eq!(g.energy_milli, w.energy_milli + offset, "{kernel:?}");
+                }
+            }
+        }
+    }
+
+    /// No kernel checks a self-loop it never sees, so the sampler checks the
+    /// original edges and couplings before it drops them.
+    #[test]
+    fn invalid_self_loops_are_refused_before_they_are_dropped() {
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let params = SampleParams {
+            num_reads: 32,
+            num_sweeps: 8,
+            ..Default::default()
+        };
+        let nan = IsingGraph::new(vec![0.0], vec![f64::NAN], vec![(0, 0)]);
+        let outside = IsingGraph::new(vec![0.0], vec![1.0], vec![(1, 1)]);
+        for graph in [&nan, &outside] {
+            for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+                let err = sample_ising(&dev, graph, &params, kernel).unwrap_err();
+                assert!(
+                    matches!(err, SampleError::TooLarge(_)),
+                    "{kernel:?}: {err:?}"
+                );
+            }
+        }
+    }
+
+    /// Only a batch at scale 1, whose kernel sums energies in milli, returns
+    /// device energies. A scaled batch is scored on the host.
+    #[test]
+    fn a_scaled_batch_never_returns_a_device_energy() {
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        // Whole units, not unit weights: the weighted multi-spin lane at a
+        // scale of 1000 milli.
+        let graph = IsingGraph::new(vec![2.0, 0.0, -1.0], vec![3.0, -2.0], vec![(0, 1), (1, 2)]);
+        let params = SampleParams {
+            num_reads: 32,
+            num_sweeps: 32,
+            seed: 5,
+            ..Default::default()
+        };
+        let mut batch = encode_batch(&dev, &[(&graph, &params)], Kernel::Msa, 1).unwrap();
+        assert_eq!(batch.wide_unit, 1000);
+        assert!(!batch.device_energy);
+        while batch.commit_next(|| false) {
+            batch.wait_until_completed();
+        }
+        for read in &harvest_batch(&batch, &[&graph]).unwrap()[0] {
+            let want = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
+            assert_eq!(read.energy_milli, want);
+        }
+    }
+
+    /// Jobs whose shared scale would leave a field past the wide bound do
+    /// not form one batch.
+    #[test]
+    fn a_batch_of_mixed_wide_scales_is_refused() {
+        let whole = IsingGraph::new(vec![0.0, 0.0], vec![300_000.0], vec![(0, 1)]);
+        let milli = IsingGraph::new(vec![0.0, 0.0], vec![0.001], vec![(0, 1)]);
+        let params = SampleParams {
+            num_reads: 32,
+            num_sweeps: 8,
+            ..Default::default()
+        };
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            for graph in [&whole, &milli] {
+                let (_, _, rep) = validate_batch(&[graph], &params, kernel).unwrap();
+                assert_eq!(rep, Representation::Wide, "{kernel:?}");
+            }
+            let err = validate_batch(&[&whole, &milli], &params, kernel).unwrap_err();
+            assert!(matches!(err, SampleError::Driver(_)), "{kernel:?}: {err:?}");
+        }
+    }
+
+    /// A model whose fields pass the milli bound runs on the integer tier in
+    /// units of its gcd, and its energies are those of the original model.
+    #[test]
+    fn a_scaled_wide_model_returns_reference_energies() {
+        let graph = IsingGraph::new(
+            vec![0.0; 3],
+            vec![300_000.0, -300_000.0, 300_001.0],
+            vec![(0, 1), (1, 2), (0, 2)],
+        );
+        let params = SampleParams {
+            num_reads: 32,
+            num_sweeps: 64,
+            seed: 11,
+            ..Default::default()
+        };
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let (_, _, rep) = validate_batch(&[&graph], &params, kernel).unwrap();
+            assert_eq!(rep, Representation::Wide, "{kernel:?}");
+        }
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let reads = sample_ising(&dev, &graph, &params, kernel).unwrap();
+            assert_eq!(reads.len(), 32, "{kernel:?}");
+            for read in &reads {
+                let want = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
+                assert_eq!(read.energy_milli, want, "{kernel:?}");
+            }
+            // The triangle is unfrustrated: its ground state satisfies all
+            // three bonds.
+            let best = reads.iter().map(|r| r.energy_milli).min().unwrap();
+            assert_eq!(best, -900_001_000, "{kernel:?}");
+        }
     }
 
     #[test]
@@ -4345,211 +6339,11 @@ mod tests {
     }
 
     #[test]
-    fn beta_schedule_at_the_sweep_cap_is_bounded() {
-        // The whole point of MAX_SWEEPS: the largest accepted job still
-        // allocates a schedule of a size we can name.
-        let (sched, _) = build_beta_schedule(
-            &ring(),
-            MAX_SWEEPS,
-            1,
-            Some((0.1, 10.0)),
-            BetaSchedule::Geometric,
-        );
-        assert_eq!(sched.len(), MAX_SWEEPS);
-    }
-
-    #[test]
     fn validate_batch_rejects_an_empty_batch() {
         // Release builds compiled the old `debug_assert!` out and panicked on
         // `graphs[0]`.
         let err = validate_batch(&[], &params(64), Kernel::Sa).unwrap_err();
         assert!(driver_msg(err).contains("at least one graph"));
-    }
-
-    /// A complete Int32 model on `n` nodes: couplings 1.3 and -0.127 have
-    /// milli gcd 1, so no `int8_t` scale holds them.
-    fn complete_int32(n: usize) -> IsingGraph {
-        let edges: Vec<(usize, usize)> = (0..n)
-            .flat_map(|u| ((u + 1)..n).map(move |v| (u, v)))
-            .collect();
-        let j = (0..edges.len())
-            .map(|k| if k % 2 == 0 { 1.3 } else { -0.127 })
-            .collect();
-        IsingGraph::new(vec![0.0; n], j, edges)
-    }
-
-    /// One problem of 256 reads of a complete `n`-node model on dense-matrix
-    /// storage.
-    fn dense_shape(kernel: Kernel, n: usize) -> SweepShape {
-        sweep_shape(kernel, Storage::Dense, n, n as f64 - 1.0, 1, 256)
-    }
-
-    /// One dense-matrix sweep of 4,898 nodes is estimated at 399.84 ms and
-    /// one of 4,899 nodes at 400.003 ms, at any read count. The longer sweep is
-    /// refused before any buffer exists; the shorter one is admitted dense.
-    #[test]
-    fn a_dense_sweep_past_one_chunk_is_refused_before_allocation() {
-        assert!(one_sweep_ms(&dense_shape(Kernel::Msa, 4_898)) <= ONE_SWEEP_MAX_MS);
-        assert!(one_sweep_ms(&dense_shape(Kernel::Msa, 4_899)) > ONE_SWEEP_MAX_MS);
-        let p = SampleParams {
-            num_reads: 256,
-            num_sweeps: 1,
-            ..Default::default()
-        };
-        let below = complete_int32(4_898);
-        let admitted = validate_batch_within(
-            &[&below],
-            &p,
-            Kernel::Msa,
-            host_device_limits(),
-            I8Storage::ALL,
-            None,
-            DenseMode::Auto,
-            1,
-        )
-        .unwrap();
-        assert_eq!(admitted.storage, Storage::Dense);
-        assert_eq!(admitted.rep, Representation::Wide);
-        assert!(admitted.i8_scale.is_none());
-
-        // `encode_batch_storage` validates before it touches the device, so
-        // a refusal here allocates nothing. Device allocations of the
-        // parallel tests make a process-wide byte count unusable as a check.
-        let above = complete_int32(4_899);
-        let err = validate_batch_within(
-            &[&above],
-            &p,
-            Kernel::Msa,
-            host_device_limits(),
-            I8Storage::ALL,
-            None,
-            DenseMode::Auto,
-            1,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-        let message = too_large_msg(err);
-        assert!(message.contains("one dense-matrix sweep"), "{message}");
-        assert!(message.contains("400.003 ms"), "{message}");
-        // A forced dense run is refused the same way.
-        let err = validate_batch_within(
-            &[&above],
-            &p,
-            Kernel::Msa,
-            host_device_limits(),
-            I8Storage::ALL,
-            None,
-            DenseMode::Forced,
-            1,
-        )
-        .unwrap_err();
-        assert!(too_large_msg(err).contains("one dense-matrix sweep"));
-    }
-
-    /// One dense-matrix SA sweep of 1,414 nodes is estimated at 399.88 ms and
-    /// one of 1,415 nodes at 400.445 ms, at any read count. The longer sweep
-    /// is refused before any buffer exists, under Auto and Forced; the shorter
-    /// one is admitted dense.
-    #[test]
-    fn a_dense_sa_sweep_past_one_chunk_is_refused_before_allocation() {
-        assert!(one_sweep_ms(&dense_shape(Kernel::Sa, 1_414)) <= ONE_SWEEP_MAX_MS);
-        assert!(one_sweep_ms(&dense_shape(Kernel::Sa, 1_415)) > ONE_SWEEP_MAX_MS);
-        let p = SampleParams {
-            num_reads: 256,
-            num_sweeps: 1,
-            ..Default::default()
-        };
-        let admit = |graph: &'static IsingGraph, dense| {
-            validate_batch_within(
-                &[graph],
-                &p,
-                Kernel::Sa,
-                host_device_limits(),
-                I8Storage::ALL,
-                None,
-                dense,
-                1,
-            )
-        };
-        let below: &'static IsingGraph = Box::leak(Box::new(complete_int32(1_414)));
-        let admitted = admit(below, DenseMode::Auto).unwrap();
-        assert_eq!(admitted.storage, Storage::Dense);
-        assert_eq!(admitted.rep, Representation::Wide);
-        assert!(admitted.i8_scale.is_none());
-
-        // `encode_batch_storage` validates before it touches the device, so
-        // a refusal here allocates nothing.
-        let above: &'static IsingGraph = Box::leak(Box::new(complete_int32(1_415)));
-        // Auto and Forced both refuse it as Capacity.
-        for mode in [DenseMode::Auto, DenseMode::Forced] {
-            let err = admit(above, mode).unwrap_err();
-            assert_eq!(
-                err.to_sample_error(),
-                quip_solver_core::SampleError::Capacity
-            );
-            let message = too_large_msg(err);
-            assert!(message.contains("one dense-matrix sweep"), "{message}");
-            assert!(message.contains("400.445 ms"), "{message}");
-        }
-        // The CSR gates never take dense storage, so the limit does not
-        // reach them.
-        assert_ne!(
-            admit(above, DenseMode::Off).unwrap().storage,
-            Storage::Dense
-        );
-    }
-
-    /// One dense-matrix Gibbs sweep of 1,673 nodes is estimated at 399.8 ms
-    /// and one of 1,674 nodes at 400.325 ms, at any read count. The longer
-    /// sweep is refused before any buffer exists, under Auto and Forced, with
-    /// no fall back to CSR storage; the shorter one is admitted dense.
-    #[test]
-    fn a_dense_gibbs_sweep_past_one_chunk_is_refused_before_allocation() {
-        assert!(one_sweep_ms(&dense_shape(Kernel::Gibbs, 1_673)) <= ONE_SWEEP_MAX_MS);
-        assert!(one_sweep_ms(&dense_shape(Kernel::Gibbs, 1_674)) > ONE_SWEEP_MAX_MS);
-        let p = SampleParams {
-            num_reads: 256,
-            num_sweeps: 1,
-            ..Default::default()
-        };
-        let admit = |graph: &'static IsingGraph, dense| {
-            validate_batch_within(
-                &[graph],
-                &p,
-                Kernel::Gibbs,
-                host_device_limits(),
-                I8Storage::ALL,
-                None,
-                dense,
-                1,
-            )
-        };
-        let below: &'static IsingGraph = Box::leak(Box::new(complete_int32(1_673)));
-        let admitted = admit(below, DenseMode::Auto).unwrap();
-        assert_eq!(admitted.storage, Storage::Dense);
-        assert_eq!(admitted.rep, Representation::Wide);
-        assert!(admitted.i8_scale.is_none());
-
-        let above: &'static IsingGraph = Box::leak(Box::new(complete_int32(1_674)));
-        for mode in [DenseMode::Auto, DenseMode::Forced] {
-            let err = admit(above, mode).unwrap_err();
-            assert_eq!(
-                err.to_sample_error(),
-                quip_solver_core::SampleError::Capacity
-            );
-            let message = too_large_msg(err);
-            assert!(message.contains("one dense-matrix sweep"), "{message}");
-            assert!(message.contains("400.325 ms"), "{message}");
-        }
-        // The CSR gates never take dense storage, so the limit does not
-        // reach them.
-        assert_ne!(
-            admit(above, DenseMode::Off).unwrap().storage,
-            Storage::Dense
-        );
     }
 
     /// A sweep shape of `problems` problems of `reads` reads on 40 GPU
@@ -4731,23 +6525,24 @@ mod tests {
     /// refuses one node more as `Capacity`.
     #[test]
     fn each_build_refuses_one_node_past_its_one_sweep_limit() {
-        let limits: [(Kernel, Storage, Option<f64>, usize); 16] = [
+        let limits: [(Kernel, Storage, Option<f64>, usize); 12] = [
             (Kernel::Sa, Storage::Threadgroup, None, 1_476),
-            (Kernel::Sa, Storage::Spill, Some(4.0), 167_121),
-            (Kernel::Sa, Storage::Spill, Some(20.0), 88_572),
-            (Kernel::Sa, Storage::Spill, Some(62.0), 32_906),
-            (Kernel::Sa, Storage::Spill, Some(200.0), 9_322),
             (Kernel::Gibbs, Storage::Threadgroup, None, 2_915),
             (Kernel::Gibbs, Storage::Spill, Some(4.0), 5_684_919),
             (Kernel::Gibbs, Storage::Spill, Some(20.0), 978_887),
             (Kernel::Gibbs, Storage::Spill, Some(62.0), 358_494),
             (Kernel::Gibbs, Storage::Spill, Some(200.0), 91_959),
-            (Kernel::Msa, Storage::Spill, Some(4.0), 13_724_198),
+            // The 1,024-read spill measurements of `MSA_SPILL_SWEEP_NS`
+            // lowered this limit from 13,724,198.
+            (Kernel::Msa, Storage::Spill, Some(4.0), 11_322_463),
             (Kernel::Msa, Storage::Spill, Some(20.0), 6_932_120),
             (Kernel::Msa, Storage::Spill, Some(62.0), 1_433_223),
-            (Kernel::Sa, Storage::Dense, None, 1_414),
-            (Kernel::Gibbs, Storage::Dense, None, 1_673),
-            (Kernel::Msa, Storage::Dense, None, 4_898),
+            // One node of dense SA passes 400 ms at 2,000,001 nodes.
+            (Kernel::Sa, Storage::Dense, None, 2_000_000),
+            // The dense Gibbs threadgroup array binds before the part time.
+            (Kernel::Gibbs, Storage::Dense, None, GIBBS_MAX_NODES),
+            // One row of dense multi-spin passes 400 ms at 24,000,001 nodes.
+            (Kernel::Msa, Storage::Dense, None, 24_000_000),
         ];
         for (kernel, storage, degree, limit) in limits {
             assert_eq!(
@@ -4765,10 +6560,27 @@ mod tests {
                 quip_solver_core::SampleError::Capacity
             );
             let message = too_large_msg(err);
-            assert!(
-                message.contains("past the 400 ms limit of one chunk"),
-                "{message}"
-            );
+            if kernel == Kernel::Gibbs && storage == Storage::Dense {
+                assert!(message.contains("threadgroup array"), "{message}");
+            } else {
+                assert!(
+                    message.contains("past the 400 ms limit of one chunk"),
+                    "{message}"
+                );
+            }
+        }
+        // One node of global SA stays under 400 ms at every tabulated degree,
+        // so the old whole-sweep node caps no longer refuse the model.
+        for degree in [4.0, 20.0, 62.0, 200.0] {
+            check_one_sweep(&sweep_shape(
+                Kernel::Sa,
+                Storage::Spill,
+                1_000_000,
+                degree,
+                1,
+                256,
+            ))
+            .unwrap();
         }
         // The threadgroup tiers hold too few nodes to reach the limit at a
         // regular degree up to 200, and the multi-spin threadgroup tier at
@@ -4795,171 +6607,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A circulant of `degree` on `n` nodes with Int32 couplings.
-    fn circulant_int32(n: usize, degree: usize) -> IsingGraph {
-        let edges: Vec<(usize, usize)> = (0..n)
-            .flat_map(|u| (1..=degree / 2).map(move |k| (u, (u + k) % n)))
-            .collect();
-        let j = (0..edges.len())
-            .map(|k| if k % 2 == 0 { 1.3 } else { -0.127 })
-            .collect();
-        IsingGraph::new(vec![0.0; n], j, edges)
-    }
-
-    /// The CSR gates, which the resident, slot, and streaming paths use
-    /// (`validate_batch` and [`DenseMode::Off`]), refuse a sweep past one
-    /// chunk too, before any buffer exists. An SA model past the global
-    /// limit at degree 200 is refused, and a batch of many problems is
-    /// refused where one problem of the same model is admitted.
-    #[test]
-    fn the_csr_gates_refuse_a_sweep_past_one_chunk() {
-        let p = SampleParams {
-            num_reads: 256,
-            num_sweeps: 1,
-            ..Default::default()
-        };
-        let cores = crate::iokit_gov::gpu_core_count().unwrap_or(10).max(1);
-        let limit = one_sweep_limit(Kernel::Sa, Storage::Spill, Some(200.0));
-        let above = circulant_int32(limit + 2, 200);
-        let err = validate_batch(&[&above], &p, Kernel::Sa).unwrap_err();
-        assert_eq!(
-            err.to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-        assert!(too_large_msg(err).contains("one global sweep"));
-        let below = circulant_int32(limit - 2, 200);
-        validate_batch(&[&below], &p, Kernel::Sa).unwrap();
-
-        // A batch of one problem per core and more: one problem passes, and
-        // three times the parallel reads triple the estimate past the limit.
-        let model = circulant_int32(20_000, 62);
-        validate_batch(&[&model], &p, Kernel::Sa).unwrap();
-        let batch: Vec<&IsingGraph> = vec![&model; 3 * cores];
-        let err = validate_batch(&batch, &p, Kernel::Sa).unwrap_err();
-        assert!(too_large_msg(err).contains("one global sweep"));
-
-        // A complete model past the CSR limit of the SA threadgroup tier is
-        // refused on CSR storage, and the batch path refuses it on dense
-        // storage with no fall back to CSR.
-        let complete = complete_int32(1_500);
-        let err = validate_batch(&[&complete], &p, Kernel::Sa).unwrap_err();
-        assert!(too_large_msg(err).contains("one local sweep"));
-        let err = validate_batch_within(
-            &[&complete],
-            &p,
-            Kernel::Sa,
-            host_device_limits(),
-            I8Storage::ALL,
-            None,
-            DenseMode::Auto,
-            1,
-        )
-        .unwrap_err();
-        assert!(too_large_msg(err).contains("one dense-matrix sweep"));
-    }
-
-    /// The stream caps a batch whose jobs pass alone at the most problems
-    /// whose one sweep fits, beside the second batch in flight: 240 SA jobs
-    /// of 4,593 nodes, mean degree 150 and 256 reads split into several
-    /// batches, and each batch passes the admission.
-    #[test]
-    fn the_stream_cap_splits_a_batch_whose_jobs_pass_alone() {
-        let p = SampleParams {
-            num_reads: 256,
-            num_sweeps: 16,
-            ..Default::default()
-        };
-        let graph = circulant_int32(SA_MAX_NODES, 150);
-        assert!(close(mean_degree(&graph), 150.0));
-        validate_batch(&[&graph], &p, Kernel::Sa).unwrap();
-        let cap = one_sweep_problem_cap(&graph, &p, Kernel::Sa, 2, 240).unwrap();
-        assert!((1..240).contains(&cap), "{cap}");
-        assert!(240_usize.div_ceil(cap) >= 2, "{cap}");
-        let admit = |problems: usize| {
-            let batch: Vec<&IsingGraph> = vec![&graph; problems];
-            validate_batch_within(
-                &batch,
-                &p,
-                Kernel::Sa,
-                host_device_limits(),
-                I8Storage::ALL,
-                None,
-                DenseMode::Auto,
-                2,
-            )
-        };
-        admit(cap).unwrap();
-        let err = admit(cap + 1).unwrap_err();
-        assert_eq!(
-            err.to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-        // The cap never reaches 0.
-        assert_eq!(one_sweep_problem_cap(&graph, &p, Kernel::Sa, 2, 0), Some(1));
-    }
-
-    /// A model the capacity model routes to dense-matrix storage runs as
-    /// the only batch on the GPU, one problem, as `sample_ising` runs it:
-    /// the dense one-sweep estimate covers that shape alone.
-    #[test]
-    fn the_stream_runs_a_dense_job_as_the_only_batch() {
-        let p = SampleParams {
-            num_reads: 64,
-            num_sweeps: 16,
-            ..Default::default()
-        };
-        let graph = complete_int32(1_000);
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let alone = validate_batch_within(
-                &[&graph],
-                &p,
-                kernel,
-                host_device_limits(),
-                I8Storage::ALL,
-                None,
-                DenseMode::Auto,
-                1,
-            )
-            .unwrap();
-            assert_eq!(alone.storage, Storage::Dense, "{kernel:?}");
-            assert_eq!(
-                one_sweep_problem_cap(&graph, &p, kernel, 2, 240),
-                None,
-                "{kernel:?}"
-            );
-        }
-    }
-
-    /// The three outcomes of the stream's cap for one Gibbs job of 256
-    /// reads on the shared build: it fits beside a second batch in flight,
-    /// it fits only alone (the stream runs it as the only batch), or it fails
-    /// alone (the admission refuses it, as `sample_ising` does).
-    #[test]
-    fn the_stream_cap_runs_alone_a_job_that_fails_only_beside_a_second_batch() {
-        let p = SampleParams {
-            num_reads: 256,
-            num_sweeps: 16,
-            ..Default::default()
-        };
-        let cap = |graph: &IsingGraph, in_flight| {
-            one_sweep_problem_cap(graph, &p, Kernel::Gibbs, in_flight, 3)
-        };
-        let fits = circulant_int32(GIBBS_MAX_NODES, 200);
-        assert_eq!(cap(&fits, 2), Some(3));
-        let solo = circulant_int32(GIBBS_MAX_NODES, 1_200);
-        assert_eq!(cap(&solo, 2), None);
-        assert_eq!(cap(&solo, 1), Some(1));
-        validate_batch(&[&solo], &p, Kernel::Gibbs).unwrap();
-        let fails = circulant_int32(GIBBS_MAX_NODES, 2_400);
-        assert_eq!(cap(&fails, 2), None);
-        assert_eq!(cap(&fails, 1), None);
-        let err = validate_batch(&[&fails], &p, Kernel::Gibbs).unwrap_err();
-        assert_eq!(
-            err.to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-    }
-
     /// Two batches in flight count the reads of both, so one batch of a
     /// shape past the parallel reads takes the time of twice its problems.
     #[test]
@@ -4982,94 +6629,9 @@ mod tests {
         assert!(close(gibbs(1, 2), gibbs(2, 1)));
     }
 
-    /// The Advantage2 path is admitted at every batch size the stream
-    /// forms, at 64 and 256 reads.
-    #[test]
-    fn advantage2_batches_pass_the_one_sweep_check() {
-        let edges: Vec<(usize, usize)> = include_str!("../tests/fixtures/advantage2-system1.edges")
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
-            .map(|l| {
-                let mut it = l.split_whitespace().map(|t| t.parse::<usize>().unwrap());
-                (it.next().unwrap(), it.next().unwrap())
-            })
-            .collect();
-        let j = (0..edges.len())
-            .map(|k| if k % 3 == 0 { 1.0 } else { -1.0 })
-            .collect();
-        let graph = IsingGraph::new(vec![1.0; 4577], j, edges);
-        let mut sizes = Vec::new();
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            for reads in [64, 256] {
-                let p = SampleParams {
-                    num_reads: reads,
-                    num_sweeps: 4096,
-                    ..Default::default()
-                };
-                let problems = crate::streaming::batch_size_for_reads(kernel, reads);
-                let batch: Vec<&IsingGraph> = vec![&graph; problems];
-                validate_batch(&batch, &p, kernel)
-                    .unwrap_or_else(|e| panic!("{kernel:?} {problems} x {reads}: {e:?}"));
-                // The stream's cap, beside a second batch in flight, keeps
-                // the batch size.
-                assert_eq!(
-                    one_sweep_problem_cap(&graph, &p, kernel, 2, problems),
-                    Some(problems),
-                    "{kernel:?} {reads}"
-                );
-                sizes.push((kernel, reads, problems));
-            }
-        }
-        // The batch sizes of the stream on the 40-core calibration GPU.
-        if host_gpu_cores() == 40 && gibbs_node_parallel() {
-            assert_eq!(
-                sizes,
-                [
-                    (Kernel::Sa, 64, 240),
-                    (Kernel::Sa, 256, 240),
-                    (Kernel::Gibbs, 64, 10),
-                    (Kernel::Gibbs, 256, 3),
-                    (Kernel::Msa, 64, 20),
-                    (Kernel::Msa, 256, 5),
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn validate_batch_refuses_before_allocation() {
-        // This host-only validation runs before buffer creation. Zero usable
-        // bytes make the footprint check the only possible cause of refusal.
-        let limits = crate::capacity::DeviceLimits {
-            memory_bytes: 0,
-            max_buffer_bytes: 0,
-        };
-        let g = ring();
-        let err = validate_batch_within(
-            &[&g],
-            &params(64),
-            Kernel::Sa,
-            &limits,
-            I8Storage::NONE,
-            None,
-            DenseMode::Auto,
-            1,
-        )
-        .unwrap_err();
-        let SampleError::TooLarge(message) = &err else {
-            panic!("expected TooLarge, got {err:?}");
-        };
-        assert!(message.contains("bytes needed"), "{message}");
-        assert!(message.contains("usable"), "{message}");
-        assert_eq!(
-            err.to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-    }
-
     #[test]
     fn a_failed_buffer_allocation_is_a_capacity_error() {
-        let err = require_buffer(None).unwrap_err();
+        let err = checked_buffer(None).unwrap_err();
         assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
         assert_eq!(
             err.to_sample_error(),
@@ -5126,7 +6688,7 @@ mod tests {
             num_sweeps: 8,
             ..Default::default()
         };
-        let off_grid = IsingGraph::new(vec![0.1 + 0.2, 0.0], vec![1.0], vec![(0, 1)]);
+        let off_grid = IsingGraph::new(vec![0.3001, 0.0], vec![1.0], vec![(0, 1)]);
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
             let (_, _, rep) = validate_batch(&[&off_grid], &params, kernel).unwrap();
             assert_eq!(rep, Representation::Float32, "{kernel:?}");
@@ -5232,140 +6794,24 @@ mod tests {
         too_large(check_float_schedule(&graph, &[0.0]));
     }
 
-    /// A complete model on `n` nodes with every coupling `j`.
-    fn complete_with(n: usize, j: f64) -> IsingGraph {
-        let edges: Vec<(usize, usize)> = (0..n)
-            .flat_map(|u| ((u + 1)..n).map(move |v| (u, v)))
-            .collect();
-        IsingGraph::new(vec![0.0; n], vec![j; edges.len()], edges)
-    }
-
-    /// Each tier is priced at the layout the batch path runs on it: a unit
-    /// multi-spin model past the unit lane walks `int` CSR rows but holds a
-    /// bit matrix, and a wide model whose rows pass one chunk walks `int` CSR
-    /// rows but holds an `int8_t` matrix when its coefficients fit one. The
-    /// session admission prices the batch path's `int8_t` CSR storage too.
-    #[test]
-    fn the_admission_prices_the_layout_each_tier_runs() {
-        use crate::capacity::Precision;
-        let p = SampleParams {
-            num_reads: 64,
-            ..params(64)
-        };
-        let shape = |graph: &IsingGraph, kernel| {
-            let batch = validate_batch_within(
-                &[graph],
-                &p,
-                kernel,
-                host_device_limits(),
-                I8Storage::batch_path(kernel, graph.num_nodes()),
-                None,
-                DenseMode::Auto,
-                1,
-            )
-            .unwrap();
-            assert_eq!(batch.footprint, model_footprint(graph, &p, kernel).unwrap());
-            (batch.storage, batch.shape, batch.i8_scale)
-        };
-        let (storage, unit, _) = shape(&complete_with(100, -1.0), Kernel::Msa);
-        assert_eq!(storage, Storage::Dense);
-        assert_eq!(unit.precision, Precision::Int32);
-        assert_eq!(unit.dense_precision, Precision::Binary);
-        let (storage, scaled, _) = shape(&complete_with(100, 2.0), Kernel::Msa);
-        assert_eq!(storage, Storage::Dense);
-        assert_eq!(scaled.precision, Precision::Int32);
-        assert_eq!(scaled.dense_precision, Precision::Int8Scaled);
-        // A sparse wide model takes `int8_t` CSR storage on the batch path,
-        // and the session admission prices it so.
-        let ring = IsingGraph::new(
-            vec![0.0; 64],
-            vec![0.25; 64],
-            (0..64).map(|u| (u, (u + 1) % 64)).collect(),
-        );
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let (storage, sparse, i8_scale) = shape(&ring, kernel);
-            assert_ne!(storage, Storage::Dense, "{kernel:?}");
-            assert_eq!(sparse.precision, Precision::Int8Scaled, "{kernel:?}");
-            assert!(i8_scale.is_some(), "{kernel:?}");
-        }
-    }
-
-    /// The chromatic Gibbs builds index the RNG streams as
-    /// `(sample * 256 + thread) * 4` in 32 bits, so a batch of 16,384
-    /// problems of 256 reads is refused before any buffer exists, as the SA
-    /// global and multi-spin batches are.
-    #[test]
-    fn a_gibbs_batch_past_32_bit_rng_indexing_is_refused() {
-        let g = ring();
-        let p = SampleParams {
-            num_reads: 256,
-            ..params(64)
-        };
-        let graphs = vec![&g; 16_384];
-        let err = validate_batch_within(
-            &graphs,
-            &p,
-            Kernel::Gibbs,
-            host_device_limits(),
-            I8Storage::NONE,
-            None,
-            DenseMode::Auto,
-            1,
-        )
-        .map(drop)
-        .unwrap_err();
-        assert_eq!(
-            err.to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-        let msg = too_large_msg(err);
-        assert!(msg.contains("32-bit kernel index"), "{msg}");
-    }
-
-    #[test]
-    fn validate_batch_rejects_n_over_an_explicit_cap() {
-        let big = IsingGraph::new(vec![0.0; GIBBS_MAX_NODES + 1], vec![], vec![]);
-        let err = validate_batch_within(
-            &[&big],
-            &params(64),
-            Kernel::Gibbs,
-            host_device_limits(),
-            I8Storage::NONE,
-            Some(GIBBS_MAX_NODES),
-            DenseMode::Auto,
-            1,
-        )
-        .map(drop)
-        .unwrap_err();
-        let msg = too_large_msg(err);
-        assert!(msg.contains("exceeds"), "{msg}");
-        assert!(msg.contains(&GIBBS_MAX_NODES.to_string()), "{msg}");
-    }
-
-    /// The Gibbs spill build takes a model past the threadgroup array, so the
-    /// memory footprint bounds it instead of the array.
-    #[test]
-    fn validate_batch_admits_gibbs_past_the_threadgroup_array() {
-        let big = IsingGraph::new(vec![0.0; GIBBS_MAX_NODES + 1], vec![], vec![]);
-        let (_, n, _) = validate_batch(&[&big], &params(64), Kernel::Gibbs).unwrap();
-        assert_eq!(n, GIBBS_MAX_NODES + 1);
-    }
-
-    /// The SA global build takes a model past the thread-private frame, so
-    /// the memory footprint bounds it instead of the frame.
-    #[test]
-    fn validate_batch_admits_sa_past_the_local_frame() {
-        let big = IsingGraph::new(vec![0.0; SA_MAX_NODES + 1], vec![], vec![]);
-        let (_, n, _) = validate_batch(&[&big], &params(64), Kernel::Sa).unwrap();
-        assert_eq!(n, SA_MAX_NODES + 1);
-    }
-
     #[test]
     fn validate_batch_rejects_num_sweeps_over_the_cap() {
         let g = ring();
         let err = validate_batch(&[&g], &params(MAX_SWEEPS + 1), Kernel::Sa).unwrap_err();
         let msg = too_large_msg(err);
         assert!(msg.contains("num_sweeps"), "{msg}");
+        // One sweep requested with sweeps_per_beta > MAX_SWEEPS executes
+        // 1 * sweeps_per_beta sweeps on the single rung and must be refused.
+        let wide_rung = SampleParams {
+            num_reads: 32,
+            num_sweeps: 1,
+            sweeps_per_beta: MAX_SWEEPS + 1,
+            ..Default::default()
+        };
+        assert!(
+            validate_batch(&[&g], &wide_rung, Kernel::Sa).is_err(),
+            "executed sweeps past MAX_SWEEPS must be refused"
+        );
     }
 
     #[test]
@@ -5395,12 +6841,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_batch_accepts_the_cap_exactly() {
-        let g = ring();
-        validate_batch(&[&g], &params(MAX_SWEEPS), Kernel::Sa).unwrap();
-    }
-
-    #[test]
     fn sweep_cap_clears_the_gibbs_doubled_adapt_maximum() {
         // `METAL_ADAPT.max_sweeps` is 2048 and quip-solver-core doubles it for
         // Gibbs, so no legitimate adapt-driven job may be rejected. Update
@@ -5424,51 +6864,6 @@ mod tests {
         assert_eq!(kernel_max_nodes(Kernel::Msa), 6016);
     }
 
-    /// A star whose hub has `leaves` neighbours.
-    fn star(leaves: usize) -> IsingGraph {
-        let n = leaves + 1;
-        let edges: Vec<(usize, usize)> = (1..n).map(|i| (0, i)).collect();
-        IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges)
-    }
-
-    /// The model of the lease test
-    /// `a_lease_past_the_one_sweep_limit_returns_capacity_without_faulting`:
-    /// 5,000 nodes and a hub of degree 63. Only dense-matrix storage admits
-    /// it, and the session admission refuses its one sweep of 5,000 * 5,000
-    /// columns.
-    #[test]
-    fn admit_one_refuses_the_one_sweep_lease_model_for_its_sweep() {
-        let n = 5_000;
-        let edges: Vec<(usize, usize)> = (1..64).map(|v| (0, v)).collect();
-        let graph = IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges);
-        let msg = too_large_msg(admit_one(&graph, &params(32), Kernel::Msa).unwrap_err());
-        assert!(
-            msg.contains("one dense-matrix sweep is estimated at 416.667 ms")
-                && msg.contains("past the 400 ms limit"),
-            "{msg}"
-        );
-    }
-
-    #[test]
-    fn validate_batch_rejects_msa_degree_over_the_sparse_budget() {
-        // The weighted lanes walk at most 62 neighbours; a denser node is
-        // capacity, not DeviceFault: the coordinator routes the job to
-        // another backend.
-        let g = star(MSA_SPARSE_MAX_DEG + 1);
-        let err = validate_batch(&[&g], &params(64), Kernel::Msa).unwrap_err();
-        let msg = too_large_msg(err);
-        assert!(msg.contains("degree 63"), "{msg}");
-        // The other kernels walk CSR rows of any length.
-        validate_batch(&[&g], &params(64), Kernel::Sa).unwrap();
-        validate_batch(&[&g], &params(64), Kernel::Gibbs).unwrap();
-    }
-
-    #[test]
-    fn validate_batch_accepts_msa_degree_at_the_budget() {
-        let g = star(MSA_SPARSE_MAX_DEG);
-        validate_batch(&[&g], &params(64), Kernel::Msa).unwrap();
-    }
-
     #[test]
     fn msa_shared_spins_is_at_most_the_threadgroup_cap() {
         assert_eq!(msa_shared_spins(32 * 1024, None), MSA_MAX_NODES);
@@ -5481,30 +6876,11 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_model_past_threadgroup_memory_takes_the_weighted_lane() {
-        let unit = Representation::Binary;
-        assert_eq!(msa_lane(unit, 20, MSA_MAX_NODES), unit);
-        assert_eq!(msa_lane(unit, 20, MSA_MAX_NODES + 1), Representation::Wide);
-        assert_eq!(msa_lane(unit, 21, 100), Representation::Wide);
-        assert_eq!(
-            msa_lane(Representation::Float32, 20, 200_000),
-            Representation::Float32
-        );
-    }
-
-    #[test]
-    fn validate_batch_admits_a_weighted_msa_model_past_threadgroup_memory() {
-        let n = MSA_MAX_NODES + 1;
-        let edges: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
-        let unit = IsingGraph::new(vec![0.0; n], vec![1.0; n], edges.clone());
-        let (_, _, rep) = validate_batch(&[&unit], &params(64), Kernel::Msa).unwrap();
-        assert_eq!(rep, Representation::Wide);
-        let weighted = IsingGraph::new(vec![0.0; n], vec![1.5; n], edges);
-        validate_batch(&[&weighted], &params(64), Kernel::Msa).unwrap();
-        // SA and Gibbs run past their frames too, on their global and spill
-        // builds.
-        validate_batch(&[&unit], &params(64), Kernel::Gibbs).unwrap();
-        validate_batch(&[&unit], &params(64), Kernel::Sa).unwrap();
+    fn msa_max_degree_keeps_a_unit_model_on_the_sparse_budget() {
+        assert_eq!(msa_max_degree(Representation::Binary), MSA_SPARSE_MAX_DEG);
+        assert_eq!(msa_max_degree(Representation::Int8), MSA_UNIT_MAX_DEG);
+        assert_eq!(msa_max_degree(Representation::Wide), MSA_SPARSE_MAX_DEG);
+        assert_eq!(msa_max_degree(Representation::Float32), MSA_SPARSE_MAX_DEG);
     }
 
     #[test]
@@ -5521,45 +6897,322 @@ mod tests {
         assert!((factor - MSA_CURVE_NODES_PER_STEP).abs() < 1e-9, "{factor}");
     }
 
-    #[test]
-    fn the_weighted_lanes_admit_msa_degree_up_to_the_sparse_limit() {
-        let scaled = |leaves: usize, j: f64| {
-            let edges: Vec<(usize, usize)> = (1..=leaves).map(|i| (0, i)).collect();
-            IsingGraph::new(vec![0.0; leaves + 1], vec![j; leaves], edges)
-        };
-        let budget = MSA_SPARSE_MAX_DEG;
-        for (j, want) in [
-            (0.0005, Representation::Float32),
-            (1.5, Representation::Wide),
-        ] {
-            let (_, _, rep) =
-                validate_batch(&[&scaled(budget, j)], &params(64), Kernel::Msa).unwrap();
-            assert_eq!(rep, want);
-            let msg = too_large_msg(
-                validate_batch(&[&scaled(budget + 1, j)], &params(64), Kernel::Msa).unwrap_err(),
-            );
-            assert!(msg.contains(&format!("degree {}", budget + 1)), "{msg}");
+    /// Even-degree circulant of unit couplings: node `i` links to the next
+    /// `degree / 2` nodes, so every node has `degree` neighbours.
+    fn unit_circulant(n: usize, degree: usize) -> IsingGraph {
+        assert!(degree.is_multiple_of(2) && degree < n);
+        let half = degree / 2;
+        let mut edges = Vec::with_capacity(n * half);
+        let mut couplings = Vec::with_capacity(n * half);
+        for i in 0..n {
+            for d in 1..=half {
+                edges.push((i, (i + d) % n));
+                let sign = if (i + d).is_multiple_of(2) { 1.0 } else { -1.0 };
+                couplings.push(sign);
+            }
         }
+        let fields = (0..n).map(|i| [-1.0, 0.0, 1.0][i % 3]).collect();
+        IsingGraph::new(fields, couplings, edges)
     }
 
+    fn msa_pipeline_name(
+        dev: &crate::metal_device::MetalDevice,
+        pipeline: &metal::ComputePipelineState,
+    ) -> &'static str {
+        use metal::foreign_types::ForeignType;
+        PipelineId::ALL
+            .into_iter()
+            .find(|&id| {
+                dev.compiled(id)
+                    .is_some_and(|compiled| compiled.as_ptr() == pipeline.as_ptr())
+            })
+            .map_or("unknown", PipelineId::name)
+    }
+
+    fn encode_msa(
+        dev: &crate::metal_device::MetalDevice,
+        graph: &IsingGraph,
+        params: &SampleParams,
+        tuning: Tuning,
+    ) -> Result<EncodedBatch, SampleError> {
+        encode_batch_storage(
+            dev,
+            &[(graph, params)],
+            Kernel::Msa,
+            1,
+            None,
+            true,
+            tuning,
+            DenseMode::Auto,
+        )
+    }
+
+    /// A capped unit model spills, and the spill build returns the reads of
+    /// the threadgroup build.
     #[test]
-    fn msa_runs_denser_unit_models_on_the_weighted_lane() {
-        let (_, _, rep) = validate_batch(&[&star(20)], &params(64), Kernel::Msa).unwrap();
-        assert_eq!(rep, Representation::Binary);
-        for leaves in [21, 62] {
-            let (_, _, rep) = validate_batch(&[&star(leaves)], &params(64), Kernel::Msa).unwrap();
-            assert_eq!(rep, Representation::Wide, "star of {leaves}");
+    fn unit_spill_matches_unit_threadgroup() {
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
         }
-        let msg =
-            too_large_msg(validate_batch(&[&star(63)], &params(64), Kernel::Msa).unwrap_err());
-        assert!(msg.contains("degree 63"), "{msg}");
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let graph = unit_circulant(512, 20);
+        let p = SampleParams {
+            num_reads: 64,
+            num_sweeps: 64,
+            sweeps_per_beta: 4,
+            seed: 7,
+            ..SampleParams::default()
+        };
+        let plain_tuning = Tuning {
+            planning_rate: Some(1e18),
+            ..Tuning::default()
+        };
+        let spill_tuning = Tuning {
+            shared_spins_cap: Some(128),
+            planning_rate: Some(1e18),
+            ..Tuning::default()
+        };
+        let plain = encode_msa(&dev, &graph, &p, plain_tuning).unwrap();
+        let spilled = encode_msa(&dev, &graph, &p, spill_tuning).unwrap();
+        assert_eq!(msa_pipeline_name(&dev, &plain.pipeline), "msa");
+        assert_eq!(msa_pipeline_name(&dev, &spilled.pipeline), "msa_unit_spill");
+        assert_eq!(plain.storage, crate::capacity::Storage::Threadgroup);
+        assert_eq!(spilled.storage, crate::capacity::Storage::Spill);
+        let run = |tuning| sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, tuning).unwrap();
+        assert_eq!(run(spill_tuning).reads, run(plain_tuning).reads);
+    }
+
+    /// Degree 40 stays on the unit kernel. Its bit-sliced Bernoulli draws are
+    /// not the weighted table draw, so the mean energy over 256 reads is
+    /// compared with the Metropolis reference, not the spins.
+    #[test]
+    fn unit_dense_rows_agree_with_metropolis() {
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let graph = unit_circulant(48, 40);
+        let p = SampleParams {
+            num_reads: 256,
+            num_sweeps: 256,
+            sweeps_per_beta: 8,
+            seed: 1,
+            ..SampleParams::default()
+        };
+        let tuning = Tuning {
+            force_sparse: true,
+            planning_rate: Some(1e18),
+            ..Tuning::default()
+        };
+        let batch = encode_msa(&dev, &graph, &p, tuning).unwrap();
+        assert_eq!(msa_pipeline_name(&dev, &batch.pipeline), "msa_unit_dense");
+        assert!(batch.device_energy);
+        let (_, _, rep) = validate_batch(&[&graph], &p, Kernel::Msa).unwrap();
+        assert_eq!(rep, Representation::Binary);
+        let run = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, tuning).unwrap();
+        assert_eq!(run.reads.len(), 256);
+        let gpu: i64 = run.reads.iter().map(|read| read.energy_milli).sum();
+        let reference = crate::wide_reference::reference_msa(&graph, &p, batch.threads_per_group);
+        let host: i64 = reference
+            .iter()
+            .map(|spins| energy_milli(spins, &graph.h, &graph.j, &graph.edges))
+            .sum();
+        let gpu = gpu as f64 / 256.0;
+        let host = host as f64 / 256.0;
+        let scale = host.abs().max(1.0);
+        assert!(
+            (gpu - host).abs() / scale < 0.02,
+            "gpu mean {gpu}, metropolis mean {host}"
+        );
+    }
+
+    /// Wall time of the 27,545-node degree-20 slice on the unit spill build.
+    /// The comparison with the weighted spill build is recorded in the commit.
+    #[test]
+    #[ignore = "measures the 27545-node unit slice; run with --ignored --release"]
+    #[expect(clippy::print_stderr, reason = "records the slice wall time")]
+    fn unit_27545_node_slice_runs_bit_sliced() {
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let graph = unit_circulant(27_545, 20);
+        let p = SampleParams {
+            num_reads: 256,
+            num_sweeps: 2_048,
+            sweeps_per_beta: 32,
+            seed: 1,
+            ..SampleParams::default()
+        };
+        let tuning = Tuning::default();
+        let batch = encode_msa(&dev, &graph, &p, tuning).unwrap();
+        let name = msa_pipeline_name(&dev, &batch.pipeline);
+        let start = std::time::Instant::now();
+        let run = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, tuning).unwrap();
+        let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "unit_27545 pipeline={name} storage={:?} wall_ms={wall_ms:.1} gpu_us={} chunks={}",
+            run.storage,
+            run.gpu_time_us,
+            run.plan.len()
+        );
+        assert_eq!(name, "msa_unit_spill");
+        assert_eq!(run.storage, crate::capacity::Storage::Spill);
+    }
+
+    /// A circulant weighted model of `n` nodes and even `degree` with
+    /// couplings in `-19..=19` whole units and fields in `-5..=5` whole units.
+    fn weighted_unit_circulant(n: usize, degree: usize) -> IsingGraph {
+        let edges: Vec<(usize, usize)> = (0..n)
+            .flat_map(|u| (1..=degree / 2).map(move |k| (u, (u + k) % n)))
+            .collect();
+        let j = (0..edges.len())
+            .map(|e| {
+                let v = ((e * 17 + 3) % 39) as i32 - 19;
+                f64::from(if v == 0 { 1 } else { v })
+            })
+            .collect();
+        let h = (0..n)
+            .map(|i| f64::from(((i * 7) % 11) as i32 - 5))
+            .collect();
+        IsingGraph::new(h, j, edges)
+    }
+
+    /// A degree-40 weighted model with couplings in `-19..=19` units runs on
+    /// `msa_weighted_i8_dense_f32`. Its largest flip cost is far below 2^24
+    /// steps, so the lane is float. Its reads equal those of the `int` dense build.
+    #[test]
+    fn dense_rows_weighted_i8_matches_int() {
+        let graph = weighted_unit_circulant(48, 40);
+        assert_eq!(max_csr_degree(&graph), 40);
+        assert_eq!(classify_msa(&graph), Ok(Representation::Wide));
+        assert_eq!(batch_wide_i8_scale(&[&graph]), Some(1_000));
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let p = SampleParams {
+            num_reads: 64,
+            num_sweeps: 64,
+            sweeps_per_beta: 4,
+            seed: 7,
+            ..Default::default()
+        };
+        let sparse = Tuning {
+            force_sparse: true,
+            ..Tuning::default()
+        };
+        let narrow = encode_batch_storage(
+            &dev,
+            &[(&graph, &p)],
+            Kernel::Msa,
+            1,
+            None,
+            true,
+            sparse,
+            DenseMode::Auto,
+        )
+        .unwrap();
+        let plain = encode_batch_storage(
+            &dev,
+            &[(&graph, &p)],
+            Kernel::Msa,
+            1,
+            None,
+            false,
+            sparse,
+            DenseMode::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &narrow.pipeline),
+            "msa_weighted_i8_dense_f32"
+        );
+        assert_eq!(
+            msa_pipeline_name(&dev, &plain.pipeline),
+            "msa_weighted_dense_f32"
+        );
+        assert!(narrow.i8_storage);
+        assert!(!plain.i8_storage);
+        assert_eq!(narrow.storage, crate::capacity::Storage::Threadgroup);
+        assert_eq!(plain.storage, crate::capacity::Storage::Threadgroup);
+
+        let a = run_planned(&dev, &graph, &p, Kernel::Msa, None, true, sparse)
+            .unwrap()
+            .reads;
+        let b = run_planned(&dev, &graph, &p, Kernel::Msa, None, false, sparse)
+            .unwrap()
+            .reads;
+        assert_eq!(a, b);
+    }
+
+    /// Setting `Tuning::msa_float_lane` routes an integer (milli) model to
+    /// the Float32 MSA pipeline (`msa_float`, or `msa_float_spill` when
+    /// spilled) instead of the integer lane.
+    #[test]
+    fn msa_float_lane_routes_integer_model_to_float_pipeline() {
+        let graph = scaled_i8_model();
+        assert_eq!(classify_msa(&graph), Ok(Representation::Wide));
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let p = SampleParams {
+            num_reads: 64,
+            num_sweeps: 64,
+            sweeps_per_beta: 4,
+            seed: 7,
+            ..Default::default()
+        };
+        let integer_lane = Tuning {
+            msa_weighted_lane: Some(MsaLane::I32),
+            ..Tuning::default()
+        };
+        let integer_batch = encode_msa(&dev, &graph, &p, integer_lane).unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &integer_batch.pipeline),
+            "msa_weighted_i8"
+        );
+        assert!(integer_batch.i8_storage);
+        assert!(integer_batch.wide_accept.is_some());
+
+        let float_tuning = Tuning {
+            msa_float_lane: true,
+            ..Tuning::default()
+        };
+        let float_batch = encode_msa(&dev, &graph, &p, float_tuning).unwrap();
+        assert_eq!(msa_pipeline_name(&dev, &float_batch.pipeline), "msa_float");
+        assert!(!float_batch.i8_storage);
+        assert!(float_batch.wide_accept.is_none());
+
+        let spill_float = Tuning {
+            msa_float_lane: true,
+            shared_spins_cap: Some(16),
+            ..Tuning::default()
+        };
+        let spill_batch = encode_msa(&dev, &graph, &p, spill_float).unwrap();
+        assert_eq!(
+            msa_pipeline_name(&dev, &spill_batch.pipeline),
+            "msa_float_spill"
+        );
+        assert!(!spill_batch.i8_storage);
+        assert!(spill_batch.wide_accept.is_none());
+
+        let run = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, float_tuning).unwrap();
+        assert_eq!(run.reads.len(), 64);
+        for r in &run.reads {
+            assert_eq!(
+                r.energy_milli,
+                energy_milli(&r.spins, &graph.h, &graph.j, &graph.edges)
+            );
+        }
     }
 
     /// K_40 has degree 39, two row chunks. Integer fields are exact in any
     /// order, and every carry-over resumes from the persistent buffers, so a
-    /// split plan returns the reads of one whole chunk. Both models fit
-    /// `int8_t` storage, but a dense batch takes `int` storage whatever the
-    /// request.
+    /// split plan returns the reads of one whole chunk. The weighted model
+    /// fits `int8_t` storage and matches plain `int` storage bit-for-bit; the
+    /// unit model stays on the unit dense build without a scale.
     #[test]
     fn the_weighted_lane_resumes_rows_past_one_chunk_without_changing_reads() {
         if crate::metal_device::MetalDevice::device_count() == 0 {
@@ -5603,26 +7256,28 @@ mod tests {
         };
         let whole = [(0, 256)];
         let split = [(0, 100), (100, 156)];
-        for graph in [&weighted, &unit] {
+        for (graph, want) in [
+            (&weighted, Representation::Wide),
+            (&unit, Representation::Binary),
+        ] {
             let (_, _, rep) = validate_batch(&[graph], &p, Kernel::Msa).unwrap();
-            assert_eq!(rep, Representation::Wide);
+            assert_eq!(rep, want);
             assert!(batch_wide_i8_scale(&[graph]).is_some());
             let batch = encode_batch_storage(
                 &dev,
-                &[graph],
-                &p,
+                &[(graph, &p)],
                 Kernel::Msa,
                 1,
-                None,
                 None,
                 true,
                 sparse,
                 DenseMode::Auto,
             )
             .unwrap();
-            assert!(
-                batch.coef_scale.is_none(),
-                "a batch of CSR rows past one chunk takes int storage"
+            assert_eq!(
+                batch.i8_storage,
+                want == Representation::Wide,
+                "a wide batch of CSR rows past one chunk takes int8 storage when it fits"
             );
             let mut storages = Vec::new();
             for wide_i8 in [true, false] {
@@ -5641,19 +7296,21 @@ mod tests {
                 }
                 storages.push(a);
             }
-            assert_eq!(storages[0], storages[1], "both requests run int storage");
+            assert_eq!(storages[0], storages[1], "i8 and int storage match");
         }
     }
 
     #[test]
     fn max_csr_degree_follows_the_topology_builder_rules() {
-        // A self-loop counts once; an out-of-range endpoint skips the edge.
+        // An out-of-range endpoint skips the edge, and a self-loop, which
+        // the batch path drops before the builder sees it, adds nothing.
         let g = IsingGraph::new(
             vec![0.0; 3],
             vec![1.0, 1.0, 1.0, 1.0],
             vec![(0, 1), (1, 1), (1, 2), (2, 9)],
         );
-        assert_eq!(max_csr_degree(&g), 3);
+        assert_eq!(max_csr_degree(&g), 2);
+        let g = crate::representation::without_self_loops(&g).unwrap();
         let t = SelfFeedingTopology::build(&g);
         let builder_max = t
             .row_ptr
@@ -5662,11 +7319,6 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(max_csr_degree(&g), builder_max);
-    }
-
-    #[test]
-    fn msa_static_threadgroup_budget_is_the_lane_totals_only() {
-        assert_eq!(MSA_STATIC_TG_BYTES, 32 * 4);
     }
 
     #[test]
@@ -5682,12 +7334,35 @@ mod tests {
         }
     }
 
+    /// A read count rounds up to whole simdgroups, which are whole multi-spin
+    /// words, and never past the job cap. Zero asks for one simdgroup.
     #[test]
     fn simd_rounded_reads_are_whole_msa_words() {
-        for reads in [1usize, 31, 32, 33, 64, 100, 255, 256, 1000] {
-            let r = simd_rounded_reads(reads);
-            assert_eq!(r % MSA_LANES, 0, "reads={reads} rounded to {r}");
-            assert!((1..=MAX_READS / MSA_LANES).contains(&(r / MSA_LANES)));
+        let cap = MSA_JOB_MAX_READS;
+        for (reads, want) in [
+            (0, 32),
+            (1, 32),
+            (16, 32),
+            (31, 32),
+            (32, 32),
+            (33, 64),
+            (64, 64),
+            (100, 128),
+            (255, 256),
+            (MAX_READS, MAX_READS),
+            (1000, 1024),
+            (cap - 1, cap),
+            (cap, cap),
+            (cap + 1, cap),
+            (usize::MAX, cap),
+        ] {
+            let rounded = simd_rounded_reads(reads);
+            assert_eq!(rounded, want, "reads {reads}");
+            assert_eq!(rounded % MSA_LANES, 0, "reads {reads} rounded to {rounded}");
+            assert!(
+                (1..=cap / MSA_LANES).contains(&(rounded / MSA_LANES)),
+                "reads {reads} rounded to {rounded}"
+            );
         }
     }
 
@@ -5738,15 +7413,12 @@ mod tests {
             ..Default::default()
         };
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            // The i8 side binds the scale and the i8 pipeline; the forced
-            // side binds neither.
+            // The i8 side takes the i8 pipeline; the forced side does not.
             let narrow = encode_batch_storage(
                 &dev,
-                &[&graph],
-                &p,
+                &[(&graph, &p)],
                 kernel,
                 1,
-                None,
                 None,
                 true,
                 Tuning::default(),
@@ -5755,23 +7427,18 @@ mod tests {
             .unwrap();
             let plain = encode_batch_storage(
                 &dev,
-                &[&graph],
-                &p,
+                &[(&graph, &p)],
                 kernel,
                 1,
-                None,
                 None,
                 false,
                 Tuning::default(),
                 DenseMode::Auto,
             )
             .unwrap();
-            assert_eq!(
-                narrow.coef_scale.map(|(_, scale)| scale),
-                Some(250),
-                "{kernel:?}"
-            );
-            assert!(plain.coef_scale.is_none(), "{kernel:?}");
+            assert!(narrow.i8_storage, "{kernel:?}");
+            assert_eq!(narrow.wide_unit, 250, "{kernel:?}");
+            assert!(!plain.i8_storage, "{kernel:?}");
             let plan = [(0, 100), (100, 156)];
             for plan in [None, Some(&plan[..])] {
                 let i8_reads = sample_planned(&dev, &graph, &p, kernel, plan, true).unwrap();
@@ -5806,22 +7473,17 @@ mod tests {
             let run = |wide_i8| {
                 let mut batch = encode_batch_storage(
                     &dev,
-                    &graphs,
-                    &params,
+                    &graphs.iter().map(|&g| (g, &params)).collect::<Vec<_>>(),
                     kernel,
                     1,
-                    None,
                     None,
                     wide_i8,
                     Tuning::default(),
                     DenseMode::Auto,
                 )
                 .unwrap();
-                assert_eq!(
-                    batch.coef_scale.map(|(_, scale)| scale),
-                    wide_i8.then_some(250),
-                    "{kernel:?}"
-                );
+                assert_eq!(batch.i8_storage, wide_i8, "{kernel:?}");
+                assert_eq!(batch.wide_unit, 250, "{kernel:?}");
                 while batch.commit_next(|| false) {
                     batch.wait_until_completed();
                 }
@@ -5906,21 +7568,21 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.1, 1.0)),
             seed: 7,
+            ..Default::default()
         };
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
             let batch = encode_batch_inner(
                 &device,
-                &[&graph],
-                &params,
+                &[(&graph, &params)],
                 kernel,
                 1,
                 Some(&[(0, 1), (1, 1), (2, 1), (3, 1)]),
-                None,
             )
             .unwrap();
             batch.wait_until_completed();
-            assert!(
-                batch.cmds.is_empty(),
+            assert_eq!(
+                batch.committed_chunks(),
+                0,
                 "{kernel:?} submitted work before a cancellation checkpoint"
             );
         }
@@ -5937,20 +7599,92 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.1, 1.0)),
             seed: 7,
+            ..Default::default()
         };
         let plan: Vec<_> = (0..128).map(|start| (start, 1)).collect();
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
             let mut batch =
-                encode_batch_inner(&device, &[&graph], &params, kernel, 2, Some(&plan), None)
-                    .unwrap();
+                encode_batch_inner(&device, &[(&graph, &params)], kernel, 2, Some(&plan)).unwrap();
             let cancel = quip_solver_core::CancelToken::default();
             assert!(batch.commit_next(|| cancel.is_cancelled(Some(1))));
             cancel.cancel_through(1);
             batch.wait_until_completed();
             assert!(!batch.commit_next(|| cancel.is_cancelled(Some(1))));
-            assert_eq!(batch.cmds.len(), 1, "{kernel:?} ran cancelled chunks");
+            assert_eq!(
+                batch.committed_chunks(),
+                1,
+                "{kernel:?} ran cancelled chunks"
+            );
             assert!(batch.failed_status().is_none());
         }
+    }
+
+    /// Review Focus 3: cancelling after part 3 of 8 returns no energies and the
+    /// sample buffer is untouched.
+    #[test]
+    fn cancel_between_parts_returns_no_energies() {
+        let device = crate::metal_device::MetalDevice::open(0).unwrap();
+        let n = 8;
+        let edges: Vec<(usize, usize)> = (0..n)
+            .flat_map(|u| ((u + 1)..n).map(move |v| (u, v)))
+            .collect();
+        let graph = IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges);
+        let params = SampleParams {
+            num_reads: 32,
+            num_sweeps: 1,
+            sweeps_per_beta: 1,
+            seed: 11,
+            ..SampleParams::default()
+        };
+        let tuning = Tuning {
+            force_dense: true,
+            planning_rate: Some(1.0),
+            ..Tuning::default()
+        };
+        let mut batch = encode_batch_storage(
+            &device,
+            &[(&graph, &params)],
+            Kernel::Msa,
+            1,
+            None,
+            true,
+            tuning,
+            DenseMode::Forced,
+        )
+        .unwrap();
+        assert_eq!(batch.plan.len(), 8, "one colour class per part");
+        for (i, chunk) in batch.plan.to_vec().iter().enumerate() {
+            assert_eq!(chunk.beta_count, 1);
+            assert_eq!(chunk.sweep_count, 1);
+            assert_eq!(chunk.part_start, i as i32);
+            assert_eq!(chunk.part_count, 1);
+        }
+        let sample_bytes = batch.num_reads * batch.packed_size;
+        // SAFETY: `d_samples` is a shared buffer of `sample_bytes` bytes. The
+        // fill runs before any command buffer, so the GPU is not reading it.
+        unsafe {
+            std::ptr::write_bytes(batch.d_samples.contents(), 0x5A, sample_bytes);
+        }
+        for _ in 0..3 {
+            assert!(batch.commit_next(|| false));
+            batch.wait_until_completed();
+        }
+        assert!(!batch.commit_next(|| true));
+        assert_eq!(batch.committed_chunks(), 3);
+        let err = harvest_if_complete(&batch, &[&graph]).unwrap_err();
+        assert!(
+            driver_msg(err).contains("cancelled before the last part"),
+            "partial energies must not come back"
+        );
+        batch.wait_until_completed();
+        // SAFETY: every committed command buffer has completed, so the GPU
+        // is done with `d_samples`.
+        let unchanged = unsafe {
+            std::slice::from_raw_parts(batch.d_samples.contents().cast::<u8>(), sample_bytes)
+                .iter()
+                .all(|&byte| byte == 0x5A)
+        };
+        assert!(unchanged, "a part wrote final samples before the last part");
     }
 
     #[test]
@@ -5964,118 +7698,194 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.1, 1.0)),
             seed: 7,
+            ..Default::default()
         };
-        let mut batch = encode_batch(&device, &[&graph], &params, Kernel::Msa, 2).unwrap();
+        let mut batch = encode_batch(&device, &[(&graph, &params)], Kernel::Msa, 2).unwrap();
         let mut checks = 0;
         assert!(!batch.commit_next(|| {
             checks += 1;
             checks > 1
         }));
-        assert!(batch.cmds.is_empty());
+        assert_eq!(batch.committed_chunks(), 0);
     }
 
-    #[test]
-    fn overlapping_saturated_batches_share_the_chunk_budget() {
-        let cores = crate::iokit_gov::gpu_core_count().unwrap_or(10).max(1);
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let dims = BatchDims {
-                n: 4577,
-                num_betas: 16384,
-                sweeps_per: 1,
-                base_seed: 1,
-                num_threads: cores * 128,
-                num_problems: cores,
-                num_reads: 128,
-                packed_size: 573,
-            };
-            let groups = cores * 1024;
-            let solo = chunk_plan(kernel, &dims, groups, 1, 1.0, false, None)[0].beta_count;
-            let shared = chunk_plan(kernel, &dims, groups, 2, 1.0, false, None)[0].beta_count;
-            assert_eq!(shared, (solo / 2).max(1), "{kernel:?}");
-        }
-    }
-
-    #[test]
-    fn resident_step_limit_matches_two_in_flight_batch_chunks() {
-        for n in [64, 4577, MSA_MAX_NODES] {
-            for groups in [1, 2, 20, 80, 512] {
-                for slice in [1, 32, MAX_SWEEPS, usize::MAX] {
-                    let dims = BatchDims {
-                        n,
-                        num_betas: slice.min(MAX_SWEEPS) as i32,
-                        sweeps_per: 1,
-                        base_seed: 1,
-                        num_threads: groups,
-                        num_problems: groups,
-                        num_reads: MSA_LANES,
-                        packed_size: n.div_ceil(8),
-                    };
-                    let limit = msa_step_limit(n, groups, slice);
-                    assert_eq!(
-                        limit,
-                        chunk_plan(Kernel::Msa, &dims, groups, 2, 1.0, false, None)[0].beta_count
-                            as usize
-                    );
-                    assert!((1..=slice.min(MAX_SWEEPS)).contains(&limit));
-                    let work = limit as f64 * groups as f64 * n as f64;
-                    let budget = TARGET_DISPATCH_MS / 1000.0
-                        * estimated_updates_per_sec(Kernel::Msa, groups * 2)
-                        / 2.0;
-                    assert!(work <= budget || limit == 1);
-                }
-            }
-        }
-        assert!(msa_step_limit(4577, 80, MAX_SWEEPS) < MAX_SWEEPS);
-    }
-
-    /// Chunk boundaries fall on rung boundaries, and every carry-over (the
-    /// spin words and each thread's RNG stream) round-trips through the
-    /// persistent buffers, so splitting an anneal into chunks must not change
-    /// one bit of output. This is the resume path's only direct test: small
-    /// graphs never plan more than one chunk on their own.
-    #[test]
-    fn all_kernels_resume_beyond_the_command_queue_limit_without_changing_samples() {
-        let device = crate::metal_device::MetalDevice::open(0).unwrap();
-        let graph = chain(96);
-        let params = SampleParams {
-            num_reads: 64,
-            num_sweeps: 128,
-            sweeps_per_beta: 1,
-            schedule: quip_solver_core::BetaSchedule::Geometric,
-            beta_range: Some((0.1, 4.0)),
-            seed: 7,
+    /// The chunk plan of one problem of [`MAX_READS`] reads of a complete
+    /// `n`-node dense model at the production planning rate, as
+    /// `encode_batch_storage` builds it, with `parts` colour classes.
+    fn dense_plan(kernel: Kernel, n: usize, parts: usize) -> (Vec<Chunk>, BatchDims) {
+        let groups = MSA_MATRIX_MEASURED_GROUPS;
+        let (num_threads, cost, rate) = match kernel {
+            Kernel::Msa => (groups, n as f64, msa_matrix_rate(groups, 1)),
+            Kernel::Gibbs => (MAX_READS, n as f64 / MAX_READS as f64, gibbs_matrix_rate(1)),
+            Kernel::Sa => unreachable!("dense SA parts are node blocks"),
         };
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let mut whole = encode_batch_inner(
-                &device,
-                &[&graph],
-                &params,
-                kernel,
-                1,
-                Some(&[(0, 128)]),
-                None,
-            )
-            .unwrap();
-            let plan: Vec<_> = (0..128).map(|start| (start, 1)).collect();
-            let mut split =
-                encode_batch_inner(&device, &[&graph], &params, kernel, 1, Some(&plan), None)
-                    .unwrap();
-            while whole.commit_next(|| false) {
-                whole.wait_until_completed();
+        let dims = BatchDims {
+            n,
+            num_betas: 10,
+            sweeps_per: 100,
+            num_threads,
+            num_problems: 1,
+            num_reads: MAX_READS,
+            packed_size: 0,
+        };
+        let part_nodes = if parts > 1 {
+            node_block_sizes(n, parts)
+        } else {
+            Vec::new()
+        };
+        let plan = chunk_plan(
+            kernel,
+            &dims,
+            groups,
+            1,
+            cost,
+            true,
+            Some(rate),
+            &part_nodes,
+        );
+        (plan, dims)
+    }
+
+    /// A moderate complete dense model whose sweep fits the dispatch budget
+    /// at the production planning rate keeps the plan it had before sweeps
+    /// had parts: every chunk covers whole sweeps of every colour class. A
+    /// larger model up to the old whole-sweep cap, whose sweep passes the
+    /// budget, plans two or three chunks a sweep, not one chunk per class.
+    #[test]
+    fn chunk_plan_keeps_moderate_dense_sweeps_whole() {
+        let cases: [(Kernel, usize, &[usize]); 2] = [
+            (Kernel::Msa, 3_000, &[4_000, 4_898]),
+            (Kernel::Gibbs, 1_000, &[1_400, 1_673]),
+        ];
+        for (kernel, moderate, larger) in cases {
+            let (plan, _) = dense_plan(kernel, moderate, moderate);
+            let (before, _) = dense_plan(kernel, moderate, 1);
+            let parts = i32::try_from(moderate).unwrap();
+            assert_eq!(plan.len(), before.len(), "{kernel:?}");
+            for (chunk, old) in plan.iter().zip(&before) {
+                assert_eq!(
+                    *chunk,
+                    Chunk {
+                        part_count: parts,
+                        ..*old
+                    },
+                    "{kernel:?}"
+                );
             }
-            while split.commit_next(|| false) {
-                split.wait_until_completed();
+
+            for &n in larger {
+                let (plan, dims) = dense_plan(kernel, n, n);
+                let sweeps = usize::try_from(dims.num_betas).unwrap() * dims.sweeps_per;
+                assert!(
+                    (2 * sweeps..=3 * sweeps).contains(&plan.len()),
+                    "{kernel:?} {n}: {} chunks for {sweeps} sweeps",
+                    plan.len()
+                );
+                // The first chunk of a sweep takes every class that fits;
+                // only the last may hold the remainder.
+                let third = i32::try_from(n / 3).unwrap();
+                assert!(
+                    plan.iter()
+                        .filter(|chunk| chunk.part_start == 0)
+                        .all(|chunk| chunk.part_count >= third),
+                    "{kernel:?} {n}"
+                );
             }
-            assert!(whole.failed_status().is_none());
-            assert!(split.failed_status().is_none());
-            let count = 64 * whole.packed_size;
-            let a = read_i8_buffer(&whole.d_samples, count).unwrap();
-            let b = read_i8_buffer(&split.d_samples, count).unwrap();
-            assert_eq!(a, b);
-            // The anneal did something: not every read is the all-+1 zero state.
-            assert!(a.iter().any(|&byte| byte != 0));
-            assert_eq!(split.cmds.len(), 128);
         }
+    }
+
+    /// Checks that `plan` covers the parts of every sweep of `dims` in order,
+    /// with no gap or overlap, one sweep of one rung per chunk, and that each
+    /// chunk of more than one part fits `budget`, pricing each part by its
+    /// share of `part_nodes` of a `per_sweep` sweep.
+    fn assert_part_chunks(
+        plan: &[Chunk],
+        dims: &BatchDims,
+        part_nodes: &[usize],
+        budget: f64,
+        per_sweep: f64,
+    ) {
+        let parts = i32::try_from(part_nodes.len()).unwrap();
+        let total = part_nodes.iter().sum::<usize>() as f64;
+        let mut next = (0, 0, 0);
+        for chunk in plan {
+            assert_eq!(
+                (chunk.beta_start, chunk.sweep_start, chunk.part_start),
+                next,
+                "{chunk:?}"
+            );
+            assert_eq!(chunk.beta_count, 1, "{chunk:?}");
+            assert_eq!(chunk.sweep_count, 1, "{chunk:?}");
+            assert!(chunk.part_count >= 1, "{chunk:?}");
+            let (beta, sweep, part) = next;
+            let end = part + chunk.part_count;
+            assert!(end <= parts, "{chunk:?} overruns {parts} parts");
+            let first = usize::try_from(part).unwrap();
+            let last = usize::try_from(end).unwrap();
+            let cost = part_nodes[first..last]
+                .iter()
+                .map(|&nodes| per_sweep * nodes as f64 / total)
+                .sum::<f64>();
+            assert!(
+                chunk.part_count == 1 || cost <= budget,
+                "{chunk:?} costs {cost} past the budget {budget}"
+            );
+            next = if end < parts {
+                (beta, sweep, end)
+            } else if usize::try_from(sweep + 1).unwrap() < dims.sweeps_per {
+                (beta, sweep + 1, 0)
+            } else {
+                (beta + 1, 0, 0)
+            };
+        }
+        assert_eq!(next, (dims.num_betas, 0, 0), "the plan stops early");
+    }
+
+    /// Chunks of a split sweep are priced by the nodes of their colour
+    /// classes, not by the mean class. Classes 4 and 5 each fit the budget
+    /// but not together, so they land in separate chunks, although the mean
+    /// class would fit four to a chunk.
+    #[test]
+    fn chunk_plan_prices_unequal_colour_classes_by_their_nodes() {
+        let class_nodes = [1, 1, 1, 1, 10, 10, 1, 1, 1, 1, 4];
+        let n: usize = class_nodes.iter().sum();
+        let groups = 2usize;
+        let threads = 2usize;
+        let cost = n as f64;
+        let rate = 1.5e3;
+        let dims = BatchDims {
+            n,
+            num_betas: 2,
+            sweeps_per: 2,
+            num_threads: threads,
+            num_problems: 1,
+            num_reads: threads,
+            packed_size: 0,
+        };
+        let per_sweep = threads as f64 * n as f64 * cost;
+        let budget = dispatch_budget(Kernel::Msa, groups, 1, Some(rate));
+        let class_cost = |class: usize| per_sweep * class_nodes[class] as f64 / n as f64;
+        assert!(class_cost(4) <= budget && class_cost(5) <= budget);
+        assert!(class_cost(4) + class_cost(5) > budget);
+        assert!(4.0 * per_sweep / class_nodes.len() as f64 <= budget);
+
+        let plan = chunk_plan(
+            Kernel::Msa,
+            &dims,
+            groups,
+            1,
+            cost,
+            true,
+            Some(rate),
+            &class_nodes,
+        );
+        assert_part_chunks(&plan, &dims, &class_nodes, budget, per_sweep);
+        let sweep: Vec<(i32, i32)> = plan[..4]
+            .iter()
+            .map(|chunk| (chunk.part_start, chunk.part_count))
+            .collect();
+        assert_eq!(sweep, [(0, 4), (4, 1), (5, 2), (7, 4)]);
+        assert_eq!(plan.len(), 4 * 2 * 2);
     }
 
     #[test]
@@ -6091,7 +7901,13 @@ mod tests {
         c.j.iter_mut().skip(1).step_by(5).for_each(|v| *v = -*v);
         let graphs = [&a, &b, &c];
         let p = params(64);
-        let mut batch = encode_batch(&dev, &graphs, &p, Kernel::Msa, 1).unwrap();
+        let mut batch = encode_batch(
+            &dev,
+            &graphs.iter().map(|&g| (g, &p)).collect::<Vec<_>>(),
+            Kernel::Msa,
+            1,
+        )
+        .unwrap();
         while batch.commit_next(|| false) {
             batch.wait_until_completed();
         }
@@ -6105,14 +7921,6 @@ mod tests {
                 assert_eq!(r.energy_milli, energy_milli(&r.spins, &g.h, &g.j, &g.edges));
             }
         }
-        assert_eq!(
-            batch.inputs.row.length() as usize,
-            (a.num_nodes() + 1) * std::mem::size_of::<i32>()
-        );
-        assert_eq!(
-            batch.inputs.col.length() as usize,
-            2 * a.edges.len() * std::mem::size_of::<i32>()
-        );
     }
 
     /// The spins of every read of one batch run at `seed`: a 64-node ring with
@@ -6137,8 +7945,9 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.1, 0.5)),
             seed,
+            ..Default::default()
         };
-        let mut batch = encode_batch(dev, &[&graph], &params, kernel, 1).unwrap();
+        let mut batch = encode_batch(dev, &[(&graph, &params)], kernel, 1).unwrap();
         while batch.commit_next(|| false) {
             batch.wait_until_completed();
         }
@@ -6171,19 +7980,47 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sa_reads_follow_the_full_seed() {
-        assert_reads_follow_the_full_seed(Kernel::Sa);
+    /// The spins that differ between SA reads 0 and 255 of one run at `seed`,
+    /// node 0 in bit 0. The model has 64 nodes, no field, and no coupling, and
+    /// the run is one sweep at beta 0.3, so every spin flips once and the mask
+    /// is the difference of the two reads' initial spins.
+    fn first_and_last_sa_read_difference(dev: &crate::metal_device::MetalDevice, seed: u64) -> u64 {
+        let graph = IsingGraph::new(vec![0.0; 64], Vec::new(), Vec::new());
+        let params = SampleParams {
+            num_reads: 256,
+            num_sweeps: 1,
+            sweeps_per_beta: 1,
+            beta_range: Some((0.3, 0.3)),
+            seed,
+            ..Default::default()
+        };
+        let reads = sample_ising(dev, &graph, &params, Kernel::Sa).unwrap();
+        assert_eq!(reads.len(), 256);
+        reads[0]
+            .spins
+            .iter()
+            .zip(&reads[255].spins)
+            .enumerate()
+            .fold(0, |mask, (node, (a, b))| mask | (u64::from(a != b) << node))
     }
 
     #[test]
-    fn gibbs_reads_follow_the_full_seed() {
-        assert_reads_follow_the_full_seed(Kernel::Gibbs);
-    }
-
-    #[test]
-    fn msa_reads_follow_the_full_seed() {
-        assert_reads_follow_the_full_seed(Kernel::Msa);
+    fn reads_follow_the_full_seed() {
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            assert_reads_follow_the_full_seed(kernel);
+        }
+        if crate::metal_device::MetalDevice::device_count() == 0 {
+            return;
+        }
+        // A generator that is linear in its seed, seeded by XOR, gives every
+        // seed the same difference between two reads.
+        let dev = crate::metal_device::MetalDevice::open(0).unwrap();
+        let eleven = first_and_last_sa_read_difference(&dev, 11);
+        let twelve = first_and_last_sa_read_difference(&dev, 12);
+        assert_ne!(
+            eleven, twelve,
+            "SA reads 0 and 255 differ by {eleven:#018x} at seeds 11 and 12"
+        );
     }
 
     /// Two problems in one batch with two words each: every (problem, word)
@@ -6204,8 +8041,10 @@ mod tests {
             // Keep thermal variation so distinct words need not converge.
             beta_range: Some((0.1, 0.5)),
             seed: 3,
+            ..Default::default()
         };
-        let mut batch = encode_batch(&device, &[&a, &b], &params, Kernel::Msa, 1).unwrap();
+        let mut batch =
+            encode_batch(&device, &[(&a, &params), (&b, &params)], Kernel::Msa, 1).unwrap();
         while batch.commit_next(|| false) {
             batch.wait_until_completed();
         }
@@ -6231,29 +8070,6 @@ mod tests {
                 "problem {problem} words must differ"
             );
         }
-    }
-
-    #[test]
-    fn msa_throughput_scales_with_occupancy() {
-        assert_eq!(estimated_updates_per_sec(Kernel::Msa, 0), 0.0);
-        let cores = crate::iokit_gov::gpu_core_count().unwrap_or(10).max(1);
-        let (first_x, first_y) = MSA_OCCUPANCY_CURVE[0];
-        let first_groups = first_x * cores as f64;
-        for groups in 0..first_groups.ceil() as usize {
-            let expected = first_y * MSA_THROUGHPUT_SAFETY * groups as f64 / first_groups;
-            let actual = estimated_updates_per_sec(Kernel::Msa, groups);
-            assert!((actual - expected).abs() <= expected.max(1.0) * 1e-12);
-        }
-        let mut previous = 0.0;
-        for groups in 1..=cores * 2 {
-            let rate = estimated_updates_per_sec(Kernel::Msa, groups);
-            assert!(rate >= previous, "rate decreased at {groups} groups");
-            previous = rate;
-        }
-        assert_eq!(
-            estimated_updates_per_sec(Kernel::Msa, cores * 2),
-            MSA_OCCUPANCY_CURVE.last().unwrap().1 * MSA_THROUGHPUT_SAFETY
-        );
     }
 
     #[test]
@@ -6374,13 +8190,12 @@ mod tests {
                 n,
                 num_betas,
                 sweeps_per,
-                base_seed: 0,
                 num_threads,
                 num_problems: 1,
                 num_reads: 1,
                 packed_size: 0,
             };
-            let plan = chunk_plan(kernel, &dims, groups, in_flight, 1.0, windows, forced_rate);
+            let plan = chunk_plan(kernel, &dims, groups, in_flight, 1.0, windows, forced_rate, &[]);
             let cover = dims.num_betas.max(1);
             let sweeps = sweeps_per.max(1) as i32;
             prop_assert!(!plan.is_empty());

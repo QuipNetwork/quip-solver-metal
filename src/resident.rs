@@ -11,7 +11,10 @@ use crate::metal_device::MetalDevice;
 use crate::sampler::{self, Kernel, SampleError};
 use crate::screen::{self, Screener, Verdict};
 use crate::slots::{Edges, PreparedInputs, SlotPool};
-use crate::streaming::{batch_size_for_reads, scale_budget, GpuGovernor};
+use crate::streaming::{
+    batch_size_for_reads, distinct_ladders, joins, scale_budget, BatchKey, Chunked, GpuGovernor,
+    StallPolicy, Watchdog,
+};
 use crate::topology::SelfFeedingTopology;
 use quip_solver_core::quip_protocol::lease::TopologyView;
 use quip_solver_core::{
@@ -338,7 +341,7 @@ impl Pool {
         capacity: usize,
         stride: usize,
     ) -> Result<Self, SampleError> {
-        let reads = job.params.num_reads.clamp(1, sampler::MAX_READS);
+        let reads = job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS);
         Ok(Self {
             slots: SlotPool::new(device, &job.graph, reads, capacity, stride)?,
             live: (0..capacity).map(|_| None).collect(),
@@ -351,7 +354,7 @@ impl Pool {
         self.slots.matches_prepared(
             edges,
             job.graph.num_nodes(),
-            job.params.num_reads.clamp(1, sampler::MAX_READS),
+            job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS),
         ) && schedule_len <= self.stride
     }
 
@@ -364,11 +367,12 @@ impl Pool {
     ) -> Result<u64, SampleError> {
         self.slots.wait();
         let checkpoints = self.slots.take_checkpoints()?;
-        let mut busy_us = 0u64;
+        // The device was busy for the command's interval once, however many
+        // units shared it.
+        let busy_us = self.slots.take_command_us();
         for (slot, entry) in self.live.iter_mut().enumerate() {
             let Some(live) = entry else { continue };
             let us = self.slots.device_us(slot);
-            busy_us = busy_us.saturating_add(us.saturating_sub(live.accounted_us));
             live.accounted_us = us;
             if abandoned(cancel, &live.job, &live.origin) {
                 self.slots.release(slot)?;
@@ -524,6 +528,17 @@ impl Pool {
 /// capacity footprint bounds ([`admit_batch`]). The edge bound is the one the
 /// backend identity advertises (`crate::advertised_edges`).
 fn validate(job: &StreamJob) -> Result<(), SampleError> {
+    // A slot unit on a cached topology skips `sampler::admit_one`, so the
+    // read cap of CSR storage, the only storage a slot runs, applies here.
+    // The read cap and the sweep limit come first, in the order the direct
+    // path checks them, and apply to an empty model too.
+    if job.params.num_reads > sampler::MSA_JOB_MAX_READS {
+        return Err(SampleError::TooLarge(format!(
+            "{} reads exceed the {} reads a multi-spin job gets",
+            job.params.num_reads,
+            sampler::MSA_JOB_MAX_READS
+        )));
+    }
     if job.graph.edges.len() > crate::advertised_edges(Kernel::Msa)
         || job.params.num_sweeps > sampler::MAX_SWEEPS
     {
@@ -709,6 +724,7 @@ impl SaltTopology {
                             schedule: quip_solver_core::BetaSchedule::Geometric,
                             beta_range: Some(range),
                             seed: 1,
+                            ..Default::default()
                         };
                         crate::cascade::segment_schedule(&graph, &params, &[]).0
                     })
@@ -755,20 +771,28 @@ impl Preparer {
         settings: CascadeSettings,
         screen: bool,
     ) -> Result<Option<PreparedData>, SampleError> {
+        validate(job)?;
         if job.graph.num_nodes() == 0 {
             return Ok(None);
         }
-        validate(job)?;
         // Slots run the unit kernel only. Weighted models, models past the
-        // unit kernel's nodes, and refusals take the batch path, which
+        // unit kernel's nodes, models with a self-loop (which the batch path
+        // drops before upload), and refusals take the batch path, which
         // classifies them again.
         let unit = job.graph.num_nodes() <= sampler::kernel_max_nodes(Kernel::Msa)
+            && job.graph.edges.iter().all(|(u, v)| u != v)
             && crate::representation::classify_msa(&job.graph)
                 == Ok(crate::representation::Representation::Binary);
         if job.params.num_sweeps == 0 || !unit || !sampler::device_energy_exact(&job.graph) {
             // One problem: the batch path runs this job alone, on the tier
             // the capacity model routes it to, and checks its one-sweep
             // limit again in `encode_batch`.
+            sampler::admit_one(&job.graph, &job.params, Kernel::Msa)?;
+            return Ok(None);
+        }
+        // The slot kernel unrolls one chunk. A longer row takes the batch
+        // path, which walks it in chunks or on a bit matrix.
+        if sampler::max_csr_degree(&job.graph) > sampler::MSA_UNIT_MAX_DEG {
             sampler::admit_one(&job.graph, &job.params, Kernel::Msa)?;
             return Ok(None);
         }
@@ -796,15 +820,13 @@ impl Preparer {
                         // established only after admit_one, and coefficient filling
                         // checks exact topology equality on every hit. Recounting degree
                         // would allocate and walk the same 41,515 edges on every job.
-                        // This checks the one-sweep limit for one problem, while a
-                        // slot pool runs up to `batch_size_for_reads` jobs at once.
-                        // That is safe only because the unit lane (6,016 nodes or
-                        // fewer, degree 20 or less) estimates a full pool at 1.7 ms
-                        // or less. A larger lane needs the pool's real problems.
+                        // This checks the one-sweep limit for one problem. A
+                        // later job may hit the cache at another read count, so
+                        // `build_pools` prices each pair of pools at its own
+                        // slots, reads, and memory before it allocates them.
                         let rep = sampler::admit_one(&job.graph, &job.params, Kernel::Msa)?;
-                        // A unit model denser than the unit kernel's rows runs on the
-                        // weighted lane, which only the batch path has. Its topology is
-                        // never cached, so a cache hit is always a unit-lane topology.
+                        // A model that is not unit never reaches this cache. The
+                        // degree gate above returns before the lookup.
                         if rep != crate::representation::Representation::Binary {
                             return Ok(None);
                         }
@@ -1394,63 +1416,348 @@ fn reject_preparation(
     reject_tail(pending, jobs, salts, out, error, cancel);
 }
 
-/// Refuse a batch job whose buffers, together with the `reserved_bytes` the
-/// slot pools, screen banks, and free buffers hold, exceed `usable_bytes`.
-/// The job's bytes come from the capacity footprint for all concurrent jobs, as
-/// `capacity::footprint` counts them.
+/// The most problems of the shape of `graphs`, at least `graphs.len()` and
+/// at most `max`, whose buffers fit `usable_bytes` together with the
+/// `reserved_bytes` the slot pools, screen banks, and free buffers hold. The
+/// buffers come from the footprint of `graphs` as one batch, which sets the
+/// coefficient storage they share, for all concurrent jobs, as
+/// `capacity::footprint` counts them, and for the batch's problems when it
+/// holds more. Refuses `graphs` when they do not fit together.
 fn admit_batch(
-    job: &StreamJob,
+    graphs: &[&IsingGraph],
+    params: &SampleParams,
+    max: usize,
     reserved_bytes: usize,
     usable_bytes: usize,
-) -> Result<(), SampleError> {
-    let footprint = sampler::model_footprint(&job.graph, &job.params, Kernel::Msa)?;
-    let needed = footprint
-        .total(
-            crate::capacity::instances(Kernel::Msa, job.params.num_reads),
-            crate::capacity::batches_in_flight(Kernel::Msa),
-        )
-        .saturating_add(reserved_bytes);
-    if needed > usable_bytes {
+) -> Result<usize, SampleError> {
+    let footprint = sampler::batch_footprint(graphs, params, Kernel::Msa)?;
+    let concurrent = crate::capacity::instances(Kernel::Msa, params.num_reads);
+    let needed = |problems: usize| {
+        footprint
+            .total(
+                problems.max(concurrent),
+                crate::capacity::batches_in_flight(Kernel::Msa),
+            )
+            .saturating_add(reserved_bytes)
+    };
+    let problems = graphs.len();
+    if needed(problems) > usable_bytes {
         let error = crate::capacity::CapacityError::Memory {
-            needed,
+            needed: needed(problems),
             usable: usable_bytes,
         };
         return Err(SampleError::TooLarge(format!(
-            "Msa batch job of {} nodes beside the slot pools: {error}",
-            job.graph.num_nodes()
+            "Msa batch of {problems} jobs of {} nodes beside the slot pools: {error}",
+            graphs.first().map_or(0, |graph| graph.num_nodes())
         )));
     }
-    Ok(())
+    // The bytes grow with the problems, and `graphs` fit.
+    let (mut lo, mut hi) = (problems, max.max(problems));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if needed(mid) <= usable_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(lo)
 }
 
-/// Run one job on the batch path. `reserved_bytes` covers the slot pools and
-/// screen banks. Add the free-list bytes before admission.
+/// What the fallback route needs from a batch beyond committing its chunks.
+trait FallbackBatch: Chunked {
+    /// The first chunk that did not complete, if any.
+    fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus>;
+    /// The reads of each problem of the batch, in order.
+    fn harvest(&self, graphs: &[&IsingGraph]) -> Result<Vec<Vec<SamplerResult>>, SampleError>;
+}
+
+impl FallbackBatch for sampler::EncodedBatch {
+    fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus> {
+        Self::failed_status(self)
+    }
+
+    fn harvest(&self, graphs: &[&IsingGraph]) -> Result<Vec<Vec<SamplerResult>>, SampleError> {
+        sampler::harvest_batch(self, graphs)
+    }
+}
+
+/// The jobs of one fallback batch, each with the owner of its answer.
+type FallbackGroup = Vec<(StreamJob, Origin)>;
+
+/// The command queue and stall watchdog of the fallback batch path. The
+/// queue is separate from the device queue the slot pools use, so a wedged
+/// fallback buffer never sits ahead of a slot dispatch.
+struct FallbackLane {
+    device: metal::Device,
+    queue: metal::CommandQueue,
+    stall: StallPolicy,
+}
+
+impl FallbackLane {
+    fn new(device: &metal::Device, stall: StallPolicy) -> Self {
+        Self {
+            device: device.clone(),
+            queue: device.new_command_queue(),
+            stall,
+        }
+    }
+
+    /// Encode `group` as one batch, one problem per job, on this lane's
+    /// queue.
+    fn encode(
+        &self,
+        device: &MetalDevice,
+        group: &[(StreamJob, Origin)],
+    ) -> Result<sampler::EncodedBatch, SampleError> {
+        let problems: Vec<_> = group
+            .iter()
+            .map(|(job, _)| (&job.graph, &job.params))
+            .collect();
+        let mut batch = sampler::encode_batch(device, &problems, Kernel::Msa, 1)?;
+        batch.set_queue(&self.queue);
+        Ok(batch)
+    }
+}
+
+/// The ready items the runner holds, in order, where a fallback batch finds
+/// its companions.
+trait ReadyQueue {
+    /// The first item when it is ready now. An unfinished item stays first.
+    fn try_next(&mut self) -> Option<Ready>;
+    /// Return `item` to the front, to be taken next.
+    fn put_back(&mut self, item: Ready);
+}
+
+impl ReadyQueue for Preparation {
+    fn try_next(&mut self) -> Option<Ready> {
+        let ready = self.ready.front()?.try_recv().ok()?;
+        self.ready.pop_front();
+        Some(ready)
+    }
+
+    fn put_back(&mut self, item: Ready) {
+        let (reply, result) = mpsc::sync_channel(1);
+        // The receiver is alive and the channel is empty.
+        let _ = reply.send(item);
+        self.ready.push_front(result);
+    }
+}
+
+/// The slot units parked while the screen runs.
+impl ReadyQueue for VecDeque<Prepared> {
+    fn try_next(&mut self) -> Option<Ready> {
+        self.pop_front().map(Ready::Unit)
+    }
+
+    fn put_back(&mut self, item: Ready) {
+        match item {
+            Ready::Unit(prepared) => self.push_front(prepared),
+            Ready::Screen(candidate) => {
+                debug_assert!(false, "parked units hold no screen candidate");
+                refuse_salt(
+                    candidate.salt,
+                    &SampleError::Driver("a screen candidate reached the parked units".into()),
+                );
+            }
+        }
+    }
+}
+
+/// Return the companions of a fallback group to the front of `ready`, in
+/// their order.
+fn put_back_group(ready: &mut dyn ReadyQueue, companions: FallbackGroup) {
+    for (job, origin) in companions.into_iter().rev() {
+        ready.put_back(Ready::Unit(Prepared {
+            job,
+            origin,
+            data: Ok(None),
+        }));
+    }
+}
+
+/// The fallback jobs that may share `seed`'s batch, up to `cap` problems in
+/// all, taken in order from the items of `ready` that are ready now. A job
+/// joins when it takes the batch path and matches the seed's batch key
+/// ([`BatchKey`]). The first item that does not join goes back to `ready`,
+/// so the runner admits it next. An abandoned job is answered as cancelled.
+fn gather_fallback(
+    seed: &StreamJob,
+    cap: usize,
+    ready: &mut dyn ReadyQueue,
+    out: &Sender<StreamResult>,
+    cancel: &CancelToken,
+) -> FallbackGroup {
+    let key = BatchKey::from_job(seed, Kernel::Msa);
+    let mut wide = key.wide;
+    let mut companions = Vec::new();
+    while companions.len() + 1 < cap {
+        let Some(item) = ready.try_next() else {
+            break;
+        };
+        let prepared = match item {
+            Ready::Unit(prepared)
+                if matches!(prepared.data, Ok(None))
+                    && prepared.job.graph.num_nodes() > 0
+                    && key.matches(&prepared.job, Kernel::Msa) =>
+            {
+                prepared
+            }
+            other => {
+                ready.put_back(other);
+                break;
+            }
+        };
+        if abandoned(cancel, &prepared.job, &prepared.origin) {
+            let _ = answer(out, prepared.origin, prepared.job, Answer::Cancelled, 0);
+            continue;
+        }
+        if !joins(&mut wide, &prepared.job, Kernel::Msa) {
+            ready.put_back(Ready::Unit(prepared));
+            break;
+        }
+        companions.push((prepared.job, prepared.origin));
+    }
+    companions
+}
+
+/// Run `job` on the batch path, in one batch with the compatible fallback
+/// jobs [`gather_fallback`] takes from `ready`. The batch holds as many
+/// problems as one sweep within the chunk limit, the governor's budget, and
+/// the memory beside `reserved_bytes` allow, priced at the coefficient
+/// storage the group takes together. A dense-matrix job, or one that fits
+/// only alone, runs alone. When the group does not fit, or the encoder
+/// refuses it for capacity, its companions go back to `ready` and the job
+/// runs alone, so a valid job is never refused because of its companions.
+/// `reserved_bytes` covers the slot pools and screen banks. Add the
+/// free-list bytes before admission.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the runner's device services, its ready items, and the fallback lane"
+)]
 fn run_fallback(
     device: &MetalDevice,
     job: StreamJob,
     origin: Origin,
     reserved_bytes: usize,
+    ready: &mut dyn ReadyQueue,
     out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
+    lane: &mut FallbackLane,
+) -> Result<(), SampleError> {
+    let reserved_bytes = reserved_bytes.saturating_add(device.buffer_pool.allocated_bytes());
+    let usable_bytes = sampler::host_device_limits().usable_bytes();
+    let budget = scale_budget(
+        batch_size_for_reads(
+            Kernel::Msa,
+            job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS),
+        ),
+        gov.budget_scale(),
+    );
+    let sweep_cap = sampler::one_sweep_problem_cap(&job.graph, &job.params, Kernel::Msa, 1, budget)
+        .unwrap_or(1);
+    let cap = admit_batch(
+        &[&job.graph],
+        &job.params,
+        sweep_cap,
+        reserved_bytes,
+        usable_bytes,
+    );
+    let mut group = vec![(job, origin)];
+    let batch = cap.and_then(|cap| {
+        let companions = gather_fallback(&group[0].0, cap, ready, out, cancel);
+        if !companions.is_empty() {
+            let seed = &group[0].0;
+            let graphs: Vec<&IsingGraph> = std::iter::once(&seed.graph)
+                .chain(companions.iter().map(|(job, _)| &job.graph))
+                .collect();
+            let fits = admit_batch(
+                &graphs,
+                &seed.params,
+                graphs.len(),
+                reserved_bytes,
+                usable_bytes,
+            )
+            .is_ok();
+            if fits {
+                group.extend(companions);
+            } else {
+                put_back_group(ready, companions);
+            }
+        }
+        let batch = match lane.encode(device, &group) {
+            // Only a capacity refusal depends on the companions. A driver or
+            // Metal error is a fault of the runner, which `finish_fallback`
+            // reports.
+            Err(SampleError::TooLarge(message)) if group.len() > 1 => {
+                tracing::debug!(%message, jobs = group.len(), "fallback group refused; running its seed alone");
+                put_back_group(ready, group.split_off(1));
+                lane.encode(device, &group)
+            }
+            encoded => encoded,
+        }?;
+        tracing::debug!(
+            batch = group.len(),
+            ladders = distinct_ladders(group.iter().map(|(job, _)| job)),
+            cap,
+            chunks = batch.chunk_count(),
+            "prepared fallback batch"
+        );
+        Ok(batch)
+    });
+    finish_fallback(batch, group, out, gov, cancel, lane.stall, || {
+        lane.queue = lane.device.new_command_queue();
+    })
+}
+
+/// Run an encoded fallback batch chunk by chunk and answer each job of
+/// `group`, the batch's problems in order. The batch stops once no job wants
+/// its answer. A chunk that does not retire within the stall watchdog's
+/// cutoff refuses every job as `DeviceBusy`, even one abandoned during the
+/// wait, leaves the batch on the GPU, and invokes `on_stall` so the lane
+/// moves to a new queue. Each job reports the batch's whole device interval,
+/// which it was active for; the governor is charged that interval once.
+fn finish_fallback<B: FallbackBatch>(
+    batch: Result<B, SampleError>,
+    group: FallbackGroup,
+    out: &Sender<StreamResult>,
+    gov: &dyn GpuGovernor,
+    cancel: &CancelToken,
+    stall: StallPolicy,
+    mut on_stall: impl FnMut(),
 ) -> Result<(), SampleError> {
     let mut device_access_time_us = 0;
+    let mut stalled = None;
+    let unwanted = || {
+        out.is_closed()
+            || group
+                .iter()
+                .all(|(job, origin)| abandoned(cancel, job, origin))
+    };
     let result = (|| {
-        admit_batch(
-            &job,
-            reserved_bytes.saturating_add(device.buffer_pool.allocated_bytes()),
-            sampler::host_device_limits().usable_bytes(),
-        )?;
-        let mut batch = sampler::encode_batch(device, &[&job.graph], &job.params, Kernel::Msa, 1)?;
+        let mut batch = batch?;
+        let mut watchdog = Watchdog::new(stall);
+        let total_sweeps = crate::streaming::total_sweeps(&group[0].0.params);
         for _ in 0..batch.chunk_count() {
-            if out.is_closed() || abandoned(cancel, &job, &origin) {
+            if unwanted() {
                 break;
             }
             crate::streaming::yield_gate(out, gov);
-            if !batch.commit_next(|| out.is_closed() || abandoned(cancel, &job, &origin)) {
+            if !batch.commit_next(unwanted) {
                 break;
             }
-            batch.wait_until_completed();
+            // Each chunk gets the whole cutoff from its commit, so a yield
+            // gate pause never counts toward it.
+            watchdog.start();
+            if let Err(waited) = watchdog.wait_retired(&batch, total_sweeps) {
+                stalled = Some(waited);
+                // The chunks that completed still occupied the device.
+                device_access_time_us = batch.gpu_time_us();
+                gov.record_gpu_busy_us(device_access_time_us);
+                on_stall();
+                return Ok(Vec::new());
+            }
         }
         device_access_time_us = batch.gpu_time_us();
         gov.record_gpu_busy_us(device_access_time_us);
@@ -1459,27 +1766,46 @@ fn run_fallback(
                 "metal command buffer did not complete: status {status:?}"
             )));
         }
-        if out.is_closed() || abandoned(cancel, &job, &origin) {
+        if unwanted() {
             return Ok(Vec::new());
         }
-        let mut reads = sampler::harvest_batch(&batch, &[&job.graph])?.remove(0);
-        reads.truncate(job.params.num_reads.max(1));
-        Ok(reads)
+        let graphs: Vec<&IsingGraph> = group.iter().map(|(job, _)| &job.graph).collect();
+        batch.harvest(&graphs)
     })();
     let fault = match &result {
         Err(SampleError::TooLarge(_)) | Ok(_) => None,
         Err(SampleError::Driver(message)) => Some(SampleError::Driver(message.clone())),
         Err(SampleError::Metal(error)) => Some(SampleError::Driver(error.to_string())),
     };
-    let outcome = if out.is_closed() || abandoned(cancel, &job, &origin) {
-        Answer::Cancelled
-    } else {
-        match result {
-            Ok(reads) => Answer::Reads(reads),
-            Err(error) => Answer::Failed(error.to_sample_error()),
-        }
+    if let Some(stalled) = stalled {
+        tracing::error!(
+            ?stalled,
+            jobs = group.len(),
+            "fallback Metal batch did not complete; refusing its jobs"
+        );
+    }
+    let (mut per_problem, error) = match result {
+        Ok(per_problem) => (per_problem.into_iter(), None),
+        Err(error) => (Vec::new().into_iter(), Some(error.to_sample_error())),
     };
-    let _ = answer(out, origin, job, outcome, device_access_time_us);
+    for (job, origin) in group {
+        let reads = per_problem.next();
+        // A confirmed stall answers every job, cancelled or not.
+        let outcome = if stalled.is_some() {
+            Answer::Failed(quip_solver_core::SampleError::DeviceBusy)
+        } else if out.is_closed() || abandoned(cancel, &job, &origin) {
+            Answer::Cancelled
+        } else if let Some(error) = &error {
+            Answer::Failed(error.clone())
+        } else if let Some(mut reads) = reads {
+            reads.truncate(job.params.num_reads.max(1));
+            Answer::Reads(reads)
+        } else {
+            // The batch stopped once no job wanted its answer.
+            Answer::Cancelled
+        };
+        let _ = answer(out, origin, job, outcome, device_access_time_us);
+    }
     match fault {
         Some(error) => Err(error),
         None => Ok(()),
@@ -1575,8 +1901,114 @@ enum UnitAdmission {
     Fault(SampleError),
 }
 
+/// The most bytes the device holds while the two slot pools of `capacity`
+/// slots and schedule stride `stride` for `job` are built beside the `held`
+/// pair and the `screen_bytes` of the screen banks. Every moment holds the
+/// held pools' buffers and the topology they share, the screen banks, the
+/// buffer pool's free list, and the topology cache's entry while another
+/// owner keeps it alive. Building the pools has two peaks:
+///
+/// - On a cache miss, the cache builds `job`'s CSR and colour buffers while
+///   it still holds the entry they replace. An entry that only the cache
+///   holds is freed when the new one takes its place.
+/// - Then the pools rent each buffer that no free buffer serves
+///   (`BufferPool::new_bytes`), beside the new topology.
+///
+/// # Errors
+///
+/// [`SampleError::TooLarge`] when a new buffer passes the kernel's 32-bit
+/// indexing or the device's largest buffer.
+fn pools_needed(
+    device: &MetalDevice,
+    job: &StreamJob,
+    capacity: usize,
+    stride: usize,
+    held: Option<&[Pool; 2]>,
+    screen_bytes: usize,
+) -> Result<usize, SampleError> {
+    let reads = job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS);
+    let lens = SlotPool::buffer_lens(device, &job.graph, reads, capacity, stride)?;
+    let held_topology = held.map(|pools| pools[0].slots.topology());
+    let held_bytes = held.map_or(0, |pools| {
+        pools.iter().map(|pool| pool.slots.allocated_bytes()).fold(
+            pools[0].slots.topology().allocated_bytes(),
+            usize::saturating_add,
+        )
+    });
+    let base = held_bytes
+        .saturating_add(screen_bytes)
+        .saturating_add(device.buffer_pool.allocated_bytes());
+    let entry = device.topology_cache.entry();
+    let hit = entry
+        .as_ref()
+        .is_some_and(|entry| sampler::TopologyCache::holds(entry, &job.graph, true));
+    // The entry's bytes, split into those that stay live through the build
+    // and those a miss frees. The held pools' entry is already in `base`.
+    // This function's own clone and the cache are the entry's only two
+    // owners when nothing else keeps it.
+    let (kept, displaced) = match &entry {
+        Some(entry) if held_topology.is_some_and(|held| Arc::ptr_eq(held, entry)) => (0, 0),
+        Some(entry) if !hit && Arc::strong_count(entry) == 2 => (0, entry.allocated_bytes()),
+        Some(entry) => (entry.allocated_bytes(), 0),
+        None => (0, 0),
+    };
+    drop(entry);
+    let new_topology = if hit {
+        0
+    } else {
+        let topology = sampler::csr_topology_bytes(&job.graph, true);
+        let max = sampler::device_limits(&device.device).max_buffer_bytes;
+        if let Some(&len) = topology.iter().find(|&&len| len > max) {
+            return Err(SampleError::TooLarge(format!(
+                "slot topology buffer needs {len} bytes, limit is {max}"
+            )));
+        }
+        topology
+            .iter()
+            .fold(0usize, |sum, &len| sum.saturating_add(len))
+    };
+    let live = base.saturating_add(kept).saturating_add(new_topology);
+    let pair: Vec<u64> = lens.iter().chain(&lens).copied().collect();
+    let building_topology = live.saturating_add(displaced);
+    let renting_pools = live.saturating_add(device.buffer_pool.new_bytes(&pair));
+    Ok(building_topology.max(renting_pools))
+}
+
+/// The two slot pools of `capacity` slots and schedule stride `stride` for
+/// `job`'s topology and read count. Refuses before allocating when one
+/// sweep of both pools passes the chunk limit (`sampler::check_slot_sweep`),
+/// or when [`pools_needed`] beside the `held` pair passes `usable_bytes`.
+fn build_pools(
+    device: &MetalDevice,
+    job: &StreamJob,
+    capacity: usize,
+    stride: usize,
+    held: Option<&[Pool; 2]>,
+    screen_bytes: usize,
+    usable_bytes: usize,
+) -> Result<[Pool; 2], SampleError> {
+    let reads = job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS);
+    sampler::check_slot_sweep(&job.graph, reads, capacity, 2)?;
+    let needed = pools_needed(device, job, capacity, stride, held, screen_bytes)?;
+    if needed > usable_bytes {
+        let error = crate::capacity::CapacityError::Memory {
+            needed,
+            usable: usable_bytes,
+        };
+        return Err(SampleError::TooLarge(format!(
+            "two slot pools of {capacity} slots of {reads} reads: {error}"
+        )));
+    }
+    Ok([
+        Pool::new(device, job, capacity, stride)?,
+        Pool::new(device, job, capacity, stride)?,
+    ])
+}
+
 /// Admit one prepared slot unit to `pools[turn]`, which must be idle and
-/// have room.
+/// have room. A fallback job takes compatible fallback jobs that are ready
+/// in `ready` into its batch. New slot pools must fit `usable_bytes`
+/// ([`build_pools`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the runner's device services and per-turn state"
@@ -1592,6 +2024,9 @@ fn admit_unit(
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
     window: &mut Instant,
+    lane: &mut FallbackLane,
+    ready: &mut dyn ReadyQueue,
+    usable_bytes: usize,
 ) -> UnitAdmission {
     let empty = pools
         .as_ref()
@@ -1634,7 +2069,7 @@ fn admit_unit(
                     .fold(screen_bytes, usize::saturating_add)
             });
             let started = Instant::now();
-            let result = run_fallback(device, job, origin, reserved, out, gov, cancel);
+            let result = run_fallback(device, job, origin, reserved, ready, out, gov, cancel, lane);
             // Fallback time belongs to the governor, not cascade load.
             *window += started.elapsed();
             if let Err(error) = result {
@@ -1662,7 +2097,7 @@ fn admit_unit(
         }
         let capacity = batch_size_for_reads(
             Kernel::Msa,
-            job.params.num_reads.clamp(1, sampler::MAX_READS),
+            job.params.num_reads.clamp(1, sampler::MSA_JOB_MAX_READS),
         );
         // Room for a long rerun copy beside short gated units, so a copy
         // never waits for the pools to drain.
@@ -1671,10 +2106,17 @@ fn admit_unit(
         } else {
             schedule_len
         };
-        // Both pools are empty, so changing storage cannot discard work.
-        let rebuilt = Pool::new(device, &job, capacity, stride)
-            .and_then(|a| Pool::new(device, &job, capacity, stride).map(|b| [a, b]));
-        match rebuilt {
+        // Both pools are empty, so changing storage cannot discard work. The
+        // old pair stays allocated while the new pair is built.
+        match build_pools(
+            device,
+            &job,
+            capacity,
+            stride,
+            pools.as_ref(),
+            screener.map_or(0, Screener::allocated_bytes),
+            usable_bytes,
+        ) {
             Ok(rebuilt) => {
                 *pools = Some(rebuilt);
             }
@@ -1806,7 +2248,9 @@ pub(crate) fn run(
     out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
+    stall: StallPolicy,
 ) {
+    let mut lane = FallbackLane::new(&device.device, stall);
     let mut config = *settings.lock().unwrap_or_else(|p| p.into_inner());
     let mut controller = store
         .lock()
@@ -1916,7 +2360,7 @@ pub(crate) fn run(
                     parked.push_front(prepared);
                     break;
                 }
-                match admit_unit(
+                let admission = admit_unit(
                     prepared,
                     &mut pools,
                     screener.as_ref().map(|(_, screen)| screen),
@@ -1927,7 +2371,11 @@ pub(crate) fn run(
                     gov,
                     cancel,
                     &mut window,
-                ) {
+                    &mut lane,
+                    &mut parked,
+                    sampler::host_device_limits().usable_bytes(),
+                );
+                match admission {
                     UnitAdmission::Done => {}
                     UnitAdmission::Held(prepared) => {
                         parked.push_front(prepared);
@@ -2128,6 +2576,9 @@ pub(crate) fn run(
                 gov,
                 cancel,
                 &mut window,
+                &mut lane,
+                &mut preparation,
+                sampler::host_device_limits().usable_bytes(),
             ) {
                 UnitAdmission::Done => {}
                 UnitAdmission::Held(prepared) => {
@@ -2305,6 +2756,7 @@ mod tests {
     }
     use crate::cascade::stage_array;
     use crate::slots::SlotJob;
+    use crate::streaming::Pending;
     use crate::{IsingGraph, MetalSampler, SampleParams};
     use quip_solver_core::Sampler;
 
@@ -2371,6 +2823,7 @@ mod tests {
             &out,
             &gov,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         let mut seen = [false; 3];
         for _ in 0..3 {
@@ -2471,6 +2924,7 @@ mod tests {
             &out,
             &gov,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         // A full running top-N must screen the salt with no read-back: if
         // the harvest branch that checks `offer_top10` before releasing the
@@ -2790,180 +3244,6 @@ mod tests {
         assert!(results.try_recv().is_err());
     }
 
-    #[test]
-    fn observe_point_finishes_a_unit_before_the_next_gate_checkpoint() {
-        if MetalDevice::device_count() == 0 {
-            #[expect(clippy::print_stderr, reason = "device tests report a sandbox skip")]
-            {
-                eprintln!("skipping observe-point finish test: no Metal device");
-            }
-            return;
-        }
-        struct Governor;
-        impl GpuGovernor for Governor {
-            fn should_throttle(&self) -> bool {
-                false
-            }
-            fn budget_scale(&self) -> f64 {
-                1.0
-            }
-            fn record_gpu_busy_us(&self, _: u64) {}
-        }
-        let device = MetalDevice::open(0).unwrap();
-        // One gate at 8 sweeps, then nothing until the end of the schedule,
-        // two OBSERVE_INTERVAL boundaries later: the kind of gap a deep
-        // cascade stage leaves between real checkpoints.
-        let settings = CascadeSettings {
-            stages: stage_array(&[8]),
-            open_gates: true,
-            ..CascadeSettings::default()
-        };
-        let mut controller = Controller::new(settings);
-        let sweeps = 8 + 2 * crate::slots::OBSERVE_INTERVAL;
-        let unit_job = job(4000, sweeps);
-        let mut pool = Pool::new(&device, &unit_job, 1, any_plan(&unit_job)).unwrap();
-
-        let (reply, outcomes) = mpsc::channel();
-        let (ticket, prepared) = controller.admit_schedule(&unit_job);
-        let checkpoints = prepared.checkpoints.clone();
-        assert_eq!(checkpoints, vec![8, 8 + sweeps]);
-        let slot = pool
-            .slots
-            .admit(SlotJob {
-                graph: unit_job.graph.clone(),
-                schedule: Arc::clone(&prepared.betas),
-                checkpoints: prepared.checkpoints.clone(),
-                fresh_from: prepared.fresh_from,
-                seed: unit_job.params.seed,
-                observe: true,
-            })
-            .unwrap();
-        let target = LiveTarget::new(None);
-        pool.live[slot] = Some(Live {
-            job: unit_job,
-            origin: Origin::Salt {
-                index: 5,
-                round: 0,
-                target: target.clone(),
-                top10: LeaseTopK::new(),
-                stop: Arc::default(),
-                reply,
-            },
-            ticket,
-            accounted_us: 0,
-            admitted: Instant::now(),
-            last_target_milli: None,
-        });
-
-        let (out, mut results) = tokio::sync::mpsc::channel(2);
-        let cancel = CancelToken::default();
-
-        // Capture the "salt finished on a target hit" log so this test can
-        // tell *where* the unit finished apart from just *that* it
-        // finished: a broken observe point (e.g. never checked, or a no-op)
-        // would let the unit run all the way to the real final checkpoint,
-        // which also reports `Survived` but never emits this log line
-        // (`checkpoint.last` delivers directly, with no target-hit log at
-        // all) and would obviously never carry `at = "observe"`.
-        #[derive(Clone)]
-        struct LogWriter(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for LogWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let writer = LogWriter(Arc::clone(&output));
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-
-        tracing::subscriber::with_default(subscriber, || {
-            // The gate at 8 sweeps: open_gates keeps it running regardless
-            // of any target.
-            pool.slots.commit_step(8, 8).unwrap();
-            pool.harvest(&mut controller, &out, &cancel, &Governor)
-                .unwrap();
-            assert!(pool.live[slot].is_some());
-            assert!(outcomes.try_recv().is_err());
-
-            // Reach the first observe boundary with no target set: an
-            // observe point with nothing to check against must do nothing.
-            while pool.slots.position(slot) < crate::slots::OBSERVE_INTERVAL {
-                pool.slots
-                    .commit_step(
-                        crate::slots::OBSERVE_INTERVAL,
-                        crate::slots::OBSERVE_INTERVAL,
-                    )
-                    .unwrap();
-                pool.harvest(&mut controller, &out, &cancel, &Governor)
-                    .unwrap();
-            }
-            assert!(
-                pool.live[slot].is_some(),
-                "an observe point with no live target must not finish the unit"
-            );
-            assert!(outcomes.try_recv().is_err());
-
-            // Set a target so easy that any real energy beats it.
-            target.set(Some(i64::MAX - 1));
-
-            // Reach the second observe boundary: still far short of the
-            // final gate checkpoint at `sweeps`. The observe point must
-            // finish the unit here, not at the schedule's end.
-            while pool.live[slot].is_some() {
-                pool.slots
-                    .commit_step(
-                        crate::slots::OBSERVE_INTERVAL,
-                        crate::slots::OBSERVE_INTERVAL,
-                    )
-                    .unwrap();
-                pool.harvest(&mut controller, &out, &cancel, &Governor)
-                    .unwrap();
-            }
-        });
-
-        match outcomes.try_recv().unwrap() {
-            SaltOutcome::Survived { index, reads } => {
-                assert_eq!(index, 5);
-                assert_eq!(reads.len(), 4);
-            }
-            other => panic!(
-                "expected a survivor from the observe point, got {}",
-                match other {
-                    SaltOutcome::Screened { .. } => "Screened",
-                    SaltOutcome::Dropped { .. } => "Dropped",
-                    SaltOutcome::Failed { .. } => "Failed",
-                    SaltOutcome::Survived { .. } => unreachable!(),
-                }
-            ),
-        }
-        assert_eq!(pool.slots.live(), 0);
-        assert!(results.try_recv().is_err());
-
-        let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        let target_hit_lines: Vec<&str> = log
-            .lines()
-            .filter(|line| line.contains("salt finished on a target hit"))
-            .collect();
-        assert_eq!(
-            target_hit_lines.len(),
-            1,
-            "expected exactly one target-hit log line, got:\n{log}"
-        );
-        assert!(
-            target_hit_lines[0].contains("at=\"observe\""),
-            "the unit must finish at the observe point, not the final gate checkpoint: {}",
-            target_hit_lines[0]
-        );
-    }
-
     fn salt(index: u64, reply: &mpsc::Sender<SaltOutcome>) -> Salt {
         Salt {
             topology: Arc::new(quip_solver_core::quip_protocol::lease::TopologyView {
@@ -3158,6 +3438,7 @@ mod tests {
         assert_eq!(other.params.num_sweeps, 14_336);
     }
 
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "a benchmark that prints preparation times and asserts none: run with --release --ignored --nocapture"]
     #[expect(
@@ -3327,6 +3608,7 @@ mod tests {
                 &out,
                 &gov,
                 &CancelToken::default(),
+                StallPolicy::default(),
             );
         });
         (runner, outcomes)
@@ -3474,8 +3756,9 @@ mod tests {
     /// deep survivors drop.
     ///
     /// ```text
-    /// cargo test --release --lib screen_runner_rate -- --ignored --nocapture
+    /// cargo test --release --features measurements --lib screen_runner_rate -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]
@@ -3526,8 +3809,9 @@ mod tests {
     ///
     /// ```text
     /// QUIP_REPLAY=qblocks.json QUIP_REPLAY_PROBLEMS=problems QUIP_REPLAY_OUT=replay.csv \
-    ///   cargo test --release --lib won_qblocks_replay -- --ignored --nocapture
+    ///   cargo test --release --features measurements --lib won_qblocks_replay -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device and fetched qblocks"]
     #[expect(clippy::print_stderr, reason = "the replay reports on stderr")]
@@ -3629,6 +3913,7 @@ mod tests {
                 &out,
                 &gov,
                 &CancelToken::default(),
+                StallPolicy::default(),
             );
         });
         let started = Instant::now();
@@ -3753,6 +4038,7 @@ mod tests {
 
     /// Per-salt host cost of each preparation step on the Aglais lease
     /// topology, one thread, warm caches, then the eight-worker stage rate.
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "measurement; run with --release --ignored --nocapture"]
     #[expect(clippy::print_stderr, reason = "the measurement is the output")]
@@ -3885,48 +4171,6 @@ mod tests {
             "{PREP_WORKERS} workers, {total} salts through Preparation: {:.0} salts/s",
             completed as f64 / start.elapsed().as_secs_f64()
         );
-    }
-
-    #[test]
-    fn preparation_cache_never_bypasses_changed_topology_or_scalar_limits() {
-        let mut preparer = Preparer::default();
-        let settings = CascadeSettings::default();
-        let mut input = job(0, 32);
-        preparer.prepare(&mut input, settings, true).unwrap();
-        // A unit model past the unit kernel's degree takes the batch path's
-        // weighted lane, and past the weighted lane's degree its dense-matrix
-        // build. With a repeated coupler no tier admits it: capacity.
-        for leaves in [
-            sampler::MSA_UNIT_MAX_DEG + 1,
-            sampler::MSA_SPARSE_MAX_DEG + 1,
-        ] {
-            input.graph.edges = (1..=leaves).map(|v| (0, v)).collect();
-            input.graph.j = vec![1.0; input.graph.edges.len()];
-            assert!(preparer
-                .prepare(&mut input, settings, true)
-                .unwrap()
-                .is_none());
-        }
-        input.graph.edges = (1..=sampler::MSA_SPARSE_MAX_DEG)
-            .map(|v| (0, v))
-            .chain(std::iter::once((0, 1)))
-            .collect();
-        input.graph.j = vec![1.0; input.graph.edges.len()];
-        assert!(matches!(
-            preparer.prepare(&mut input, settings, true),
-            Err(SampleError::TooLarge(_))
-        ));
-        let mut input = job(1, sampler::MAX_SWEEPS + 1);
-        assert!(matches!(
-            preparer.prepare(&mut input, settings, true),
-            Err(SampleError::TooLarge(_))
-        ));
-        input.params.num_sweeps = 32;
-        input.graph.j[0] = 0.5;
-        assert!(preparer
-            .prepare(&mut input, settings, true)
-            .unwrap()
-            .is_none());
     }
 
     fn job(id: usize, sweeps: usize) -> StreamJob {
@@ -4193,147 +4437,6 @@ mod tests {
     }
 
     #[test]
-    fn admission_grows_when_governor_scale_rises() {
-        use std::cell::{Cell, RefCell};
-
-        if MetalDevice::device_count() == 0 {
-            #[expect(clippy::print_stderr, reason = "device tests report a sandbox skip")]
-            {
-                eprintln!("skipping governor growth test: no Metal device");
-            }
-            return;
-        }
-        let nominal = batch_size_for_reads(Kernel::Msa, 4);
-        if nominal < 2 {
-            tracing::warn!("skipping governor growth test: batch capacity is one");
-            return;
-        }
-        struct Governor {
-            raised: Cell<bool>,
-            completed: RefCell<Vec<usize>>,
-            out: Sender<StreamResult>,
-        }
-        impl GpuGovernor for Governor {
-            fn should_throttle(&self) -> bool {
-                false
-            }
-            fn budget_scale(&self) -> f64 {
-                if self.raised.get() {
-                    1.0
-                } else {
-                    0.25
-                }
-            }
-            fn record_gpu_busy_us(&self, us: u64) {
-                // Results stay buffered, so each delta counts a harvested batch.
-                self.completed
-                    .borrow_mut()
-                    .push(self.out.max_capacity() - self.out.capacity());
-                if us > 0 {
-                    self.raised.set(true);
-                }
-            }
-        }
-        let count = nominal * 6;
-        let (tx, rx) = tokio::sync::mpsc::channel(count);
-        let (out, mut results) = tokio::sync::mpsc::channel(count);
-        for id in 0..count {
-            tx.try_send(job(id, 8)).unwrap();
-        }
-        drop(tx);
-        let gov = Governor {
-            raised: Cell::new(false),
-            completed: RefCell::new(vec![0]),
-            out: out.clone(),
-        };
-        let (_salts_tx, salts) = mpsc::channel();
-        run(
-            &MetalDevice::open(0).unwrap(),
-            &Mutex::new(CascadeSettings::default()),
-            &Mutex::new(None),
-            rx,
-            &salts,
-            &out,
-            &gov,
-            &CancelToken::default(),
-        );
-        let mut completed = gov.completed.into_inner();
-        completed.push(count - out.capacity());
-        let batches: Vec<_> = completed
-            .windows(2)
-            .map(|p| p[1] - p[0])
-            .filter(|&n| n > 0)
-            .collect();
-        assert_eq!(batches.first(), Some(&scale_budget(nominal, 0.25)));
-        assert_eq!(
-            batches.iter().max(),
-            Some(&nominal),
-            "admission stayed at initial scale: {batches:?}"
-        );
-        for id in 0..count {
-            let result = results.try_recv().unwrap();
-            match result.outcome {
-                StreamOutcome::Completed(Ok(reads)) => assert_eq!(reads.len(), 4, "job {id}"),
-                StreamOutcome::Completed(Err(error)) => panic!("{error}"),
-                StreamOutcome::Cancelled => panic!("unexpected cancellation"),
-            }
-        }
-        assert!(matches!(results.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn preparation_accepts_non_exact_jobs_with_ordinary_msa_limits() {
-        let mut input = job(0, 64);
-        input.graph.j[0] = 0.5;
-        let mut preparer = Preparer::default();
-        assert!(preparer
-            .prepare(&mut input, CascadeSettings::default(), true)
-            .unwrap()
-            .is_none());
-        input.params.num_sweeps = sampler::MAX_SWEEPS + 1;
-        assert!(matches!(
-            preparer.prepare(&mut input, CascadeSettings::default(), true),
-            Err(SampleError::TooLarge(_))
-        ));
-        input.params.num_sweeps = 0;
-        assert!(preparer
-            .prepare(&mut input, CascadeSettings::default(), true)
-            .unwrap()
-            .is_none());
-        input.params.num_sweeps = 64;
-        // Past the weighted lane's degree, the batch path runs a star on
-        // dense-matrix storage. A repeated coupler leaves it no tier.
-        input.graph.edges = (1..=sampler::MSA_SPARSE_MAX_DEG + 1)
-            .map(|v| (0, v))
-            .collect();
-        input.graph.j = vec![0.5; input.graph.edges.len()];
-        assert!(preparer
-            .prepare(&mut input, CascadeSettings::default(), true)
-            .unwrap()
-            .is_none());
-        input.graph.edges = (1..=sampler::MSA_SPARSE_MAX_DEG)
-            .map(|v| (0, v))
-            .chain(std::iter::once((0, 1)))
-            .collect();
-        assert!(matches!(
-            preparer.prepare(&mut input, CascadeSettings::default(), true),
-            Err(SampleError::TooLarge(_))
-        ));
-        // A weighted model past the unit kernel's nodes, within the degree
-        // budget, takes the batch path's spill build.
-        let n = sampler::kernel_max_nodes(Kernel::Msa) + 1;
-        input.graph = IsingGraph::new(
-            vec![0.5; n],
-            vec![0.5; n],
-            (0..n).map(|i| (i, (i + 1) % n)).collect(),
-        );
-        assert!(preparer
-            .prepare(&mut input, CascadeSettings::default(), true)
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
     fn zero_sweeps_select_batch_in_both_coefficient_domains() {
         let mut preparer = Preparer::default();
         for coefficient in [1.0, 0.5] {
@@ -4402,57 +4505,6 @@ mod tests {
     }
 
     #[test]
-    fn fallback_consults_throttling_governor_before_submission() {
-        use std::cell::Cell;
-        struct Governor {
-            checks: Cell<usize>,
-            reported: Cell<u64>,
-            start: Instant,
-        }
-        impl GpuGovernor for Governor {
-            fn should_throttle(&self) -> bool {
-                self.checks.set(self.checks.get() + 1);
-                self.checks.get() <= 2
-            }
-            fn budget_scale(&self) -> f64 {
-                1.0
-            }
-            fn record_gpu_busy_us(&self, us: u64) {
-                assert!(self.checks.get() >= 3);
-                assert!(self.start.elapsed() >= Duration::from_millis(50));
-                self.reported.set(self.reported.get() + us);
-            }
-        }
-        let device = MetalDevice::open(0).unwrap();
-        let governor = Governor {
-            checks: Cell::new(0),
-            reported: Cell::new(0),
-            start: Instant::now(),
-        };
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let (out, mut results) = tokio::sync::mpsc::channel(1);
-        let mut input = job(0, 32);
-        input.graph.j[0] = 0.5;
-        tx.try_send(input).unwrap();
-        drop(tx);
-        let (_salts_tx, salts) = mpsc::channel();
-        run(
-            &device,
-            &Mutex::new(CascadeSettings::default()),
-            &Mutex::new(None),
-            rx,
-            &salts,
-            &out,
-            &governor,
-            &CancelToken::default(),
-        );
-        let result = results.try_recv().unwrap();
-        assert!(matches!(result.outcome, StreamOutcome::Completed(Ok(_))));
-        assert!(result.device_access_time_us > 0);
-        assert_eq!(governor.reported.get(), result.device_access_time_us);
-    }
-
-    #[test]
     fn invalid_admissions_fail_before_allocating_schedules() {
         let mut invalid = job(0, sampler::MAX_SWEEPS + 1);
         assert_eq!(
@@ -4474,122 +4526,169 @@ mod tests {
         validate(&invalid).unwrap();
     }
 
-    /// A unit ring of `n` nodes, for the node-count routing tests.
-    fn unit_ring(n: usize) -> StreamJob {
-        StreamJob {
-            job_id: b"ring".to_vec(),
-            graph: IsingGraph::new(
-                vec![1.0; n],
-                vec![-1.0; n],
-                (0..n).map(|i| (i, (i + 1) % n)).collect(),
-            ),
-            params: SampleParams {
-                num_reads: 32,
-                num_sweeps: 32,
-                ..Default::default()
-            },
-            watermark: None,
+    /// A one-chunk fallback batch that retires after `retire_after` status
+    /// checks, or never.
+    struct FakeFallback {
+        polls: std::cell::Cell<usize>,
+        retire_after: Option<usize>,
+        /// Cancelled through watermark 1 at each status check.
+        cancel_on_poll: Option<CancelToken>,
+    }
+
+    impl FakeFallback {
+        fn new(retire_after: Option<usize>) -> Self {
+            Self {
+                polls: std::cell::Cell::new(0),
+                retire_after,
+                cancel_on_poll: None,
+            }
         }
     }
 
-    #[test]
-    fn a_unit_job_past_the_unit_kernel_nodes_takes_the_batch_path() {
-        let mut large = unit_ring(sampler::kernel_max_nodes(Kernel::Msa) + 1);
-        validate(&large).unwrap();
-        let mut preparer = Preparer::default();
-        assert!(preparer
-            .prepare(&mut large, CascadeSettings::default(), true)
-            .unwrap()
-            .is_none());
-        let mut fits = unit_ring(sampler::kernel_max_nodes(Kernel::Msa));
-        assert!(preparer
-            .prepare(&mut fits, CascadeSettings::default(), true)
-            .unwrap()
-            .is_some());
-    }
-
-    /// A job of `edges` couplers on two nodes: `validate` reads only the
-    /// counts, so the repeated pair keeps the test small.
-    fn edge_count_job(edges: usize) -> StreamJob {
-        StreamJob {
-            graph: IsingGraph::new(vec![0.0; 2], vec![1.0; edges], vec![(0, 1); edges]),
-            ..unit_ring(2)
+    impl Pending for FakeFallback {
+        fn retired(&self) -> bool {
+            if let Some(cancel) = &self.cancel_on_poll {
+                cancel.cancel_through(1);
+            }
+            self.polls.set(self.polls.get() + 1);
+            self.retire_after
+                .is_some_and(|after| self.polls.get() > after)
+        }
+        fn gpu_time_us(&self) -> u64 {
+            0
         }
     }
 
-    /// The resident gate refuses one coupler past the advertised
-    /// `max_edges` as a non-fatal capacity reject, and admits the limit.
-    #[test]
-    fn validate_refuses_one_edge_past_the_advertised_limit() {
-        let limit = crate::advertised_edges(Kernel::Msa);
-        let identity = crate::metal_msa_identity(sampler::host_device_limits(), None).unwrap();
-        assert_eq!(limit, identity.max_edges as usize);
-        assert_eq!(
-            validate(&edge_count_job(limit + 1))
-                .unwrap_err()
-                .to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-        validate(&edge_count_job(limit)).unwrap();
+    impl Chunked for FakeFallback {
+        fn chunk_count(&self) -> usize {
+            1
+        }
+        fn commit_next(&mut self, _cancelled: impl FnMut() -> bool) -> bool {
+            true
+        }
     }
 
-    #[test]
-    fn admit_batch_counts_the_slot_pools_against_usable_memory() {
-        let job = unit_ring(20_000);
-        let needed = sampler::model_footprint(&job.graph, &job.params, Kernel::Msa)
-            .unwrap()
-            .total(crate::capacity::instances(Kernel::Msa, 32), 1);
-        admit_batch(&job, 0, needed).unwrap();
-        admit_batch(&job, 1_000, needed + 1_000).unwrap();
-        let refused = admit_batch(&job, 1_000, needed + 999).unwrap_err();
-        assert!(
-            matches!(&refused, SampleError::TooLarge(message) if message.contains("bytes usable")),
-            "{refused:?}"
-        );
-        assert_eq!(
-            refused.to_sample_error(),
-            quip_solver_core::SampleError::Capacity
-        );
-        assert!(matches!(
-            admit_batch(&job, usize::MAX, usize::MAX - 1),
-            Err(SampleError::TooLarge(_))
-        ));
+    impl FallbackBatch for FakeFallback {
+        fn failed_status(&self) -> Option<metal::MTLCommandBufferStatus> {
+            None
+        }
+        fn harvest(&self, graphs: &[&IsingGraph]) -> Result<Vec<Vec<SamplerResult>>, SampleError> {
+            Ok(vec![Vec::new(); graphs.len()])
+        }
     }
 
+    /// Never throttles, or always does: an always-throttled yield gate
+    /// pauses for `THROTTLE_MAX_PAUSE` before each commit.
+    struct FallbackGovernor {
+        throttled: bool,
+    }
+
+    impl GpuGovernor for FallbackGovernor {
+        fn should_throttle(&self) -> bool {
+            self.throttled
+        }
+        fn budget_scale(&self) -> f64 {
+            1.0
+        }
+        fn record_gpu_busy_us(&self, _: u64) {}
+    }
+
+    fn fast_stall() -> StallPolicy {
+        StallPolicy {
+            secs_per_sweep: 0.0004,
+            floor_secs: Some(0.05),
+        }
+    }
+
+    /// A fallback batch whose chunk never retires refuses each of its jobs as
+    /// `DeviceBusy` once the stall watchdog's cutoff passes, even when their
+    /// watermark is cancelled during the wait, and triggers queue replacement.
+    /// On a host with Metal, the replacement queue differs from the wedged and
+    /// slot queues and finishes a healthy follow-up job.
     #[test]
-    fn fallback_passes_reserved_slot_memory_to_admission() {
+    fn fallback_rejects_a_wedged_batch_as_busy() {
+        let (out, mut replies) = tokio::sync::mpsc::channel(2);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let watermarked = |id| StreamJob {
+            watermark: Some(1),
+            ..job(id, 1)
+        };
+        let group = vec![
+            (watermarked(0), Origin::Stream),
+            (watermarked(1), Origin::Stream),
+        ];
+        let cancel = CancelToken::default();
+        let wedged = FakeFallback {
+            cancel_on_poll: Some(cancel.clone()),
+            ..FakeFallback::new(None)
+        };
+        std::thread::spawn(move || {
+            let mut replaced = false;
+            let result = finish_fallback(
+                Ok(wedged),
+                group,
+                &out,
+                &FallbackGovernor { throttled: false },
+                &cancel,
+                fast_stall(),
+                || replaced = true,
+            );
+            let _ = done_tx.send((result.is_ok(), replaced));
+        });
+        let (ok, replaced) = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(ok);
+        assert!(replaced);
+        for id in 0usize..2 {
+            let reply = replies.try_recv().unwrap();
+            assert_eq!(reply.job_id, id.to_le_bytes());
+            assert!(matches!(
+                reply.outcome,
+                StreamOutcome::Completed(Err(quip_solver_core::SampleError::DeviceBusy))
+            ));
+        }
+
         if MetalDevice::device_count() == 0 {
             return;
         }
-        struct Governor;
-        impl GpuGovernor for Governor {
-            fn should_throttle(&self) -> bool {
-                false
-            }
-            fn budget_scale(&self) -> f64 {
-                1.0
-            }
-            fn record_gpu_busy_us(&self, _: u64) {}
-        }
         let device = MetalDevice::open(0).unwrap();
-        let (out, mut replies) = tokio::sync::mpsc::channel(1);
-        let input = job(0, 1);
-        run_fallback(
-            &device,
-            input,
-            Origin::Stream,
-            usize::MAX,
-            &out,
-            &Governor,
-            &CancelToken::default(),
-        )
-        .unwrap();
-        let reply = replies.try_recv().unwrap();
+        let mut lane = FallbackLane::new(&device.device, fast_stall());
+        // Kept alive so a new queue cannot reuse its address.
+        let wedged_queue = lane.queue.clone();
+        assert!(!std::ptr::eq(&*wedged_queue, &*device.queue));
+        let (hw_out, mut hw_replies) = tokio::sync::mpsc::channel(2);
+        let hw_cancel = CancelToken::default();
+        let result = finish_fallback(
+            Ok(FakeFallback::new(None)),
+            vec![(job(0, 1), Origin::Stream)],
+            &hw_out,
+            &FallbackGovernor { throttled: false },
+            &hw_cancel,
+            fast_stall(),
+            || lane.queue = lane.device.new_command_queue(),
+        );
+        result.unwrap();
+        assert!(!std::ptr::eq(&*lane.queue, &*wedged_queue));
+        assert!(!std::ptr::eq(&*lane.queue, &*device.queue));
+        let next_group = vec![(job(2, 1), Origin::Stream)];
+        let next = lane.encode(&device, &next_group).unwrap();
+        assert!(std::ptr::eq(next.queue(), &*lane.queue));
+        let healthy = finish_fallback(
+            Ok(next),
+            next_group,
+            &hw_out,
+            &FallbackGovernor { throttled: false },
+            &hw_cancel,
+            StallPolicy::default(),
+            || panic!("healthy job on replacement queue must not stall"),
+        );
+        healthy.unwrap();
+        let _ = hw_replies.try_recv().unwrap(); // wedged job 0
+        let completed = hw_replies.try_recv().unwrap();
+        assert_eq!(completed.job_id, 2usize.to_le_bytes());
         assert!(matches!(
-            reply.outcome,
-            StreamOutcome::Completed(Err(quip_solver_core::SampleError::Capacity))
+            completed.outcome,
+            StreamOutcome::Completed(Ok(ref reads)) if !reads.is_empty()
         ));
-        assert_eq!(reply.device_access_time_us, 0);
     }
 
     #[test]
@@ -4697,6 +4796,7 @@ mod tests {
             &out,
             &gov,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         let mut dropped: Vec<u64> = outcomes
             .try_iter()

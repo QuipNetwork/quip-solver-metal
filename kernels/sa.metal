@@ -6,7 +6,7 @@ using namespace metal;
 // ==============================================================================
 // This kernel mimics D-Wave's cpu_sa.cpp implementation:
 // 1. Delta energy array optimization (pre-compute, update incrementally)
-// 2. xorshift32 RNG
+// 2. xoshiro128++ RNG, one stream per read
 // 3. Sequential variable ordering (spins 0..N-1)
 // 4. Metropolis criterion with threshold optimization (skip if delta_E > 22.18/beta)
 // 5. Efficient neighbor update after each flip
@@ -14,8 +14,10 @@ using namespace metal;
 typedef unsigned int uint;
 
 // Coefficient and delta types. The wide build prepends `#define QUIP_WIDE 1`:
-// `int` milli coefficients, an `int` delta, and integer acceptance against a
-// host-built threshold row, so no floating point decides a flip. The float
+// `int` coefficients in scale units (the milli value divided by the batch's
+// common divisor s), an `int` delta, and integer acceptance against a
+// fixed -ln(u) table and per-rung fixed-point beta, so no floating point
+// decides a flip. The float
 // build prepends `#define QUIP_FLOAT 1`: `float` coefficients and delta, and
 // the same `float` Metropolis test as the int8 build. Only the local int8
 // build keeps a device energy; the host scores every SA read.
@@ -23,7 +25,7 @@ typedef unsigned int uint;
 typedef int coef_t;
 typedef int delta_t;
 typedef int field_t;
-#define WIDE_ROW 2048
+#define NEGLOG_LEN 65536
 #elif defined(QUIP_FLOAT)
 typedef float coef_t;
 typedef float delta_t;
@@ -40,15 +42,16 @@ typedef int field_t;
 #endif
 
 // Storage type of the `h` and `J` buffers. The QUIP_WIDE_I8 build (always with
-// QUIP_WIDE) holds each as `int8_t` and multiplies by the model's integer
-// scale, passed in buffer 23, as it reads, so every field and delta stays
-// milli `int` and the reads equal the plain wide build's.
+// QUIP_WIDE) holds each as `int8_t` in scale units (the milli value divided
+// by the batch's common divisor s) and widens it to `int` as it reads, so
+// every field and delta stays an `int` in scale units and the reads equal the
+// plain wide build's.
 #if defined(QUIP_WIDE_I8)
 typedef int8_t stored_t;
-#define COEF(v, s) (int(v) * (s))
+#define COEF(v) (int(v))
 #else
 typedef coef_t stored_t;
-#define COEF(v, s) (v)
+#define COEF(v) (v)
 #endif
 
 // Address space of each read's packed spins and `delta_energy`. The local
@@ -63,13 +66,78 @@ typedef coef_t stored_t;
 #define SA_STATE thread
 #endif
 
-inline uint xorshift32(thread uint &state) {
-    uint x = state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    state = x;
-    return x;
+// splitmix64 finaliser: seeds each read's stream from the problem seed and
+// the read index within its problem.
+inline ulong sa_splitmix64(ulong x) {
+    x += 0x9E3779B97F4A7C15ul;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ul;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBul;
+    return x ^ (x >> 31);
+}
+
+// The carry-over RNG buffer (buffer 20) holds five planes of `num_threads`
+// words: the four words of each read's stream (`SaRng::load`), then the node
+// the current sweep leaves out.
+#define SA_SIT_OUT_PLANE 4
+
+// Entry of `thread_id` in `plane` of the carry-over RNG buffer, in 64 bits.
+inline ulong sa_plane_index(uint plane, uint num_threads, uint thread_id) {
+    return ulong(plane) * ulong(num_threads) + ulong(thread_id);
+}
+
+// MANDATORY: every read draws from its own stream. Reads that share draws
+// make the same moves once their states match.
+//
+// xoshiro128++ (Blackman and Vigna, 2019): four 32-bit words of state per
+// read, period 2^128 - 1. Same generator as CUDA's sa.cu.
+struct SaRng {
+    uint a, b, c, d;
+
+    // splitmix64 is a bijection that maps zero to a value that is not zero,
+    // so the four words are never all zero.
+    void seed(ulong x) {
+        const ulong s0 = sa_splitmix64(x);
+        const ulong s1 = sa_splitmix64(s0);
+        a = uint(s0);
+        b = uint(s0 >> 32);
+        c = uint(s1);
+        d = uint(s1 >> 32);
+    }
+
+    uint next() {
+        const uint sum = a + d;
+        const uint r = ((sum << 7) | (sum >> 25)) + a;
+        const uint t = b << 9;
+        c ^= a;
+        d ^= b;
+        b ^= c;
+        a ^= d;
+        c ^= t;
+        d = (d << 11) | (d >> 21);
+        return r;
+    }
+
+    void load(device const uint* planes, uint num_threads, uint thread_id) {
+        a = planes[sa_plane_index(0, num_threads, thread_id)];
+        b = planes[sa_plane_index(1, num_threads, thread_id)];
+        c = planes[sa_plane_index(2, num_threads, thread_id)];
+        d = planes[sa_plane_index(3, num_threads, thread_id)];
+    }
+
+    void store(device uint* planes, uint num_threads, uint thread_id) const {
+        planes[sa_plane_index(0, num_threads, thread_id)] = a;
+        planes[sa_plane_index(1, num_threads, thread_id)] = b;
+        planes[sa_plane_index(2, num_threads, thread_id)] = c;
+        planes[sa_plane_index(3, num_threads, thread_id)] = d;
+    }
+};
+
+// One stream per read. `read` is the index within its problem, so the
+// problem's slot in the batch does not change its stream.
+inline SaRng sa_read_rng(uint base_seed, uint read) {
+    SaRng rng;
+    rng.seed((ulong(base_seed) << 32) | ulong(read));
+    return rng;
 }
 
 // Bit-packing helpers for per-read state
@@ -127,8 +195,7 @@ inline delta_t get_flip_energy(
     device const int* csr_row_ptr,
     device const int* csr_col_ind,
     device const stored_t* csr_J_vals,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
     int start = csr_row_ptr[var];
     int end = csr_row_ptr[var + 1];
@@ -136,13 +203,13 @@ inline delta_t get_flip_energy(
     // The field starts at h, then adds the row's couplings in CSR order. The
     // host bounds the float build's rounded field for any summation order
     // (sampler::check_float_schedule in src/), so 2 * field stays finite.
-    field_t energy = COEF(h_vals[var], coef_scale);
+    field_t energy = COEF(h_vals[var]);
 
     // Aggressive unrolling for typical Zephyr degrees (18-20)
     #pragma unroll 20
     for (int p = start; p < end; ++p) {
         int neighbor = csr_col_ind[p];
-        coef_t Jij = COEF(csr_J_vals[p], coef_scale);
+        coef_t Jij = COEF(csr_J_vals[p]);
         int8_t neighbor_spin = get_spin_packed(neighbor, packed_state, stride);
         energy += field_t(neighbor_spin) * field_t(Jij);
     }
@@ -175,13 +242,13 @@ kernel void pure_simulated_annealing(
     constant int& N [[buffer(5)]],                         // number of spins (same for all problems)
     constant int& num_betas [[buffer(6)]],                 // number of beta values in full schedule
     constant int& sweeps_per_beta [[buffer(7)]],           // sweeps per beta
-    constant uint& base_seed [[buffer(8)]],                // RNG seed
+    device const uint* seeds [[buffer(8)]],                // [num_problems] RNG seed of each problem
 
     constant int& num_threads [[buffer(12)]],              // total number of threads
     constant int& num_problems [[buffer(13)]],             // number of batched problems
     constant int& num_reads [[buffer(14)]],                // reads per individual problem
 
-    device const float* beta_schedule [[buffer(9)]],       // [num_betas]
+    device const float* beta_schedule [[buffer(9)]],       // [num_problems * num_betas]
     device const stored_t* csr_h_vals [[buffer(15)]],        // Concatenated [N] for all problems - h field values
 
     // Outputs only (no working memory needed - using thread-local)
@@ -193,16 +260,18 @@ kernel void pure_simulated_annealing(
     constant int& beta_count [[buffer(17)]],               // betas to process this chunk
     device int8_t* persistent_state [[buffer(18)]],        // [num_threads * packed_size] persisted packed state
     device delta_t* persistent_delta_energy [[buffer(19)]], // [num_threads * N] persisted delta_energy
-    constant int& sweep_start [[buffer(24)]],              // first sweep of each rung this chunk
-    constant int& sweep_count [[buffer(25)]],              // sweeps of each rung this chunk
-    device uint* persistent_rng [[buffer(20)]],            // [num_threads] persisted RNG state
+    constant int& sweep_start [[buffer(23)]],              // first sweep of each rung this chunk
+    constant int& sweep_count [[buffer(24)]],              // sweeps of each rung this chunk
+    device uint* persistent_rng [[buffer(20)]],            // [5 * num_threads]: four rng word planes, then the global sit-out node
     device int* persistent_energy [[buffer(21)]],          // [num_threads] persisted current_energy
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(22)]],            // [num_betas * WIDE_ROW] Metropolis thresholds
+    device const long* wide_accept [[buffer(22)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] -ln(u) table and (beta_fixed, cut) per problem and rung
 #endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(23)]],               // milli value of one stored unit
+#ifdef QUIP_SA_GLOBAL
+    constant int& part_start [[buffer(25)]],               // first node block of this dispatch
+    constant int& part_count [[buffer(26)]],               // node blocks in this dispatch
+    constant int& num_parts [[buffer(27)]],                // node blocks in one sweep
 #endif
 
     // Thread info
@@ -210,9 +279,6 @@ kernel void pure_simulated_annealing(
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     // Compute global thread ID
     uint thread_id = threadgroup_pos.x * threads_per_group.x + thread_pos_in_group.x;
 
@@ -223,6 +289,11 @@ kernel void pure_simulated_annealing(
 
     // Determine which problem this thread is working on
     uint problem_id = thread_id / num_reads;
+    // This problem's own seed: a job's reads do not depend on its neighbours.
+    uint base_seed = seeds[problem_id];
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // Get CSR offsets for this specific problem
     int row_ptr_start = row_ptr_offsets[problem_id];
@@ -253,39 +324,33 @@ kernel void pure_simulated_annealing(
     thread delta_t delta_energy[4593];           // Delta energy
 #endif
 
-    uint rng_state;
+    SaRng rng;
     int current_energy;
 
     // A window [sweep_start, sweep_end) of every rung in this chunk. Only the
     // first window of the first rung initializes.
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta_val);
+#ifdef QUIP_SA_GLOBAL
+    if (beta_start == 0 && sweep_start == 0 && part_start == 0) {
+#else
     if (beta_start == 0 && sweep_start == 0) {
+#endif
         // ── First chunk: random initialization ──────────────
-        rng_state = (base_seed ? base_seed : 1u) ^ (thread_id * 12345u);
-
-        // A zero xorshift32 state is a fixed point (xorshift(0) == 0), which
-        // freezes this thread's whole RNG stream at a constant. The mixing
-        // above yields 0 whenever base_seed, the host's kernel_seed of the
-        // public seed, equals thread_id * 12345u (e.g. base_seed 12345 at
-        // thread_id 1). Substitute the nonzero state 1; every nonzero mixed
-        // value is preserved unchanged.
-        if (rng_state == 0u) {
-            rng_state = 1u;
-        }
+        rng = sa_read_rng(base_seed, thread_id - problem_id * uint(num_reads));
 
         // Generate random initial state (bit-packed)
         for (int byte_idx = 0; byte_idx < packed_size; byte_idx++) {
             packed_state[uint(byte_idx) * stride] = 0;
         }
         for (int var = 0; var < n; var++) {
-            uint rand_val = xorshift32(rng_state);
+            uint rand_val = rng.next();
             int8_t spin = (rand_val & 1) ? -1 : 1;
             set_spin_packed(var, spin, packed_state, stride);
         }
 
         // Build initial delta_energy array
         for (int var = 0; var < n; var++) {
-            delta_energy[uint(var) * stride] = get_flip_energy(var, packed_state, stride, my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals, coef_scale);
+            delta_energy[uint(var) * stride] = get_flip_energy(var, packed_state, stride, my_csr_row_ptr, my_csr_col_ind, my_csr_J_vals, my_h_vals);
         }
 
         // Compute initial energy
@@ -320,7 +385,7 @@ kernel void pure_simulated_annealing(
         }
 #endif
 
-        rng_state = persistent_rng[thread_id];
+        rng.load(persistent_rng, uint(num_threads), thread_id);
         current_energy = persistent_energy[thread_id];
     }
 
@@ -328,9 +393,11 @@ kernel void pure_simulated_annealing(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* row = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
 
         // D-Wave optimization: threshold to skip impossible flips
         // log(1/2^32) ≈ -22.18, so if delta_E > 22.18/beta, probability is < 2^-32
@@ -343,22 +410,45 @@ kernel void pure_simulated_annealing(
             // at the coldest rung; the draw is made either way. The draw
             // comes from the persisted stream and `sweep` counts from the
             // start of the rung, so sweep windows leave out the same nodes.
-            uint sit_out_draw = xorshift32(rng_state);
+            // The global build draws on part 0 only and reloads the node on
+            // later parts, so the stream advances once per sweep.
+            uint skip;
+#ifdef QUIP_SA_GLOBAL
+            ulong sit_out_slot = sa_plane_index(SA_SIT_OUT_PLANE, uint(num_threads), thread_id);
+            if (part_start == 0) {
+                uint sit_out_draw = rng.next();
+                bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
+                skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
+                persistent_rng[sit_out_slot] = skip;
+            } else {
+                skip = persistent_rng[sit_out_slot];
+            }
+            int block = (n + num_parts - 1) / num_parts;
+            int var_begin = part_start * block;
+            int var_end = min((part_start + part_count) * block, n);
+#else
+            uint sit_out_draw = rng.next();
             bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta_val - 1;
-            uint skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
+            skip = last_sweep ? SA_NO_SIT_OUT : sit_out_node(sit_out_draw, n);
+            int var_begin = 0;
+            int var_end = n;
+#endif
 
             // Sequential variable ordering (matching D-Wave default)
-            for (int var = 0; var < n; var++) {
+            for (int var = var_begin; var < var_end; var++) {
                 if (uint(var) == skip) {
                     continue;
                 }
                 delta_t de = delta_energy[uint(var) * stride];
 
 #ifdef QUIP_WIDE
+                // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
+                // with r = rng & (NEGLOG_LEN - 1). cut guarantees long(de) * beta_fixed <= table[0], far below i64::MAX
+                // (Metal has no 64-bit multiply overflow trap).
                 bool flip_spin = de <= 0;
-                if (!flip_spin) {
-                    uint rand_val = xorshift32(rng_state);
-                    flip_spin = de <= row[rand_val & (WIDE_ROW - 1)];
+                if (!flip_spin && de <= cut) {
+                    uint rand_val = rng.next();
+                    flip_spin = long(de) * beta_fixed < wide_accept[rand_val & uint(NEGLOG_LEN - 1)];
                 }
 #else
                 // Skip if delta energy too large (D-Wave optimization)
@@ -372,7 +462,7 @@ kernel void pure_simulated_annealing(
                     flip_spin = true;
                 } else {
                     // Get random number
-                    uint rand_val = xorshift32(rng_state);
+                    uint rand_val = rng.next();
 
                     // Accept with probability exp(-delta_energy * beta)
                     float prob = exp(-float(de) * beta);
@@ -405,7 +495,7 @@ kernel void pure_simulated_annealing(
                     #pragma unroll 20
                     for (int p = start; p < end; ++p) {
                         int neighbor = my_csr_col_ind[p];
-                        coef_t Jij = COEF(my_csr_J_vals[p], coef_scale);
+                        coef_t Jij = COEF(my_csr_J_vals[p]);
                         int8_t neighbor_spin = get_spin_packed(neighbor, packed_state, stride);
                         SA_STATE delta_t& neighbor_de = delta_energy[uint(neighbor) * stride];
 #ifdef QUIP_FLOAT
@@ -441,12 +531,20 @@ kernel void pure_simulated_annealing(
         }
 #endif
 
-        persistent_rng[thread_id] = rng_state;
+        rng.store(persistent_rng, uint(num_threads), thread_id);
         persistent_energy[thread_id] = current_energy;
     }
 
-    // Write final output (always — the Python side reads only after
-    // the last chunk, but writing every time is cheaper than branching)
+    // The local build writes every chunk; the host reads only the last.
+    // The global build writes the final sample and energy only on the last
+    // part of the last sweep.
+#ifdef QUIP_SA_GLOBAL
+    if (!(part_start + part_count >= num_parts
+            && chunk_end >= num_betas
+            && sweep_end >= sweeps_per_beta_val)) {
+        return;
+    }
+#endif
     device int8_t* output = &final_samples[ulong(thread_id) * ulong(packed_size)];
     for (int byte_idx = 0; byte_idx < packed_size; byte_idx++) {
         output[byte_idx] = packed_state[uint(byte_idx) * stride];

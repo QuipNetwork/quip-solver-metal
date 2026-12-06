@@ -15,8 +15,8 @@ The host was an Apple M4 Max with 40 GPU cores. The runs took place on 2026-11-1
 ```sh
 cargo test --release --test gibbs_dense dense_rates -- --ignored --nocapture
 cargo test --release --test gibbs_dense the_largest_admitted_dense_sweep_runs -- --ignored --nocapture
-cargo test --release --test gibbs_dense sparse_rates -- --ignored --nocapture
-cargo test --release --test gibbs_dense sparse_high_degree_chunk -- --ignored --nocapture
+cargo test --release --features measurements --test gibbs_dense sparse_rates -- --ignored --nocapture
+cargo test --release --features measurements --test gibbs_dense sparse_high_degree_chunk -- --ignored --nocapture
 ```
 
 `dense_rates` in `tests/gibbs_dense.rs` runs complete models with a planted ground state at each precision. Every run has 256 reads, the batch path's read cap (`MAX_READS`). The test checks that all 256 reads come back. It uses the production chunk plan and the default beta schedule, and it records the total GPU time, the chunk count, and the longest chunk. The "Rate" column divides `N * N * sweeps` by the total GPU time. The "Worst chunk rate" column divides the column walks of the largest chunk of the plan by the GPU time of the longest chunk.
@@ -99,9 +99,9 @@ The capacity model routes a Gibbs model to dense storage when the dense matrix t
 The pm1 digests come from the commands below, with `QUIP_PM1_SCALE=wide` and `QUIP_PM1_SCALE=float` for the weighted and Float32 jobs. Every digest equals its value before this change.
 
 ```sh
-cargo test --release --test pm1_rates -- --ignored --nocapture
-QUIP_PM1_SCALE=wide cargo test --release --test pm1_rates -- --ignored --nocapture
-QUIP_PM1_SCALE=float cargo test --release --test pm1_rates -- --ignored --nocapture
+cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
+QUIP_PM1_SCALE=wide cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
+QUIP_PM1_SCALE=float cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
 ```
 
 | Job set | Digest |

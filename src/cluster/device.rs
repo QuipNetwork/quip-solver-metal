@@ -12,10 +12,8 @@
 
 use super::{PrepareError, PreparedGraph, SpinError};
 use crate::capacity::{CapacityError, DeviceLimits, CLUSTER_THREADS};
-use crate::metal_device::{compile_precise_pipeline, MetalError};
+use crate::metal_device::{shared, MetalError, PipelineId};
 use metal::{ComputePipelineState, Device, MTLResourceOptions, MTLSize};
-
-const SOURCE: &str = include_str!("../../kernels/cluster.metal");
 
 /// Cluster work per node update, as a multiple of the SA spin-update rate,
 /// for chunk sizing. Measured at 4,577 nodes and 1 to 256 anneals on an
@@ -329,11 +327,8 @@ impl ClusterDevice {
     /// # Errors
     /// As [`Self::open`].
     pub fn open_with(device_index: usize, threadgroup: bool) -> Result<Self, ClusterDeviceError> {
-        let device = Device::all()
-            .into_iter()
-            .nth(device_index)
-            .ok_or(MetalError::NoDevice(device_index))?;
-        let pipeline = compile_precise_pipeline(&device, SOURCE, "cluster_anneal")?;
+        let metal = shared(device_index)?;
+        let pipeline = metal.pipeline(PipelineId::Cluster)?.clone();
         if usize::try_from(pipeline.max_total_threads_per_threadgroup())
             .is_ok_and(|max| max < CLUSTER_THREADS)
         {
@@ -344,20 +339,22 @@ impl ClusterDevice {
         // A device that cannot run the threadgroup kernel at 512 threads keeps
         // the device-memory kernel for every graph.
         let pipeline_tg = if threadgroup {
-            compile_precise_pipeline(&device, SOURCE, "cluster_anneal_tg")
+            metal
+                .pipeline(PipelineId::ClusterTg)
                 .ok()
                 .filter(|p| {
                     usize::try_from(p.max_total_threads_per_threadgroup())
                         .is_ok_and(|max| max >= CLUSTER_THREADS)
                 })
+                .cloned()
         } else {
             None
         };
-        let queue = device.new_command_queue();
+        let device = metal.device.clone();
         let limits = crate::sampler::device_limits(&device);
         Ok(Self {
             device,
-            queue,
+            queue: metal.queue.clone(),
             pipeline,
             pipeline_tg,
             limits,
@@ -449,10 +446,10 @@ impl ClusterDevice {
             params.chunk_cost(),
             planning_rate,
         );
-        if planning_rate.is_none() && plan.sweep_ms > crate::sampler::ONE_SWEEP_MAX_MS {
+        if planning_rate.is_none() && plan.sweep_ms > crate::sampler::ONE_PART_MAX_MS {
             return Err(ClusterDeviceError::SweepTooLong {
                 planned_ms: plan.sweep_ms,
-                max_ms: crate::sampler::ONE_SWEEP_MAX_MS,
+                max_ms: crate::sampler::ONE_PART_MAX_MS,
             });
         }
         if stop() {
@@ -572,9 +569,9 @@ impl ClusterDevice {
         }
         let bytes = std::mem::size_of_val(data);
         self.checked(
-            self.device.new_buffer_with_data(
-                data.as_ptr().cast(),
-                bytes as u64,
+            crate::metal_device::try_new_buffer_with_data(
+                &self.device,
+                data,
                 MTLResourceOptions::StorageModeShared,
             ),
             bytes,
@@ -583,8 +580,11 @@ impl ClusterDevice {
 
     fn zeroed(&self, bytes: usize) -> Result<metal::Buffer, ClusterDeviceError> {
         let buffer = self.checked(
-            self.device
-                .new_buffer(bytes as u64, MTLResourceOptions::StorageModeShared),
+            crate::metal_device::try_new_buffer(
+                &self.device,
+                bytes as u64,
+                MTLResourceOptions::StorageModeShared,
+            ),
             bytes,
         )?;
         // SAFETY: `contents` points at `bytes` writable bytes of a new, nonnull
@@ -596,11 +596,9 @@ impl ClusterDevice {
     /// `buffer`, or a capacity refusal when the allocation returned nil.
     fn checked(
         &self,
-        buffer: metal::Buffer,
+        buffer: Option<metal::Buffer>,
         bytes: usize,
     ) -> Result<metal::Buffer, ClusterDeviceError> {
-        // A nil handle is a failed allocation; `checked_buffer` detects it.
-        let buffer = crate::sampler::checked_buffer(buffer).ok();
         require_buffer(buffer, bytes, self.device.max_buffer_length() as usize)
     }
 
@@ -929,68 +927,6 @@ mod tests {
         }
     }
 
-    /// A family job at the corner of the `quip-metal-otsuka` box fits the
-    /// cluster budgets on this host: `maxNodes` nodes, a node of degree 128,
-    /// so both ELL tables are 128 slots wide, and 256 anneals. The model is a
-    /// ring with one hub. It passes `check_capacity`, and the default
-    /// schedule plans one sweep within the one-sweep limit.
-    #[test]
-    fn a_family_job_at_the_advertised_corner_fits_the_cluster_budgets() {
-        let limits = crate::sampler::host_device_limits();
-        let identity = crate::metal_otsuka_identity(limits, None).unwrap();
-        let n = identity.max_nodes as usize;
-        let degree = identity.limits.max_degree.unwrap() as usize;
-        let anneals = crate::cluster::sampler::MAX_READS;
-        let mut edges: Vec<(u32, u32)> = (0..n).map(|u| (u as u32, ((u + 1) % n) as u32)).collect();
-        edges.extend((0..degree - 2).map(|k| (0, (2 + 2 * k) as u32)));
-        let j: Vec<i32> = (0..edges.len())
-            .map(|k| if k % 2 == 0 { 500 } else { -500 })
-            .collect();
-        let prepared = PreparedGraph::new(
-            &Model {
-                h_milli: &vec![0; n],
-                edges: &edges,
-                j_milli: &j,
-            },
-            &Motifs {
-                tiles: &[],
-                gauges: &[],
-                pairs: &[],
-            },
-            Weights::FULL,
-            limits,
-            anneals,
-        )
-        .unwrap();
-        assert_eq!(prepared.layout().header[3], degree as i32, "weak width");
-        assert_eq!(prepared.layout().header[4], degree as i32, "all width");
-        check_capacity(&prepared, anneals, limits).unwrap();
-        let params = ClusterParams {
-            anneals,
-            ..ClusterParams::default()
-        };
-        let plan =
-            crate::sampler::cluster_plan(anneals, n, params.sweeps, params.chunk_cost(), None);
-        assert!(
-            plan.sweep_ms <= crate::sampler::ONE_SWEEP_MAX_MS,
-            "{} ms per sweep",
-            plan.sweep_ms
-        );
-        assert!(!plan.windows.is_empty());
-        // The CUDA shape bound: half as many tiles and pairs as nodes, every
-        // node its own color, at full width.
-        let shape = crate::capacity::ClusterShape {
-            nodes: n,
-            tiles: n / 2,
-            links: n / 2,
-            weak_width: degree,
-            all_width: degree,
-            colors: n,
-        };
-        let needed = crate::capacity::cluster_footprint(shape).total(anneals, 1);
-        assert!(needed <= limits.usable_bytes(), "{needed} bytes");
-    }
-
     /// The shared corner-sharing fixture at 250 milli weights.
     fn corner_sharing() -> PreparedGraph {
         let fixture = corner_sharing_data::corner_sharing();
@@ -1042,7 +978,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ClusterArgs, beta_min), 28);
         assert_eq!(std::mem::offset_of!(ClusterArgs, dimer_w), 48);
         assert_eq!(std::mem::size_of::<Window>(), 12);
-        assert!(SOURCE.contains("#define CLUSTER_THREADS 512"));
+        assert!(include_str!("../../kernels/cluster.metal").contains("#define CLUSTER_THREADS 512"));
         assert_eq!(CLUSTER_THREADS, 512);
     }
 

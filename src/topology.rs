@@ -30,10 +30,11 @@ pub(crate) fn pair_scan_count() -> usize {
     PAIR_SCAN_COUNT.get()
 }
 
-/// Whether `graph` can use an `N * N` dense coupling matrix: no self-loop,
-/// and no pair of nodes coupled twice, in either orientation. A dense matrix
-/// holds one coefficient per pair, so a repeat would lose a term that CSR
-/// keeps.
+/// Whether `graph` can use an `N * N` dense coupling matrix: every endpoint
+/// in range, and no pair of nodes coupled twice, in either orientation. A
+/// dense matrix holds one coefficient per pair, so a repeat would lose a term
+/// that CSR keeps. A self-loop is skipped: the sampler drops it before
+/// upload and adds its coupling to every energy.
 ///
 /// The scan allocates one bit per matrix cell. Callers run it only when
 /// dense storage is already the cheaper choice, so the bitset stays small
@@ -47,8 +48,11 @@ pub(crate) fn dense_candidate(graph: &IsingGraph) -> bool {
     };
     let mut seen = vec![0u8; cells.div_ceil(8)];
     for &(u, v) in graph.edges.iter() {
-        if u == v || u >= n || v >= n {
+        if u >= n || v >= n {
             return false;
+        }
+        if u == v {
+            continue;
         }
         let pair = u.min(v) * n + u.max(v);
         let (byte, bit) = (pair / 8, 1u8 << (pair % 8));
@@ -467,12 +471,16 @@ pub fn fill_h_j(topology: &SelfFeedingTopology, graph: &IsingGraph) -> (Vec<i8>,
     fill_h_j_inspecting_edges(topology, graph, |_, _| {})
 }
 
-/// [`fill_h_j`] for the wide kernels: integer milli units without quantization.
+/// [`fill_h_j`] for the wide kernels: integer units of `unit` milli without
+/// quantization.
 ///
-/// The caller has classified `graph` as wide, so every coefficient converts.
+/// The caller has classified `graph` as wide, so every coefficient converts,
+/// and `unit` divides every milli value
+/// (`representation::batch_wide_unit`).
 pub(crate) fn fill_h_j_wide(
     topology: &SelfFeedingTopology,
     graph: &IsingGraph,
+    unit: i32,
 ) -> (Vec<i32>, Vec<i32>) {
     use crate::representation::to_milli;
 
@@ -484,13 +492,17 @@ pub(crate) fn fill_h_j_wide(
         if u >= topology.n || v >= topology.n {
             continue;
         }
-        let val = graph.j.get(k).copied().and_then(to_milli).unwrap_or(0);
+        let val = graph.j.get(k).copied().and_then(to_milli).unwrap_or(0) / unit;
         j_csr[pos_ij as usize] = val;
         if u != v {
             j_csr[pos_ji as usize] = val;
         }
     }
-    let h = graph.h.iter().map(|&v| to_milli(v).unwrap_or(0)).collect();
+    let h = graph
+        .h
+        .iter()
+        .map(|&v| to_milli(v).unwrap_or(0) / unit)
+        .collect();
     (j_csr, h)
 }
 
@@ -791,11 +803,18 @@ mod tests {
             vec![(0, 1), (1, 2)],
         );
         let t = SelfFeedingTopology::build(&graph);
-        let (j, h) = fill_h_j_wide(&t, &graph);
+        let (j, h) = fill_h_j_wide(&t, &graph, 1);
         assert_eq!(h, vec![250, -1500, 0]);
         let mut nonzero: Vec<i32> = j.into_iter().filter(|&v| v != 0).collect();
         nonzero.sort_unstable();
         assert_eq!(nonzero, vec![-2000, -2000, 1, 1]);
+        // In units of 250 milli.
+        let graph = IsingGraph::new(vec![0.25, -1.5, 0.0], vec![0.5, -2.0], vec![(0, 1), (1, 2)]);
+        let (j, h) = fill_h_j_wide(&t, &graph, 250);
+        assert_eq!(h, vec![1, -6, 0]);
+        let mut nonzero: Vec<i32> = j.into_iter().filter(|&v| v != 0).collect();
+        nonzero.sort_unstable();
+        assert_eq!(nonzero, vec![-8, -8, 2, 2]);
     }
 
     #[test]

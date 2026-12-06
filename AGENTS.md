@@ -60,6 +60,43 @@ say which in the report.
   target hardness. Report the rate over time, not one number, and state how
   long the controller ran before the timed interval.
 
+## Replica independence is mandatory
+
+Every replica of the simulated annealing (SA) and multi-spin (MSA) kernels
+must draw its own random numbers.
+
+Replicas with a shared draw move together once their states match, and the
+reads of a job end in one state per word. A cold anneal still brings such replicas
+to the ground state, so ground-state tests do not find the defect.
+
+These tests run the kernel paths at a fixed beta and compare reads with the
+exact Boltzmann distribution. They also check that replicas in one state make
+different moves:
+
+- `dense_unit_lanes_draw_independently` and
+  `dense_and_sparse_unit_agree_in_distribution` in `tests/msa_dense.rs`, which
+  check each seed's reads and the pooled total.
+- `dense_reads_stay_distinct` in `tests/msa_spill.rs`.
+- `lane_energies_match_each_lanes_model` in `src/screen.rs`, for the lease
+  screen (`msa_screen`). One nonce fills every model slot of a word. The test
+  pools 8 seeds for the ground-state share and averages per-word dispersion
+  over 384 words so the 32-lane words must scatter as independent samples.
+
+SA gives each read its own xoshiro128++ stream, seeded by splitmix64 from
+the problem seed and the read index (`sa_read_rng` in `kernels/sa.metal`).
+The same stream gives one sit-out draw per sweep and the acceptance draws.
+The last sweep takes its sit-out draw but visits every node.
+`reads_follow_the_full_seed` in `src/sampler.rs` checks that the first and
+last reads of a problem differ across seeds.
+
+Do not delete, ignore, or loosen these tests. Add a fixed-beta case for each
+new kernel path before it merges.
+
+The unit MSA kernel keeps the multi-spin coding of the paper. Bit-sliced
+counts decide 32 replicas with bitwise operations, and each replica draws for
+itself through bit-sliced Bernoulli masks: see `metropolis_lanes` in
+`kernels/msa.metal`.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:970c3bf2 -->
 ## Beads Issue Tracker
 

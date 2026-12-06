@@ -13,13 +13,14 @@
 // nodes, and a barrier orders one colour class before the next.
 //
 // Matrix element per build, row-major, one row per node:
-// - QUIP_WIDE_I8: `int8_t` times the integer `coef_scale` (buffer 26).
+// - QUIP_WIDE_I8: `int8_t` in scale units (the milli value divided by the
+//   batch's common divisor s).
 // - QUIP_FLOAT: `float`.
-// - QUIP_WIDE: milli `int`.
+// - QUIP_WIDE: `int` in scale units.
 // - otherwise: `int8_t` whole units. A unit model runs here too, as the
 //   sparse Gibbs kernels hold it.
-// The diagonal is zero: the host routes a model with a self-loop or a
-// repeated coupler to CSR storage.
+// The diagonal is zero: the host drops self-loops before upload and routes
+// a model with a repeated coupler to CSR storage.
 //
 // The reads equal the sparse chromatic kernel's for the same seed, bit for
 // bit:
@@ -35,10 +36,10 @@
 //   with a model whose fields round differently in another order.
 // - The heat-bath step, the spin initialisation, and the carry-over of spins
 //   and streams between chunks are the sparse kernel's.
-// The spins stay in the threadgroup array: the host admits a dense Gibbs model
-// only when one sweep fits a command buffer, which bounds N well below the
-// 4,800 spins of that array (`GIBBS_MATRIX_COLUMNS_PER_SEC` in
-// src/sampler.rs). The host scores every read, so no energy is kept on the
+// The spins stay in the threadgroup array of 4,800 entries. The host refuses
+// a dense model past that count even when one colour class fits a command
+// buffer (`GIBBS_MAX_NODES` in src/sampler.rs). The host scores every read,
+// so no energy is kept on the
 // device. The host binds heat-bath (update mode 0) for every Gibbs dispatch,
 // so this kernel has no Metropolis arm.
 
@@ -52,16 +53,15 @@ inline field_t matrix_field(
     int n,
     threadgroup const int8_t* state,
     device const matrix_elem_t* row,
-    device const stored_t* h_vals,
-    int coef_scale
+    device const stored_t* h_vals
 ) {
-    field_t h_eff = field_t(COEF(h_vals[var], coef_scale));
+    field_t h_eff = field_t(COEF(h_vals[var]));
     int column = 0;
     for (; column + 8 <= n; column += 8) {
         coef_t coefficients[8];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            coefficients[k] = COEF(row[column + k], coef_scale);
+            coefficients[k] = COEF(row[column + k]);
         }
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -69,11 +69,19 @@ inline field_t matrix_field(
         }
     }
     for (; column < n; ++column) {
-        coef_t coupling = COEF(row[column], coef_scale);
+        coef_t coupling = COEF(row[column]);
         h_eff += field_t(coupling) * field_t(state[column]);
     }
     return h_eff;
 }
+
+// One slot: a kernel buffer index stops at 30, and 0..27 are already bound.
+// Slot 28 is the spill kernel's shared-spin count, which this kernel does not use.
+struct PartWindow {
+    int part_start;
+    int part_count;
+    int num_parts;
+};
 
 // The buffer slots of `block_gibbs_parallel`, with the matrix at buffer 2 and
 // the CSR slots left unread.
@@ -87,7 +95,7 @@ kernel void block_gibbs_matrix(
     constant int& N [[buffer(5)]],
     constant int& num_betas [[buffer(6)]],
     constant int& sweeps_per_beta [[buffer(7)]],
-    constant uint& base_seed [[buffer(8)]],
+    device const uint* seeds [[buffer(8)]],                 // [num_problems] RNG seed of each problem
 
     device const float* beta_schedule [[buffer(9)]],
 
@@ -112,22 +120,17 @@ kernel void block_gibbs_matrix(
     device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * group_size * 4]
 
 #ifdef QUIP_WIDE
-    device const int* wide_rows [[buffer(25)]],            // [num_betas * WIDE_ROW] heat-bath thresholds
-#endif
-#ifdef QUIP_WIDE_I8
-    constant int& coef_scale [[buffer(26)]],               // milli value of one stored unit
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] logit(u) table and (beta_fixed, cut) per problem and rung
 #endif
 
-    constant int& sweep_start [[buffer(27)]],
-    constant int& sweep_count [[buffer(28)]],
+    constant int& sweep_start [[buffer(26)]],
+    constant int& sweep_count [[buffer(27)]],
+    constant PartWindow& part [[buffer(28)]],              // colour-class window of this dispatch
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
     uint3 thread_pos_in_group [[thread_position_in_threadgroup]],
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
-#ifndef QUIP_WIDE_I8
-    const int coef_scale = 1;
-#endif
     uint sample_id = threadgroup_pos.x;
     uint thread_in_group = thread_pos_in_group.x;
     uint group_size = threads_per_group.x;
@@ -136,6 +139,11 @@ kernel void block_gibbs_matrix(
         return;
     }
     uint problem_id = sample_id / num_reads;
+    // This problem's own seed: a job's reads do not depend on its neighbours.
+    uint base_seed = seeds[problem_id];
+    // This problem's ladder: its rung r is entry problem_id * num_betas + r
+    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    ulong ladder = ulong(problem_id) * ulong(num_betas);
 
     // The matrix of one problem can pass 2^32 elements across a batch, so
     // its base is computed once in 64 bits; rows inside it index in 32.
@@ -148,12 +156,16 @@ kernel void block_gibbs_matrix(
     // Unpacked spins, one byte each. N stays below 4,800 (see above).
     threadgroup int8_t shared_state[4800];
 
+    int part_start = part.part_start;
+    int part_count = part.part_count;
+    int num_parts = part.num_parts;
     int sweep_end = min(sweep_start + sweep_count, sweeps_per_beta);
 
     RngState rng_state;
-    if (beta_start == 0 && sweep_start == 0) {
+    if (beta_start == 0 && sweep_start == 0 && part_start == 0) {
         rng_state = seed_rng(
-            (base_seed ? base_seed : 1u) ^ (sample_id * 2654435761u) ^ (thread_in_group * 2246822519u)
+            (base_seed ? base_seed : 1u) ^ ((sample_id - problem_id * uint(num_reads)) * 2654435761u)
+            ^ (thread_in_group * 2246822519u)
         );
         for (uint var = thread_in_group; var < n; var += group_size) {
             uint rand_val = xoshiro128starstar(rng_state);
@@ -178,13 +190,16 @@ kernel void block_gibbs_matrix(
     int chunk_end = min(beta_start + beta_count, num_betas);
     for (int beta_idx = beta_start; beta_idx < chunk_end; beta_idx++) {
 #ifdef QUIP_WIDE
-        device const int* rung = &wide_rows[beta_idx * WIDE_ROW];
+        ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
+        long beta_fixed = wide_accept[rung_off];
+        int cut = int(wide_accept[rung_off + 1ul]);
 #else
-        float beta = beta_schedule[beta_idx];
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
 #endif
 
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
-            for (int color = 0; color < num_colors; color++) {
+            int color_end = min(part_start + part_count, num_colors);
+            for (int color = part_start; color < color_end; color++) {
                 int block_start = color_block_starts[color];
                 int block_count = color_block_counts[color];
 
@@ -192,11 +207,11 @@ kernel void block_gibbs_matrix(
                     int var = color_node_indices[block_start + i];
                     field_t h_eff = matrix_field(
                         var, n, shared_state,
-                        my_matrix + uint(var) * uint(n), my_h_vals, coef_scale);
+                        my_matrix + uint(var) * uint(n), my_h_vals);
 
                     int8_t new_spin;
 #ifdef QUIP_WIDE
-                    new_spin = gibbs_sample_wide(h_eff, rung, rng_state);
+                    new_spin = gibbs_sample_wide(h_eff, beta_fixed, cut, wide_accept, rng_state);
 #else
 #ifdef QUIP_FLOAT
                     float prob_plus = 1.0f / (1.0f + exp((2.0f * h_eff) * beta));
@@ -229,6 +244,12 @@ kernel void block_gibbs_matrix(
         dst_state[var] = shared_state[var];
     }
 
+    // Final samples come only from the last part of the last sweep.
+    bool last = chunk_end >= num_betas && sweep_end >= sweeps_per_beta
+        && part_start + part_count >= num_parts;
+    if (!last) {
+        return;
+    }
     // Each thread packs whole bytes of the output: bit i of a byte is spin i,
     // set for -1.
     device int8_t* output = &final_samples[ulong(sample_id) * ulong(packed_size)];

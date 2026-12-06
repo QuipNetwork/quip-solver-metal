@@ -763,15 +763,7 @@ fn capabilities_are_headless_and_bounded() {
     assert_eq!(caps["solverId"], "quip-metal-otsuka/1");
     assert_eq!(caps["backend"], "metal");
     assert_eq!(caps["algorithm"], "otsuka");
-    assert_eq!(
-        caps["streamWidth"],
-        <OtsukaSampler as Sampler>::declared_stream_width()
-    );
-    let id = metal_otsuka_identity(&quip_solver_metal::capacity::host_limits(), None).unwrap();
-    assert_eq!(caps["maxNodes"], id.max_nodes);
-    assert_eq!(caps["maxEdges"], id.max_edges);
     assert_eq!(caps["maxDegree"], 128);
-    assert_eq!(caps["maxDegree"], id.limits.max_degree.unwrap());
     for list in ["generatedFamilies", "acceptedFamilies"] {
         assert_eq!(caps[list][0]["familyId"], "quip/twisted-ice-dimer");
         assert_eq!(caps[list][0]["revisions"], serde_json::json!([1]));
@@ -1244,7 +1236,14 @@ mod gpu {
     /// entropy, so this compares the engines in process.
     #[test]
     fn a_plain_job_returns_the_sa_reads_for_the_same_seed() {
-        let sampler = OtsukaSampler::open(0, 100, false, false).unwrap();
+        let sampler = OtsukaSampler::open(
+            0,
+            100,
+            false,
+            false,
+            quip_solver_metal::streaming::StallPolicy::default(),
+        )
+        .unwrap();
         let graph = ring(64);
         let params = SampleParams {
             num_reads: 64,

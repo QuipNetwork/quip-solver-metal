@@ -3,7 +3,7 @@ use quip_solver_ane::{worker_main, AneSampler, ANE_MSA_IDENTITY};
 use quip_solver_core::{run, CommonArgs, OpenError};
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 2"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,

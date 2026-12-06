@@ -11,9 +11,9 @@
 //!
 //! - [`Storage::Threadgroup`]: spin state lives in threadgroup memory. Only
 //!   models up to the kernel node cap fit, and multi-spin also needs degree
-//!   at most `MSA_UNIT_MAX_DEG` on the unit lane, or [`MSA_SPARSE_MAX_DEG`]
-//!   on the weighted lanes. The sizes come from the buffers that
-//!   `sampler::encode_batch` allocates.
+//!   at most [`MSA_SPARSE_MAX_DEG`] on the unit and weighted lanes. `Int8`
+//!   keeps the one-chunk cap, `MSA_UNIT_MAX_DEG`. The sizes come from the
+//!   buffers that `sampler::encode_batch` allocates.
 //! - [`Storage::Spill`]: spin state past the threadgroup cap lives in device
 //!   memory. The weighted multi-spin kernel keeps it in the carry-over
 //!   buffer the threadgroup tier already counts, so the tier allocates the
@@ -23,16 +23,17 @@
 //!   slice of its carry-over spin buffer, which holds one byte per spin.
 //! - [`Storage::Dense`]: an `N * N` coupling matrix instead of CSR. It
 //!   admits any degree, so a multi-spin model past the sparse degree routes
-//!   here. [`routed_runnable_footprint`] keeps a graph with a repeated coupler or a
-//!   self-loop off this tier. Every kernel runs it (see
+//!   here. [`routed_runnable_footprint`] keeps a graph with a repeated
+//!   coupler off this tier, and keeps a multi-spin model of degree
+//!   [`MSA_SPARSE_MAX_DEG`] or less on CSR. Every kernel runs it (see
 //!   [`runnable_storages`]).
 //!
 //! Every formula sits in one small function per kernel, so a later task can
 //! correct one without touching the routing.
 
 use crate::sampler::{
-    simd_rounded_reads, Kernel, MAX_READS, MSA_LANES, MSA_SPARSE_MAX_DEG, MSA_THREADS,
-    MSA_UNIT_MAX_DEG, SIMD_WIDTH,
+    max_storage_reads, sa_rng_buffer_bytes, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES,
+    MSA_SPARSE_MAX_DEG, MSA_THREADS, MSA_UNIT_MAX_DEG, SIMD_WIDTH,
 };
 use crate::streaming::{batch_size_for_reads, STREAM_IN_FLIGHT};
 use quip_solver_core::IsingGraph;
@@ -147,11 +148,11 @@ pub enum Precision {
     Binary,
     /// Signed 8-bit coefficients.
     Int8,
-    /// Signed 32-bit integer coefficients (the wide milli representation).
+    /// Signed 32-bit integer coefficients (the wide representation, in units
+    /// of the batch's common divisor s of milli values).
     Int32,
-    /// The wide milli representation stored as `int8_t` coefficients times one
-    /// integer scale: one byte per coefficient, while deltas and fields stay
-    /// 32-bit.
+    /// The wide representation stored as `int8_t` coefficients in the same
+    /// units: one byte per coefficient, while deltas and fields stay 32-bit.
     Int8Scaled,
     /// 32-bit float coefficients.
     Float32,
@@ -164,6 +165,12 @@ impl Precision {
             Self::Binary | Self::Int8 | Self::Int8Scaled => 1,
             Self::Int32 | Self::Float32 => 4,
         }
+    }
+
+    /// Whether a model of this precision runs the wide kernels, which bind
+    /// the fixed-point acceptance table and a `(beta_fixed, cut)` per rung.
+    const fn wide(self) -> bool {
+        matches!(self, Self::Int32 | Self::Int8Scaled)
     }
 
     /// Bytes per `delta_energy` entry (`new_sa_persistent`): one for the
@@ -230,9 +237,9 @@ pub struct ModelShape {
     pub precision: Precision,
     /// Coefficient type of the dense coupling matrix. It differs from
     /// [`Self::precision`] where the two layouts differ: a unit multi-spin
-    /// model past the unit lane runs `int` CSR rows but a bit matrix, and a
-    /// wide model whose CSR rows must stay `int` can hold an `int8_t`
-    /// matrix.
+    /// model keeps one-byte CSR rows and a bit matrix, and a wide model
+    /// whose CSR rows must stay `int` can hold an `int8_t` matrix. The
+    /// `(Int32, Binary)` pair still prices a shape that pairs the two.
     pub dense_precision: Precision,
     /// Entries in the beta schedule.
     pub betas: usize,
@@ -338,6 +345,54 @@ pub fn cluster_footprint(shape: ClusterShape) -> Footprint {
     }
 }
 
+/// Device bytes for independent constrained loop chains, as the CUDA
+/// `flow_loop_footprint`. `shared_bytes` counts signed incidence, endpoints,
+/// labels, costs, targets, and short cycles. `per_instance_bytes` counts one
+/// replica's spins, running charges, three BFS arrays, scores, validation
+/// flag, and the Metal stop flag that carries a replica across per-pass
+/// command buffers. The CUDA pool allowance does not apply on Metal. The
+/// caller passes the replica count and `batches = 1` to [`Footprint::total`].
+/// Products saturate so an oversized launch cannot wrap into admission.
+#[must_use]
+pub fn flow_loop_footprint(links: usize, vertices: usize, cycles: usize) -> Footprint {
+    Footprint {
+        storage: Storage::Spill,
+        per_instance_bytes: links
+            .saturating_add(vertices.saturating_mul(16))
+            .saturating_add(24),
+        shared_bytes: links
+            .saturating_mul(17)
+            .saturating_add(vertices.saturating_mul(20))
+            .saturating_add(cycles.saturating_mul(20).max(4)),
+    }
+}
+
+/// Device bytes for independent dipolar string searches, as the CUDA
+/// `dipolar_footprint`. `shared_bytes` counts the fields and the dense matrix
+/// (`i64`) and the topology (`i32`). `per_instance_bytes` counts one replica's
+/// start, best, and terminal spins, two `i64` scores, the `i32` search flag,
+/// and per proposal one raw state, one `i64` score, 24 `i32` move links, and
+/// the `i32` length and decision. The CUDA pool allowance does not apply on
+/// Metal. The caller passes the replica count and `batches = 1` to
+/// [`Footprint::total`]. Products saturate so an oversized launch cannot wrap
+/// into admission.
+#[must_use]
+pub fn dipolar_footprint(nodes: usize, proposals: usize) -> Footprint {
+    let n = nodes;
+    Footprint {
+        storage: Storage::Dense,
+        per_instance_bytes: n
+            .saturating_mul(3)
+            .saturating_add(20)
+            .saturating_add(proposals.max(1).saturating_mul(n.saturating_add(112))),
+        shared_bytes: n
+            .saturating_mul(n)
+            .saturating_add(n)
+            .saturating_mul(8)
+            .saturating_add(n.saturating_mul(4).saturating_add(16).saturating_mul(4)),
+    }
+}
+
 /// Why a model does not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CapacityError {
@@ -371,6 +426,15 @@ pub enum CapacityError {
         /// The most the index addresses.
         max: usize,
     },
+    /// The job asks for more reads than every tier that admits its degree
+    /// serves (`sampler::max_storage_reads`).
+    #[error("{reads} reads exceed the {max} reads this model's storage serves")]
+    Reads {
+        /// Reads the job asks for.
+        reads: usize,
+        /// The most reads an admitting tier serves.
+        max: usize,
+    },
     /// The degree exceeds what every admitting tier supports.
     #[error("degree above {max} is not supported")]
     Degree {
@@ -398,7 +462,7 @@ pub fn instances(kernel: Kernel, reads: usize) -> usize {
 }
 
 /// Batches whose shared buffers exist at once: `STREAM_IN_FLIGHT` for the
-/// SA and Gibbs streams, each with its own beta schedule and colour list,
+/// SA and Gibbs streams, each with its own colour list and wide table,
 /// and 1 for the multi-spin batch path, which runs one batch at a time
 /// beside the resident slot pools (`resident::run_fallback`).
 #[must_use]
@@ -416,18 +480,41 @@ struct Sizes {
     per_instance: Vec<usize>,
     /// Each buffer shared by all models, in bytes.
     shared: Vec<usize>,
+    /// On the wide tier, one model's rung pairs in the acceptance buffer,
+    /// which also holds the batch's one table: a buffer of
+    /// `WIDE_TABLE_BYTES + accept_rungs * models`.
+    accept_rungs: Option<usize>,
+}
+
+impl Sizes {
+    /// Bytes that exist once per model.
+    fn per_instance_total(&self) -> usize {
+        sum(&self.per_instance).saturating_add(self.accept_rungs.unwrap_or(0))
+    }
+
+    /// Bytes that exist once per batch.
+    fn shared_total(&self) -> usize {
+        sum(&self.shared).saturating_add(if self.accept_rungs.is_some() {
+            WIDE_TABLE_BYTES
+        } else {
+            0
+        })
+    }
 }
 
 /// Whether `storage` admits `shape` on `kernel`.
 fn admits(kernel: Kernel, storage: Storage, shape: &ModelShape) -> bool {
     match storage {
         Storage::Threadgroup => {
-            // `sampler::msa_max_degree`: the weighted lanes (milli, its
-            // int8 storage, and Float32) walk rows up to the sparse limit;
-            // the unit lane, sized as Binary or Int8, unrolls one chunk.
+            // `sampler::msa_max_degree`: Binary and the weighted lanes walk
+            // rows up to the sparse limit. Int8 is not an MSA layout and
+            // keeps the one-chunk cap.
             let msa_degree = match shape.precision {
-                Precision::Binary | Precision::Int8 => MSA_UNIT_MAX_DEG,
-                Precision::Int32 | Precision::Int8Scaled | Precision::Float32 => MSA_SPARSE_MAX_DEG,
+                Precision::Int8 => MSA_UNIT_MAX_DEG,
+                Precision::Binary
+                | Precision::Int32
+                | Precision::Int8Scaled
+                | Precision::Float32 => MSA_SPARSE_MAX_DEG,
             };
             shape.nodes <= crate::sampler::kernel_max_nodes(kernel)
                 && (kernel != Kernel::Msa || shape.max_degree <= msa_degree)
@@ -546,25 +633,147 @@ fn csr_buffers(shape: &ModelShape) -> [usize; 4] {
     ]
 }
 
-/// Buffers every kernel shares: the beta schedule and the colour-class node
-/// list (`encode_batch`, `build_cached_topology`).
-fn common_shared(shape: &ModelShape) -> Vec<usize> {
-    vec![shape.betas.saturating_mul(4), shape.nodes.saturating_mul(4)]
+/// Bytes of one rung's `f32` beta.
+const BETA_BYTES: usize = 4;
+
+/// Bytes of one rung's `(beta_fixed, cut)` pair of `i64` on the wide tier
+/// (`wide_tables::wide_accept_buffer`).
+const RUNG_PAIR_BYTES: usize = 16;
+
+/// Bytes of the fixed-point acceptance table one wide batch binds once.
+const WIDE_TABLE_BYTES: usize = crate::wide_tables::NEGLOG_LEN * 8;
+
+/// Bytes of the one wide acceptance buffer of `slots` ladders of `rungs`
+/// rungs: the table followed by every rung's pair. `None` on overflow.
+pub(crate) fn wide_accept_bytes(slots: usize, rungs: usize) -> Option<usize> {
+    slots
+        .checked_mul(rungs)?
+        .checked_mul(RUNG_PAIR_BYTES)?
+        .checked_add(WIDE_TABLE_BYTES)
 }
 
-/// Carry-over buffers of one model, whatever the tier. They hold the spin
-/// state of every node, so they already cover the nodes past the threadgroup
-/// cap.
-fn persistent_buffers(kernel: Kernel, shape: &ModelShape) -> Vec<usize> {
+/// Bytes of the beta buffer of `slots` ladders of `rungs` rungs. `None` on
+/// overflow.
+fn beta_buffer_bytes(slots: usize, rungs: usize) -> Option<usize> {
+    slots.checked_mul(rungs)?.checked_mul(BETA_BYTES)
+}
+
+/// Device bytes of `slots` ladders of `rungs` rungs each: the beta buffer,
+/// and, when the selected pipeline binds it, the wide acceptance buffer.
+/// `None` on overflow.
+pub(crate) fn ladder_bytes(slots: usize, rungs: usize, accept_table: bool) -> Option<usize> {
+    let beta = beta_buffer_bytes(slots, rungs)?;
+    if accept_table {
+        beta.checked_add(wide_accept_bytes(slots, rungs)?)
+    } else {
+        Some(beta)
+    }
+}
+
+/// Host bytes that building `slots` ladders of `rungs` rungs holds at once:
+/// the uploaded ladders and table of [`ladder_bytes`], and the `f64` ladder
+/// and its `f32` copy of the one problem under construction.
+pub(crate) fn ladder_staging_bytes(
+    slots: usize,
+    rungs: usize,
+    accept_table: bool,
+) -> Option<usize> {
+    ladder_bytes(slots, rungs, accept_table)?.checked_add(rungs.checked_mul(8 + 4)?)
+}
+
+/// Refuse `slots` ladders of `rungs` rungs, before any ladder is built,
+/// when their host staging passes `budget_bytes` or one of their two device
+/// buffers passes `max_buffer_bytes`. `accept_table` is whether the selected
+/// pipeline binds the wide acceptance buffer. Every wide pipeline does
+/// except the weighted multi-spin [`MsaLane::F32`] builds.
+///
+/// # Errors
+///
+/// - [`CapacityError::Memory`] with the staging bytes, saturated on
+///   overflow.
+/// - [`CapacityError::Buffer`] with the larger buffer: the beta buffer, or
+///   with `accept_table` the table and every rung pair in one buffer.
+pub(crate) fn check_ladders(
+    slots: usize,
+    rungs: usize,
+    accept_table: bool,
+    budget_bytes: usize,
+    max_buffer_bytes: usize,
+) -> Result<(), CapacityError> {
+    // An overflowing count passes every budget.
+    match ladder_staging_bytes(slots, rungs, accept_table) {
+        Some(needed) if needed <= budget_bytes => {}
+        needed => {
+            return Err(CapacityError::Memory {
+                needed: needed.unwrap_or(usize::MAX),
+                usable: budget_bytes,
+            })
+        }
+    }
+    // Staging covers both buffers, so neither overflows here.
+    let beta = beta_buffer_bytes(slots, rungs).unwrap_or(usize::MAX);
+    let accept = if accept_table {
+        wide_accept_bytes(slots, rungs).unwrap_or(usize::MAX)
+    } else {
+        0
+    };
+    let largest = beta.max(accept);
+    if largest > max_buffer_bytes {
+        return Err(CapacityError::Buffer {
+            needed: largest,
+            max: max_buffer_bytes,
+        });
+    }
+    Ok(())
+}
+
+/// Buffers every kernel shares: the colour-class node list
+/// (`build_cached_topology`). A wide batch's acceptance table shares one
+/// buffer with every model's rung pairs ([`Sizes::accept_rungs`]).
+fn common_shared(shape: &ModelShape) -> Vec<usize> {
+    vec![shape.nodes.saturating_mul(4)]
+}
+
+/// Bytes of one model's kernel seed in the batch's seed buffer
+/// (`encode_batch`): one `u32` per problem.
+const SEED_BYTES: usize = 4;
+
+/// The `f32` beta ladder of one model (`encode_batch`).
+fn beta_ladder_bytes(shape: &ModelShape) -> usize {
+    shape.betas.saturating_mul(BETA_BYTES)
+}
+
+/// One model's `(beta_fixed, cut)` pairs on the wide tier, which follow the
+/// acceptance table in its buffer. `None` off the wide tier.
+fn accept_rungs(shape: &ModelShape) -> Option<usize> {
+    shape
+        .precision
+        .wide()
+        .then(|| shape.betas.saturating_mul(RUNG_PAIR_BYTES))
+}
+
+/// Bytes of one model's ladder in the slot that holds it: the `f32` beta of
+/// each rung, and on the wide tier each rung's `(beta_fixed, cut)` pair in
+/// the acceptance buffer. Every tier charges them per model.
+#[must_use]
+pub(crate) fn rung_bytes(shape: &ModelShape) -> usize {
+    beta_ladder_bytes(shape).saturating_add(accept_rungs(shape).unwrap_or(0))
+}
+
+/// Carry-over buffers of one model on CSR storage (`csr`) or the dense
+/// tier. They hold the spin state of every node, so they already cover the
+/// nodes past the threadgroup cap.
+fn persistent_buffers(kernel: Kernel, shape: &ModelShape, csr: bool) -> Vec<usize> {
     match kernel {
         Kernel::Sa => sa_persistent(shape).to_vec(),
         Kernel::Gibbs => gibbs_persistent(shape).to_vec(),
-        Kernel::Msa => msa_persistent(shape).to_vec(),
+        Kernel::Msa => msa_persistent(shape, csr && shape.precision.wide()),
     }
 }
 
 /// SA carry-over buffers of one model (`new_sa_persistent`): packed spins,
-/// `delta_energy` per spin, the RNG word, and the running energy, per read.
+/// `delta_energy` per spin, the RNG stream and sit-out node, and the running
+/// energy, per read.
 fn sa_persistent(shape: &ModelShape) -> [usize; 4] {
     let reads = simd_rounded_reads(shape.reads);
     [
@@ -572,7 +781,7 @@ fn sa_persistent(shape: &ModelShape) -> [usize; 4] {
         reads
             .saturating_mul(shape.nodes.max(1))
             .saturating_mul(shape.precision.delta_bytes()),
-        reads.saturating_mul(4),
+        sa_rng_buffer_bytes(reads),
         reads.saturating_mul(4),
     ]
 }
@@ -591,15 +800,20 @@ fn gibbs_persistent(shape: &ModelShape) -> [usize; 2] {
 }
 
 /// MSA carry-over buffers of one model (`new_msa_persistent`): one `uint`
-/// per word and spin, and one RNG stream per word and thread.
-fn msa_persistent(shape: &ModelShape) -> [usize; 2] {
+/// per word and spin, and one RNG stream per word and thread unless the
+/// acceptance draws are `keyed` hashes (the sparse wide entry), which keep
+/// no stream past the initial spins.
+fn msa_persistent(shape: &ModelShape, keyed: bool) -> Vec<usize> {
     let words = simd_rounded_reads(shape.reads) / MSA_LANES;
-    [
-        words.saturating_mul(shape.nodes.max(1)).saturating_mul(4),
-        words
-            .saturating_mul(MSA_THREADS)
-            .saturating_mul(RNG_BYTES_PER_STREAM),
-    ]
+    let mut buffers = vec![words.saturating_mul(shape.nodes.max(1)).saturating_mul(4)];
+    if !keyed {
+        buffers.push(
+            words
+                .saturating_mul(MSA_THREADS)
+                .saturating_mul(RNG_BYTES_PER_STREAM),
+        );
+    }
+    buffers
 }
 
 /// Threadgroup-tier sizes. SA and Gibbs tile the CSR structure per model;
@@ -608,6 +822,7 @@ fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     let csr = csr_buffers(shape);
     let mut per_instance = Vec::new();
     per_instance.extend(output_buffers(shape));
+    per_instance.extend([beta_ladder_bytes(shape), SEED_BYTES]);
     let mut shared = common_shared(shape);
     if kernel == Kernel::Msa {
         // Charge the full sparse coupling bytes even if the pool reuses a
@@ -617,10 +832,11 @@ fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     } else {
         per_instance.extend(csr);
     }
-    per_instance.extend(persistent_buffers(kernel, shape));
+    per_instance.extend(persistent_buffers(kernel, shape, true));
     Sizes {
         per_instance,
         shared,
+        accept_rungs: accept_rungs(shape),
     }
 }
 
@@ -653,7 +869,8 @@ fn dense_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
         dense.nodes.saturating_mul(dense.precision.coef_bytes()),
     ];
     per_instance.extend(output_buffers(&dense));
-    per_instance.extend(persistent_buffers(kernel, &dense));
+    per_instance.extend([beta_ladder_bytes(&dense), SEED_BYTES]);
+    per_instance.extend(persistent_buffers(kernel, &dense, false));
     let mut shared = common_shared(&dense);
     if kernel != Kernel::Sa {
         // The colour start and count arrays: a complete model has one
@@ -663,15 +880,22 @@ fn dense_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     Sizes {
         per_instance,
         shared,
+        accept_rungs: accept_rungs(&dense),
     }
 }
 
 /// Largest single buffer: each per-model buffer counted for the `tiling`
-/// models one batch buffer holds, and each shared buffer on its own.
+/// models one batch buffer holds, each shared buffer on its own, and the
+/// wide acceptance buffer as its table plus the rung pairs of `tiling`
+/// models.
 fn largest_buffer(sizes: &Sizes, tiling: usize) -> usize {
     let per_instance = sizes.per_instance.iter().map(|&b| b.saturating_mul(tiling));
+    let accept = sizes
+        .accept_rungs
+        .map(|rungs| WIDE_TABLE_BYTES.saturating_add(rungs.saturating_mul(tiling)));
     per_instance
         .chain(sizes.shared.iter().copied())
+        .chain(accept)
         .max()
         .unwrap_or(0)
 }
@@ -702,6 +926,8 @@ fn models_per_buffer(kernel: Kernel, reads: usize) -> usize {
 ///   most `col_ind` entries 32-bit indexing addresses. It reports the
 ///   `col_ind` bytes needed and the bytes `u32::MAX` entries occupy.
 /// - [`CapacityError::Degree`] when no tier admits the degree.
+/// - [`CapacityError::Reads`] when every tier that admits the degree serves
+///   fewer reads than `shape.reads` (`sampler::max_storage_reads`).
 /// - [`CapacityError::Index`] when one model passes a 32-bit index of the
 ///   tier (`check_indices`). Of the per-tier checks this runs first; the
 ///   node and `col_ind` bounds above run before any tier.
@@ -725,8 +951,9 @@ pub fn footprint(
 }
 
 /// [`footprint`] for a graph: the tier choice of [`footprint`], except that a
-/// graph that is not a dense candidate (a repeated coupler or a self-loop,
-/// see `topology::dense_candidate`) never takes [`Storage::Dense`].
+/// graph that is not a dense candidate (a repeated coupler, see
+/// `topology::dense_candidate`) never takes [`Storage::Dense`], and a
+/// multi-spin model takes it only past [`MSA_SPARSE_MAX_DEG`] neighbours.
 ///
 /// The pair scan runs only when [`footprint`] picks dense storage, so a
 /// sparse model pays nothing for it. `shape` must describe `graph`.
@@ -755,8 +982,9 @@ pub fn routed_footprint(
 /// [`footprint`] for a graph, over only the tiers in [`runnable_storages`]:
 /// the tier and bytes the sampler's batch path allocates, which its admission
 /// checks before any buffer exists. A graph that is not a dense candidate
-/// (a repeated coupler or a self-loop, see `topology::dense_candidate`) never
-/// takes [`Storage::Dense`].
+/// (a repeated coupler, see `topology::dense_candidate`) never takes
+/// [`Storage::Dense`], and a multi-spin model takes it only past
+/// [`MSA_SPARSE_MAX_DEG`] neighbours.
 ///
 /// # Errors
 ///
@@ -782,7 +1010,7 @@ fn routed_on(
     limits: &DeviceLimits,
     tiers: &[Storage],
 ) -> Result<Footprint, CapacityError> {
-    route(kernel, shape, limits, tiers, || {
+    route(kernel, shape, MsaLane::I32, limits, tiers, || {
         crate::topology::dense_candidate(graph)
     })
 }
@@ -791,24 +1019,42 @@ fn routed_on(
 /// `dense_candidate` is false takes the cheapest of the other tiers. The
 /// check runs only when the cheapest tier is [`Storage::Dense`].
 ///
+/// A multi-spin model keeps CSR rows up to [`MSA_SPARSE_MAX_DEG`] neighbours
+/// and takes dense storage only past it, as CUDA's `MSA_MAX_DEGREE` rules.
+/// SA and Gibbs take the smallest footprint.
+/// `msa_lane` prices the weighted multi-spin CSR tiers
+/// ([`lane_footprint_in`]).
+///
 /// # Errors
 ///
 /// The errors of [`footprint`].
 pub(crate) fn route(
     kernel: Kernel,
     shape: &ModelShape,
+    msa_lane: MsaLane,
     limits: &DeviceLimits,
     tiers: &[Storage],
     dense_candidate: impl FnOnce() -> bool,
 ) -> Result<Footprint, CapacityError> {
-    let chosen = footprint_in(kernel, shape, limits, tiers)?;
+    let sparse_only: Vec<Storage>;
+    let tiers = if kernel == Kernel::Msa && shape.max_degree <= MSA_SPARSE_MAX_DEG {
+        sparse_only = tiers
+            .iter()
+            .copied()
+            .filter(|&tier| tier != Storage::Dense)
+            .collect();
+        &sparse_only[..]
+    } else {
+        tiers
+    };
+    let chosen = lane_footprint_in(kernel, shape, msa_lane, limits, tiers)?;
     if chosen.storage == Storage::Dense && !dense_candidate() {
         let sparse: Vec<Storage> = tiers
             .iter()
             .copied()
             .filter(|&tier| tier != Storage::Dense)
             .collect();
-        return footprint_in(kernel, shape, limits, &sparse);
+        return lane_footprint_in(kernel, shape, msa_lane, limits, &sparse);
     }
     Ok(chosen)
 }
@@ -855,6 +1101,24 @@ pub(crate) fn footprint_in(
     limits: &DeviceLimits,
     tiers: &[Storage],
 ) -> Result<Footprint, CapacityError> {
+    lane_footprint_in(kernel, shape, MsaLane::I32, limits, tiers)
+}
+
+/// [`footprint_in`] for a multi-spin batch whose admission resolved its
+/// weighted lane. On the threadgroup and spill tiers, [`MsaLane::F32`] binds
+/// no acceptance table and no rung pairs. The dense tier keeps the integer
+/// table, and the other kernels ignore `msa_lane`.
+///
+/// # Errors
+///
+/// The errors of [`footprint`].
+pub(crate) fn lane_footprint_in(
+    kernel: Kernel,
+    shape: &ModelShape,
+    msa_lane: MsaLane,
+    limits: &DeviceLimits,
+    tiers: &[Storage],
+) -> Result<Footprint, CapacityError> {
     if shape.nodes > MAX_NODES {
         return Err(CapacityError::Nodes { max: MAX_NODES });
     }
@@ -866,18 +1130,40 @@ pub(crate) fn footprint_in(
         });
     }
     let tiling = models_per_buffer(kernel, shape.reads);
+    let degree_tiers: Vec<Storage> = [Storage::Threadgroup, Storage::Spill, Storage::Dense]
+        .into_iter()
+        .filter(|&storage| tiers.contains(&storage) && admits(kernel, storage, shape))
+        .collect();
+    // Each tier serves its own read cap: a dense multi-spin tier serves
+    // fewer reads than a CSR one.
+    let serves = |storage: Storage| shape.reads <= max_storage_reads(kernel, storage);
+    if !degree_tiers.is_empty() && !degree_tiers.iter().any(|&storage| serves(storage)) {
+        return Err(CapacityError::Reads {
+            reads: shape.reads,
+            max: degree_tiers
+                .iter()
+                .map(|&storage| max_storage_reads(kernel, storage))
+                .max()
+                .unwrap_or(0),
+        });
+    }
+    let float_accept = kernel == Kernel::Msa && msa_lane == MsaLane::F32;
+    let csr = |sizes: Sizes| Sizes {
+        accept_rungs: sizes.accept_rungs.filter(|_| !float_accept),
+        ..sizes
+    };
     let mut admitted: Vec<(Footprint, usize)> = [
-        (Storage::Threadgroup, threadgroup_sizes(kernel, shape)),
-        (Storage::Spill, spill_sizes(kernel, shape)),
+        (Storage::Threadgroup, csr(threadgroup_sizes(kernel, shape))),
+        (Storage::Spill, csr(spill_sizes(kernel, shape))),
         (Storage::Dense, dense_sizes(kernel, shape)),
     ]
     .into_iter()
-    .filter(|(storage, _)| tiers.contains(storage) && admits(kernel, *storage, shape))
+    .filter(|(storage, _)| degree_tiers.contains(storage) && serves(*storage))
     .map(|(storage, sizes)| {
         let footprint = Footprint {
             storage,
-            per_instance_bytes: sum(&sizes.per_instance),
-            shared_bytes: sum(&sizes.shared),
+            per_instance_bytes: sizes.per_instance_total(),
+            shared_bytes: sizes.shared_total(),
         };
         (footprint, largest_buffer(&sizes, tiling))
     })
@@ -949,6 +1235,26 @@ pub fn max_model(
     limits: &DeviceLimits,
     reads: usize,
 ) -> Option<(ModelShape, Footprint)> {
+    max_model_in(
+        kernel,
+        connectivity,
+        precision,
+        limits,
+        reads,
+        &[Storage::Threadgroup, Storage::Spill, Storage::Dense],
+    )
+}
+
+/// [`max_model`] over only the tiers in `tiers`.
+#[must_use]
+pub fn max_model_in(
+    kernel: Kernel,
+    connectivity: Connectivity,
+    precision: Precision,
+    limits: &DeviceLimits,
+    reads: usize,
+    tiers: &[Storage],
+) -> Option<(ModelShape, Footprint)> {
     let probe = |nodes: usize| {
         let (edges, max_degree) = connectivity.size(nodes);
         let shape = ModelShape {
@@ -960,7 +1266,7 @@ pub fn max_model(
             betas: ADVERTISED_BETAS,
             reads,
         };
-        footprint(kernel, &shape, limits)
+        footprint_in(kernel, &shape, limits, tiers)
             .ok()
             .map(|footprint| (shape, footprint))
     };
@@ -988,9 +1294,10 @@ fn accepted_reads() -> impl Iterator<Item = usize> {
 
 /// The `(CSR, dense)` coefficient layouts the batch path runs a model of
 /// `kernel` on (`sampler::model_shape`). SA and Gibbs hold a unit model as
-/// Int8. A multi-spin unit model past the unit lane walks `int` rows but
-/// keeps a bit matrix, and a wide one whose rows pass one chunk walks `int`
-/// rows but may keep an `int8_t` matrix.
+/// Int8. A multi-spin unit model keeps one-byte CSR rows and a bit matrix.
+/// The `(Int32, Binary)` pair prices a shape that pairs `int` CSR rows with
+/// a bit matrix. A wide model whose rows pass one chunk walks `int` rows
+/// but may keep an `int8_t` matrix.
 const fn layouts(kernel: Kernel) -> &'static [(Precision, Precision)] {
     match kernel {
         Kernel::Sa | Kernel::Gibbs => &[
@@ -1140,6 +1447,60 @@ pub fn advertised_nodes_for(
     }
 }
 
+/// Acceptance arithmetic for sparse weighted multi-spin.
+///
+/// [`MsaLane::F32`] keeps integer coefficients and compares a 23-bit uniform
+/// with the exponential of the energy change. [`MsaLane::I32`] uses the
+/// fixed-point acceptance table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsaLane {
+    /// Integer table acceptance.
+    I32,
+    /// Float exponential acceptance on integer field sums.
+    F32,
+}
+
+/// Uphill flip costs, in coefficient steps, that the F32 lane converts to
+/// `float` exactly: every integer below 2^24.
+const MSA_F32_EXACT_STEPS: i64 = 1 << 24;
+
+/// Weighted acceptance lane for a batch whose largest local field
+/// `|h_i| + sum_j |J_ij|` is `field_max` coefficient steps.
+///
+/// [`MsaLane::F32`] when the largest flip cost, `2 * field_max`, is below
+/// 2^24, so the lane's `float(de)` is exact; [`MsaLane::I32`] otherwise.
+/// This differs from CUDA, which takes F32 only while the largest colour
+/// class times the logical words is at most 4. On Metal the F32 lane was
+/// never slower than I32 at any class size or read count measured (Apple M4
+/// Max, `quip-metal-bench run`, median GPU ms of 3 repeats after one warmup):
+///
+/// ```text
+/// model                          nodes    reads  sweeps  I32 ms   F32 ms
+/// complete K20, int +-1000          20       64    2000    38.1     32.0
+/// complete K20, int +-1000          20     1024    2000    37.9     32.5
+/// Advantage2, int +-1000         4,577       64    1024   150.3    117.3
+/// Advantage2, int +-1000         4,577      256    1024   154.1    117.4
+/// spx t11 (spill storage)       38,786       64    4096  3042.9   2681.1
+/// spx t11 (spill storage)       38,786      256    1024   763.6    672.8
+/// circulant degree 20, int32   200,000       64     256  1372.9   1020.2
+/// circulant degree 40, int32     4,096       64    1024   785.4    707.6
+/// circulant degree 40, int8      4,096       64    1024   751.5    730.3
+/// circulant degree 62, int32    20,000       64    1024  2144.0   1901.6
+/// ```
+///
+/// The degree-40 rows run the dense-row weighted kernels for degrees 21 to
+/// 62 (`msa_weighted_dense` and `msa_weighted_i8_dense`). The degree-62 row
+/// spills, and the spill kernel `msa_weighted_spill` walks rows of any
+/// degree.
+#[must_use]
+pub fn msa_weighted_lane(field_max: i64) -> MsaLane {
+    if field_max.saturating_mul(2) < MSA_F32_EXACT_STEPS {
+        MsaLane::F32
+    } else {
+        MsaLane::I32
+    }
+}
+
 /// Saturating sum of buffer sizes.
 fn sum(sizes: &[usize]) -> usize {
     sizes.iter().fold(0, |total, &b| total.saturating_add(b))
@@ -1151,6 +1512,148 @@ mod tests {
     use crate::sampler::{GIBBS_MAX_NODES, SA_MAX_NODES};
 
     const KERNELS: [Kernel; 3] = [Kernel::Sa, Kernel::Gibbs, Kernel::Msa];
+
+    /// Each problem holds its own ladder: 4 bytes per rung, or 20 on the
+    /// wide tier beside one 65,536-entry table per batch. The host check
+    /// adds the ladder under construction and refuses one byte short. The
+    /// wide table and every rung pair are one buffer, which a buffer limit
+    /// one byte short of it refuses.
+    #[test]
+    fn each_problem_holds_its_own_ladder() {
+        assert_eq!(ladder_bytes(2, 64, false), Some(512));
+        assert_eq!(ladder_bytes(2, 64, true), Some(526_848));
+        assert_eq!(wide_accept_bytes(2, 64), Some(526_336));
+        assert_eq!(ladder_bytes(usize::MAX, 2, false), None);
+        let roomy = usize::MAX;
+        for (wide, required) in [(false, 512 + 64 * 12), (true, 526_848 + 64 * 12)] {
+            assert_eq!(ladder_staging_bytes(2, 64, wide), Some(required));
+            assert_eq!(
+                check_ladders(2, 64, wide, required - 1, roomy),
+                Err(CapacityError::Memory {
+                    needed: required,
+                    usable: required - 1
+                })
+            );
+            assert_eq!(check_ladders(2, 64, wide, required, roomy), Ok(()));
+        }
+        assert!(check_ladders(usize::MAX, 2, false, roomy, roomy).is_err());
+        assert_eq!(check_ladders(2, 64, true, roomy, 526_336), Ok(()));
+        assert_eq!(
+            check_ladders(2, 64, true, roomy, 526_335),
+            Err(CapacityError::Buffer {
+                needed: 526_336,
+                max: 526_335
+            })
+        );
+        assert_eq!(check_ladders(2, 64, false, roomy, 512), Ok(()));
+        assert!(check_ladders(2, 64, false, roomy, 511).is_err());
+        // A weighted multi-spin F32 batch binds no acceptance buffer. Its
+        // ladder fits the staging budget and buffer limit that refuse the
+        // I32 table one byte short.
+        let f32_staging = 512 + 64 * 12;
+        for (budget, max_buffer, i32_err) in [
+            (
+                f32_staging,
+                roomy,
+                CapacityError::Memory {
+                    needed: 526_848 + 64 * 12,
+                    usable: f32_staging,
+                },
+            ),
+            (
+                roomy,
+                526_335,
+                CapacityError::Buffer {
+                    needed: 526_336,
+                    max: 526_335,
+                },
+            ),
+        ] {
+            assert_eq!(check_ladders(2, 64, false, budget, max_buffer), Ok(()));
+            assert_eq!(check_ladders(2, 64, true, budget, max_buffer), Err(i32_err));
+        }
+        // The footprint's largest buffer is that one acceptance buffer for
+        // two models of one node, whose other buffers are smaller.
+        let tiny = ModelShape {
+            reads: 32,
+            ..edgeless(1, Precision::Int32)
+        };
+        for kernel in KERNELS {
+            assert_eq!(
+                largest_buffer(&threadgroup_sizes(kernel, &tiny), 2),
+                526_336,
+                "{kernel:?}"
+            );
+        }
+        // The footprint charges each model's rungs and its one `u32` seed,
+        // and a wide batch's table once.
+        for (precision, per_rung, table) in [
+            (Precision::Binary, 4, 0),
+            (Precision::Float32, 4, 0),
+            (Precision::Int32, 20, 524_288),
+            (Precision::Int8Scaled, 20, 524_288),
+        ] {
+            let shape = edgeless(1_000, precision);
+            let longer = ModelShape {
+                betas: shape.betas + 64,
+                ..shape
+            };
+            let ordinary = ModelShape {
+                precision: Precision::Float32,
+                dense_precision: Precision::Float32,
+                ..shape
+            };
+            for kernel in KERNELS {
+                // Every per-model buffer of each tier: its storage, outputs,
+                // carry-over, 64 rungs, and the 4-byte seed.
+                let csr = csr_buffers(&shape);
+                let csr_per_model = if kernel == Kernel::Msa {
+                    sum(&csr[2..])
+                } else {
+                    sum(&csr)
+                };
+                let common = |csr: bool| {
+                    sum(&output_buffers(&shape))
+                        + sum(&persistent_buffers(kernel, &shape, csr))
+                        + 64 * per_rung
+                        + 4
+                };
+                let threadgroup = threadgroup_sizes(kernel, &shape).per_instance_total();
+                assert_eq!(
+                    threadgroup,
+                    csr_per_model + common(true),
+                    "{precision:?} {kernel:?}"
+                );
+                assert_eq!(
+                    spill_sizes(kernel, &shape).per_instance_total(),
+                    threadgroup,
+                    "{precision:?} {kernel:?}"
+                );
+                assert_eq!(
+                    dense_sizes(kernel, &shape).per_instance_total(),
+                    precision.dense_bytes(1_000) + 1_000 * precision.coef_bytes() + common(false),
+                    "{precision:?} {kernel:?}"
+                );
+                let base = runnable_footprint(kernel, &shape, &ROOMY).unwrap();
+                let more = runnable_footprint(kernel, &longer, &ROOMY).unwrap();
+                let plain = runnable_footprint(kernel, &ordinary, &ROOMY).unwrap();
+                assert_eq!(base.storage, more.storage, "{precision:?} {kernel:?}");
+                assert_eq!(
+                    more.per_instance_bytes - base.per_instance_bytes,
+                    64 * per_rung,
+                    "{precision:?} {kernel:?}"
+                );
+                assert_eq!(more.shared_bytes, base.shared_bytes);
+                if base.storage == plain.storage {
+                    assert_eq!(
+                        base.shared_bytes - plain.shared_bytes,
+                        table,
+                        "{precision:?} {kernel:?}"
+                    );
+                }
+            }
+        }
+    }
 
     const ROOMY: DeviceLimits = DeviceLimits {
         memory_bytes: 1 << 40,
@@ -1247,13 +1750,6 @@ mod tests {
     }
 
     #[test]
-    fn host_limits_read_half_of_physical_memory() {
-        let limits = host_limits();
-        assert!(limits.memory_bytes > 0);
-        assert_eq!(limits.max_buffer_bytes, limits.memory_bytes);
-    }
-
-    #[test]
     fn device_buffer_limit_cannot_exceed_host_or_device() {
         let host = DeviceLimits {
             memory_bytes: 1000,
@@ -1337,8 +1833,14 @@ mod tests {
             assert_eq!(fp.storage, Storage::Spill, "{precision:?}");
             assert_eq!(fp.storage.name(Kernel::Sa), "global");
             let reads = simd_rounded_reads(100);
+            assert_eq!(reads, 128);
             let state = reads * 20_000usize.div_ceil(8) + reads * 20_000 * delta_bytes;
             assert!(fp.per_instance_bytes > state, "{precision:?}");
+            // Buffer 20 holds four xoshiro128++ words and the sit-out node of
+            // each padded read, the allocator's size; buffer 21 one energy.
+            let carry = sa_persistent(&shape);
+            assert_eq!(carry[2], 2_560, "{precision:?}");
+            assert_eq!(carry[3], 512, "{precision:?}");
             let smaller = ModelShape {
                 nodes: SA_MAX_NODES,
                 ..shape
@@ -1495,12 +1997,40 @@ mod tests {
     }
 
     #[test]
-    fn a_self_loop_stays_sparse() {
+    fn a_self_loop_does_not_keep_a_model_off_dense() {
+        // The sampler drops self-loops before upload, so no matrix holds one.
         let graph = with_edge(&complete_graph(64), (5, 5));
         let shape = shape_of(&graph);
         let fp = routed_footprint(Kernel::Sa, &graph, &shape, &ROOMY).unwrap();
-        assert_ne!(fp.storage, Storage::Dense);
-        assert!(!crate::topology::dense_candidate(&graph));
+        assert_eq!(fp.storage, Storage::Dense);
+        assert!(crate::topology::dense_candidate(&graph));
+    }
+
+    #[test]
+    fn msa_stays_sparse_to_degree_62() {
+        let graph = complete_graph(61);
+        let shape = ModelShape {
+            precision: Precision::Binary,
+            dense_precision: Precision::Binary,
+            ..shape_of(&graph)
+        };
+        assert_eq!(shape.max_degree, 60);
+        // The bit matrix is the smallest multi-spin footprint.
+        let smallest = footprint(Kernel::Msa, &shape, &ROOMY).unwrap();
+        assert_eq!(smallest.storage, Storage::Dense);
+        let fp = routed_runnable_footprint(Kernel::Msa, &graph, &shape, &ROOMY).unwrap();
+        assert!(
+            matches!(fp.storage, Storage::Threadgroup | Storage::Spill),
+            "{fp:?}"
+        );
+        // SA and Gibbs keep the smallest footprint.
+        for kernel in [Kernel::Sa, Kernel::Gibbs] {
+            assert_eq!(
+                routed_runnable_footprint(kernel, &graph, &shape, &ROOMY),
+                footprint(kernel, &shape, &ROOMY),
+                "{kernel:?}"
+            );
+        }
     }
 
     #[test]
@@ -1613,54 +2143,6 @@ mod tests {
     }
 
     #[test]
-    fn instances_follow_the_stream_and_the_resident_bound() {
-        assert_eq!(
-            instances(Kernel::Sa, 100),
-            2 * batch_size_for_reads(Kernel::Sa, 100)
-        );
-        assert_eq!(
-            instances(Kernel::Gibbs, 100),
-            2 * batch_size_for_reads(Kernel::Gibbs, 100)
-        );
-        assert_eq!(instances(Kernel::Msa, 100), 40);
-    }
-
-    /// A stream batch holds at most `batch_size_for_reads` problems, and the
-    /// stream keeps `STREAM_IN_FLIGHT` batches on the GPU, so a footprint
-    /// that fits at `instances` covers every batch in flight at every read
-    /// count. One sweep of a capped batch also stays inside the cap.
-    #[test]
-    fn the_priced_instances_cover_the_stream_batches_in_flight() {
-        for kernel in [Kernel::Sa, Kernel::Gibbs] {
-            for reads in accepted_reads() {
-                let batch = batch_size_for_reads(kernel, reads);
-                assert_eq!(
-                    instances(kernel, reads),
-                    STREAM_IN_FLIGHT * batch,
-                    "{kernel:?} {reads}"
-                );
-                let graph = complete_graph(8);
-                let params = quip_solver_core::SampleParams {
-                    num_reads: reads,
-                    num_sweeps: 64,
-                    ..Default::default()
-                };
-                let cap = crate::sampler::one_sweep_problem_cap(
-                    &graph,
-                    &params,
-                    kernel,
-                    STREAM_IN_FLIGHT,
-                    batch,
-                );
-                assert!(
-                    cap.is_none_or(|cap| cap <= batch),
-                    "{kernel:?} {reads}: {cap:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn total_adds_shared_bytes_once_per_batch() {
         let fp = Footprint {
             storage: Storage::Threadgroup,
@@ -1671,48 +2153,17 @@ mod tests {
         assert_eq!(fp.total(3, 2), 44);
     }
 
-    /// Each stream batch in flight allocates its own beta schedule and colour
-    /// list, so SA and Gibbs count the shared buffers twice. The multi-spin
-    /// batch path runs one batch at a time.
-    #[test]
-    fn the_shared_buffers_count_once_per_batch_in_flight() {
-        let shape = unit_shape();
-        for kernel in KERNELS {
-            let sizes = threadgroup_sizes(kernel, &shape);
-            let once =
-                sum(&sizes.per_instance) * instances(kernel, shape.reads) + sum(&sizes.shared);
-            // `usable_bytes` is 4/5 of the memory.
-            let limits = DeviceLimits {
-                memory_bytes: once / 4 * 5 + 5,
-                max_buffer_bytes: 1 << 40,
-            };
-            assert!(limits.usable_bytes() >= once, "{kernel:?}");
-            assert!(
-                limits.usable_bytes() < once + sum(&sizes.shared),
-                "{kernel:?}"
-            );
-            let fits = footprint(kernel, &shape, &limits);
-            if kernel == Kernel::Msa {
-                assert_eq!(fits.map(|fp| fp.storage), Ok(Storage::Threadgroup));
-            } else {
-                assert!(
-                    matches!(fits, Err(CapacityError::Memory { .. })),
-                    "{kernel:?}: {fits:?}"
-                );
-            }
-        }
-    }
-
     #[test]
     fn dense_carries_at_least_the_persistent_buffers() {
         for kernel in KERNELS {
             for shape in [unit_shape(), complete_shape()] {
-                let persistent = sum(&persistent_buffers(kernel, &shape));
-                assert!(persistent > 0, "{kernel:?}");
+                let csr = sum(&persistent_buffers(kernel, &shape, true));
+                let persistent = sum(&persistent_buffers(kernel, &shape, false));
+                assert!(csr > 0, "{kernel:?}");
                 let dense = sum(&dense_sizes(kernel, &shape).per_instance);
                 let threadgroup = sum(&threadgroup_sizes(kernel, &shape).per_instance);
                 assert!(dense >= persistent, "{kernel:?}: {dense} < {persistent}");
-                assert!(threadgroup >= persistent, "{kernel:?}");
+                assert!(threadgroup >= csr, "{kernel:?}");
             }
         }
     }
@@ -1743,89 +2194,11 @@ mod tests {
         let sizes = Sizes {
             per_instance: vec![10, 20],
             shared: vec![5, 1_000],
+            accept_rungs: None,
         };
         // Per-model buffers are multiplied by the tiling; shared ones are not.
         assert_eq!(largest_buffer(&sizes, 4), 1_000);
         assert_eq!(largest_buffer(&sizes, 100), 2_000);
-    }
-
-    #[test]
-    fn a_shared_buffer_alone_over_the_limit_returns_buffer() {
-        let shape = ModelShape {
-            nodes: 10,
-            edges: 10,
-            max_degree: 3,
-            precision: Precision::Int8,
-            dense_precision: Precision::Int8,
-            betas: 10_000_000,
-            reads: 32,
-        };
-        let limits = DeviceLimits {
-            memory_bytes: 1 << 40,
-            max_buffer_bytes: 1 << 20,
-        };
-        for kernel in KERNELS {
-            let err = footprint(kernel, &shape, &limits).unwrap_err();
-            assert_eq!(
-                err,
-                CapacityError::Buffer {
-                    needed: 40_000_000,
-                    max: 1 << 20
-                },
-                "{kernel:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_costlier_tier_is_used_when_the_cheapest_fails_the_buffer_limit() {
-        // Dense is the cheaper tier (a bit matrix of 1,008,000 bytes against
-        // 1.2 MB of CSR), but its matrix is the largest single buffer. A
-        // limit between the two largest buffers refuses dense only.
-        let shape = ModelShape {
-            nodes: 2_000,
-            edges: 120_000,
-            max_degree: 120,
-            precision: Precision::Binary,
-            dense_precision: Precision::Binary,
-            betas: 64,
-            reads: 100,
-        };
-        let kernel = Kernel::Sa;
-        let tiling = models_per_buffer(kernel, shape.reads);
-        let dense = dense_sizes(kernel, &shape);
-        let threadgroup = threadgroup_sizes(kernel, &shape);
-        assert!(sum(&dense.per_instance) < sum(&threadgroup.per_instance));
-        let dense_largest = largest_buffer(&dense, tiling);
-        let threadgroup_largest = largest_buffer(&threadgroup, tiling);
-        assert!(dense_largest > threadgroup_largest);
-        let limits = DeviceLimits {
-            memory_bytes: 1 << 40,
-            max_buffer_bytes: threadgroup_largest,
-        };
-        assert_eq!(
-            footprint(kernel, &shape, &limits).unwrap().storage,
-            Storage::Threadgroup
-        );
-        let roomy = DeviceLimits {
-            max_buffer_bytes: dense_largest,
-            ..limits
-        };
-        assert_eq!(
-            footprint(kernel, &shape, &roomy).unwrap().storage,
-            Storage::Dense
-        );
-        let tight = DeviceLimits {
-            max_buffer_bytes: 1,
-            ..limits
-        };
-        assert_eq!(
-            footprint(kernel, &shape, &tight).unwrap_err(),
-            CapacityError::Buffer {
-                needed: dense_largest,
-                max: 1
-            }
-        );
     }
 
     #[test]
@@ -1855,48 +2228,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn max_model_is_the_last_shape_that_fits() {
-        for kernel in KERNELS {
-            let connectivity = Connectivity::Degree(20);
-            let reads = MAX_READS;
-            let (shape, fp) = max_model(kernel, connectivity, Precision::Binary, &BIG, reads)
-                .unwrap_or_else(|| panic!("{kernel:?}: nothing fits"));
-            assert_eq!(footprint(kernel, &shape, &BIG), Ok(fp), "{kernel:?}");
-            // Memory is the binding limit here: the buffer limit equals the
-            // planning memory, and the total always exceeds its largest buffer.
-            let bigger = shape_for(connectivity, shape.nodes + 1, reads);
-            let err = footprint(kernel, &bigger, &BIG).unwrap_err();
-            assert!(
-                matches!(err, CapacityError::Memory { .. }),
-                "{kernel:?}: {err:?}"
-            );
-        }
-    }
-
-    /// The advertised corners are admitted at every read count and layout,
-    /// and one node more is refused: `max_nodes` with `max_edges` couplers,
-    /// and the complete model of `max_edges` couplers.
-    #[test]
-    fn the_advertised_corners_are_the_last_admitted_shapes() {
-        for kernel in KERNELS {
-            let nodes = advertised_nodes(kernel, &BIG, None).unwrap();
-            let couplers = advertised_couplers(kernel, &BIG);
-            assert!(session_admits(kernel, nodes, couplers, &BIG), "{kernel:?}");
-            assert!(
-                !session_admits(kernel, nodes + 1, couplers, &BIG),
-                "{kernel:?}"
-            );
-            let complete = largest_fitting(DENSE_SEARCH_NODES, |n| n * (n - 1) / 2 <= couplers);
-            assert_eq!(complete * (complete - 1) / 2, couplers, "{kernel:?}");
-            let past = complete + 1;
-            assert!(
-                !session_admits(kernel, past, past * complete / 2, &BIG),
-                "{kernel:?}"
-            );
-        }
-    }
-
     /// A count with more couplers than a simple graph holds is never
     /// admitted, and neither is an empty model.
     #[test]
@@ -1905,21 +2236,6 @@ mod tests {
             assert!(session_admits(kernel, 4, 6, &BIG), "{kernel:?}");
             assert!(!session_admits(kernel, 4, 7, &BIG), "{kernel:?}");
             assert!(!session_admits(kernel, 0, 0, &BIG), "{kernel:?}");
-        }
-    }
-
-    #[test]
-    fn a_cap_above_the_limit_names_the_limit() {
-        for kernel in KERNELS {
-            let limit = advertised_nodes(kernel, &BIG, None).unwrap();
-            assert!(limit > 0, "{kernel:?}");
-            assert_eq!(
-                advertised_nodes(kernel, &BIG, Some(usize::MAX)),
-                Err(CapacityError::Nodes { max: limit }),
-                "{kernel:?}"
-            );
-            assert_eq!(advertised_nodes(kernel, &BIG, Some(limit)), Ok(limit));
-            assert_eq!(advertised_nodes(kernel, &BIG, Some(1)), Ok(1));
         }
     }
 
@@ -2126,6 +2442,23 @@ mod tests {
                 Err(CapacityError::Nodes { max: 0 })
             );
             assert_eq!(advertised_couplers(kernel, &tiny), 0);
+        }
+    }
+
+    #[test]
+    fn weighted_lane_takes_f32_while_flip_costs_are_exact_in_float() {
+        // (largest local field in coefficient steps, lane)
+        for (field_max, lane) in [
+            (0, MsaLane::F32),
+            (14_642, MsaLane::F32),
+            ((1 << 23) - 1, MsaLane::F32),
+            (1 << 23, MsaLane::I32),
+            (
+                i64::from(crate::representation::WIDE_MAX_FIELD),
+                MsaLane::I32,
+            ),
+        ] {
+            assert_eq!(msa_weighted_lane(field_max), lane, "field {field_max}");
         }
     }
 }

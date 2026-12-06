@@ -44,13 +44,13 @@ tests/capacity_bench_grid.sh docs/perf/2026-11-metal-capacity.jsonl            #
 tests/capacity_bench_grid.sh docs/perf/2026-11-metal-capacity.jsonl spill      # one series
 ```
 
-The script finds the binary with `cargo test --release --test capacity_bench --no-run --message-format=json` and reads the `executable` field of the output. To run one point by hand, use the test name instead:
+The script finds the binary with `cargo test --release --features measurements --test capacity_bench --no-run --message-format=json` and reads the `executable` field of the output. To run one point by hand, use the test name instead:
 
 ```sh
 QUIP_BENCH_KERNEL=sa QUIP_BENCH_NODES=2000 QUIP_BENCH_DEGREE=20 \
   QUIP_BENCH_PRECISION=int8 QUIP_BENCH_STORAGE=auto QUIP_BENCH_READS=256 \
   QUIP_BENCH_SWEEPS=256 QUIP_BENCH_OUT=run.jsonl \
-  cargo test --release --test capacity_bench capacity_run -- --ignored --nocapture
+  cargo test --release --features measurements --test capacity_bench capacity_run -- --ignored --nocapture
 ```
 
 The tables below come from `python3 tests/capacity_bench_tables.py docs/perf/2026-11-metal-capacity.jsonl SECTION`, where `SECTION` is `sa`, `gibbs`, `msa`, `compare` or `over400`.
@@ -714,7 +714,7 @@ The multi-problem and first-chunk runs come from the ignored test `batch_sweep_p
 ```sh
 QUIP_PROBE_KERNEL=gibbs QUIP_PROBE_NODES=358494 QUIP_PROBE_DEGREE=62 \
   QUIP_PROBE_PROBLEMS=1 QUIP_PROBE_READS=256 QUIP_PROBE_SWEEPS=16 \
-  cargo test --release --lib batch_sweep_probe -- --ignored --nocapture
+  cargo test --release --features measurements --lib batch_sweep_probe -- --ignored --nocapture
 ```
 
 The Gibbs tables come from the chromatic kernel. The limits are not calibrated for the sequential Gibbs kernel that the operator override `QUIP_METAL_GIBBS_SEQUENTIAL=1` selects, and that override also raises the Gibbs stream batch to 640 problems.

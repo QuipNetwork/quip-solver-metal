@@ -1,7 +1,7 @@
 # `quip-ane-msa`
 
 `quip-ane-msa` is a standalone Apple Neural Engine (ANE) miner.
-It runs multi-spin simulated annealing for protocol 1.
+It runs multi-spin simulated annealing for protocol 3.
 The binary advertises `ane` and `msa`.
 Default miner id is `ane-0`.
 
@@ -40,10 +40,10 @@ crates/ane-miner/target/release/quip-ane-msa --capabilities
 The release binary prints:
 
 ```text
-{"backend":"ane","algorithm":"msa","supportedKinds":["ISING_SAMPLE"],"maxNodes":16384,"maxEdges":163840,"features":["streaming"],"protocolVersion":1,"streamWidth":1}
+{"supportedKinds":["ISING_SAMPLE","ISING_GENERATE"],"maxNodes":16384,"maxEdges":163840,"features":["streaming"],"protocolVersion":3,"streamWidth":1,"encodings":["COEFFICIENT_ENCODING_I32","COEFFICIENT_ENCODING_F64"],"generators":["GENERATOR_ALGORITHM_BLAKE3_CHACHA8_V1","GENERATOR_ALGORITHM_FAMILY_CHACHA8_V1"],"backend":"ane","algorithm":"msa","generatedFamilies":[{"familyId":"quip/charged-ice","revisions":[1]},{"familyId":"quip/defects-static","revisions":[1]},{"familyId":"quip/flow-static","revisions":[1]},{"familyId":"quip/ice-fields","revisions":[1]},{"familyId":"quip/ice-glass","revisions":[1]},{"familyId":"quip/polariton-static","revisions":[1]},{"familyId":"quip/twisted-ice-dimer","revisions":[1]},{"familyId":"quip/two-commodity-routing","revisions":[1]}]}
 ```
 
-Protocol 1 cannot list degree or coefficient limits in its capabilities.
+The capabilities list no degree or coefficient limits.
 A coordinator must honor the Limits section.
 
 Probe the device with one startup worker:
@@ -102,7 +102,7 @@ Those cases do not return a truncated result.
 
 ## Coordinator
 
-The miner accepts protocol 1 jobs whose coefficients are in `{-1, 0, 1}`.
+The miner accepts protocol 3 jobs whose coefficients are in `{-1, 0, 1}`.
 Unit coefficients are the only supported domain.
 The stock `quip-solver-conformance` 0.0.1 driver sends fractional coefficients.
 That stock driver cannot pass for this miner.

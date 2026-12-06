@@ -2,8 +2,11 @@
 
 Metal Ising miners for the [quip.network](https://gitlab.com/quip.network) v0.3
 mining protocol: simulated annealing (`quip-metal-sa`), multi-spin coded SA
-(`quip-metal-msa`), heat-bath Gibbs (`quip-metal-gibbs`) and the Otsuka
-cluster anneal (`quip-metal-otsuka`), shipped as separate binaries.
+(`quip-metal-msa`), multi-spin coded SA with host descent
+(`quip-metal-msa-descent`), heat-bath Gibbs (`quip-metal-gibbs`), the Otsuka
+cluster anneal (`quip-metal-otsuka`), and the family solvers
+`quip-metal-flow-loops` and `quip-metal-dipolar`, shipped as separate
+binaries. `quip-metal-bench` times the kernels.
 
 **macOS arm64 only (Apple Silicon).** Metal and IOKit exist on no other
 platform, so this crate does not build anywhere else and offers no stub or CPU
@@ -24,11 +27,61 @@ other kernels, and of graphs with other coefficients.
 | `quip-metal-msa` | multi-spin coded simulated annealing (32 replicas per word) |
 | `quip-metal-gibbs` | heat-bath Gibbs |
 | `quip-metal-otsuka` | Otsuka cluster anneal on `quip/twisted-ice-dimer` revision 1 jobs, simulated annealing on every other job |
+| `quip-metal-msa-descent` | `quip-metal-msa` with the ANE off, then the `msa-nat-loop/1` host descent on each job's reads. It rejects coordinator leases |
+| `quip-metal-flow-loops` | constrained loop search for adapted P and F-static revision 1 family jobs |
+| `quip-metal-dipolar` | D-static string and loop search for explicit family instances |
+| `quip-metal-bench` | timing tool, not a miner: `quip-metal-bench run` writes CUDA-schema bench records |
+
+The SA, Gibbs, MSA, MSA descent, and Otsuka binaries take a stall watchdog:
+`--stall-secs-per-sweep` (default 0.0004) and `--stall-floor-secs`. The floor
+is `max(600 s, total sweeps × seconds per sweep)`, or the fixed floor. If no
+batch completes for `max(floor, 4 × longest completion gap)`, the stream
+refuses every held job as `DeviceBusy` and starts again on fresh batches.
+
+`quip-metal-msa --no-ane` runs every job on the Metal GPU, as
+`enable_ane = false` does. The SA, Gibbs, and MSA kernels admit jobs of up
+to 16,777,216 sweeps (`sampler::MAX_SWEEPS`). A job past the
+ANE limit of 65,536 sweeps runs on the GPU.
+
+### Bench (`quip-metal-bench`)
+
+`quip-metal-bench run` writes one JSONL file per `--sweeps` value, with one
+record for each measured repeat. Each record has the GPU time of the load
+(`launch`, from the command-buffer GPU timestamps), the host wall time
+(`model_total_ns`), the best energy and read count of the first model, and
+`concurrent_models`.
+
+- By default the bench anneals one model per nonce at the device's stream
+  width, the load that a miner runs. On an Apple M4 Max the MSA width is 80.
+- `--nonces 1` measures the latency of one model. One model ranks kernel
+  variants differently from a full device. Compare two runs at the same
+  `--nonces`.
+- `--msa-path` forces a multi-spin path: `auto`, `weighted-i32`,
+  `weighted-f32`, `f32`, or `dense`.
+- `--model FILE.qmodel` benches a real model in place of the synthetic
+  circulant graph (`--nodes`, `--degree`, `--precision`).
 
 Each
 [Release](https://gitlab.com/quip.network/quip-solver-metal/-/releases)
 has prebuilt `arm64` binaries. A macOS CI runner builds them best-effort
 (see [`.gitlab-ci.yml`](.gitlab-ci.yml)).
+
+### Tag a release
+
+The default branch tests a commit, and a tag then publishes it. A tag
+pipeline runs no GPU test. Its `tag-on-main` job fails the tag if the tagged
+commit is not on the default branch. Tag a commit after its default-branch
+pipeline passes:
+
+```sh
+git fetch origin main
+git merge-base --is-ancestor <commit> origin/main  # exit 0 means the commit is on main
+git tag <version> <commit>
+git push origin <version>
+```
+
+GPU test jobs share one resource group, `metal-card`, so the card runs the
+tests of one pipeline at a time.
 
 ## Build
 
@@ -37,9 +90,34 @@ cargo build --release
 ```
 
 The solver contract (`quip-proto`, `quip-protocol`, `quip-solver-core`) comes
-from crates.io at version 0.0.15, published from
+from crates.io at version 0.0.18-rc2, published from
 [quip-solver-core](https://gitlab.com/quip.network/quip-solver-core). It
-speaks protocol version 2, so the coordinator must also speak version 2.
+speaks protocol version 3. A miner refuses a coordinator that answers with
+version 2, so update the coordinator before you deploy the miners.
+
+A version 3 coordinator can send a beta range and a schedule kind. The session
+takes each value from the first source that has it:
+
+1. The job, for one model.
+2. `Configure`, for the session. These defaults also apply to `ISING_GENERATE`
+   salts.
+3. The range that the miner derives from the coefficients of the model, and a
+   geometric schedule.
+
+A range is valid when both ends are finite and `0 < hot <= cold`. The session
+rejects a job with a range or schedule that is not valid as `MALFORMED`. A
+`Configure` with one ends the session with `Fatal` and exit 64.
+
+Each job runs its own ladder. Two jobs of the SA and Gibbs binaries, or two
+jobs on the MSA batch path, can share a launch when these values are equal:
+
+- The edge list.
+- The sweeps, the sweeps for each beta, and the reads.
+- The coefficient path and step.
+
+Models with different weights derive different ranges, and one launch serves
+them. A job with a linear schedule and a job with a geometric schedule also
+share a launch.
 
 The miners accept `ISING_GENERATE` salt leases. The session draws each salt's
 problem from the lease and runs it through the same stream as a plain job.
@@ -153,8 +231,7 @@ memory, the limits are:
 | `quip-metal-otsuka` | 60,743 | 952,896 | 31.4 | 128 |
 
 The session admits every model inside `maxNodes`, `maxEdges` and
-`maxDegree`. The test `every_shape_in_the_advertised_box_is_admitted`
-checks a grid over that box for all four binaries. For the SA, Gibbs, and MSA
+`maxDegree`. For the SA, Gibbs, and MSA
 binaries, the harness refuses a model with a node past degree 62, which
 removes two kinds of refusal from inside the box:
 
@@ -236,14 +313,27 @@ key validation, and model checks.
 annealing in `quip-solver-cuda`'s `quip-cuda-msa` and `quip-solver-cpu`'s
 `quip-cpu-msa` (Isakov, Zintchenko, Rønnow, Troyer, *Optimised simulated
 annealing for Ising spin glasses*, Comput. Phys. Commun. 192, 2015). 32
-replicas share one 32-bit word per spin. The Metropolis test is an integer
-comparison against an inline geometric threshold draw. The kernel drives
+replicas share one 32-bit word per spin. Bit-sliced counts give the cost of
+a flip in every replica. Each replica then draws its own Metropolis test.
+Bit-sliced Bernoulli masks compare fresh random planes with the cutoffs
+exp(-2 beta) and exp(-4 beta), one plane per cutoff bit. The kernel drives
 spins one color class at a time, using the Advantage2 four-coloring by
 default and falling back to the greedy coloring the Gibbs kernel uses when
 the graph is not Advantage2. Set `QUIP_METAL_MSA_FOUR_COLOR` to `0`, `false`,
 or `off` (case-insensitive) to force the greedy coloring. One threadgroup
 anneals one 32-replica word of one problem in
 threadgroup memory. A 128-read job dispatches four threadgroups per problem.
+
+A multi-spin job on CSR storage gets the read count that it asks for, up to
+1,024 reads (`sampler::MSA_JOB_MAX_READS`). The limit is 16 logical 64-lane
+words, as in the CUDA miner (`MSA_SESSION_MAX_WORDS`). At 1,024 reads, a job
+runs 32 threadgroups of 32-bit words per problem. A multi-spin job on
+dense-matrix storage, and every SA and Gibbs job, gets at most 256 reads. The
+capacity model refuses a job that asks for more reads than its storage
+serves, or whose buffers do not fit the memory at its read count. That
+refusal is a `Capacity` reject that returns no reads. The adapt envelope of
+the multi-spin identity stays at 64 reads, and the advertised limits hold at
+every read count from 32 to 256.
 
 The CUDA kernel packs 64 replicas per `u64` in 99 KB of shared memory. Apple
 GPUs cap threadgroup memory at 32 KB per threadgroup, which one 64-bit word
@@ -255,9 +345,37 @@ Unit models, with couplings and fields in `{-1, 0, 1}`, run on the unit MSA
 kernel. It computes on-device energies, and the host rescores 1 job in 1,000
 with `energy_milli` to check them. Other models whose coefficients are whole
 milli values run on the weighted MSA kernel, and the host scores every read.
-The weighted kernel holds a local field of at most 268,435,000 milli. The CSR
-degree must be at most 20. The miner rejects any other model as over capacity
-so the coordinator routes it elsewhere.
+The weighted kernel holds coefficients in units of their greatest common
+divisor and a local field of at most 268,435,000 of those units. When every
+coupling fits in `int8` units, spilled and dense-row models store their
+couplings as `int8`. The CSR degree must be at most 62. On the bit-sliced
+unit kernel, a model past 6,016 nodes spills its spin words to device memory,
+and the kernel walks a row past 20 neighbors in chunks of 20. A model
+past degree 62 goes to dense-matrix storage. The miner rejects a model that
+fits no storage as over capacity so the coordinator routes it elsewhere.
+
+On sparse CSR storage, the weighted kernel selects its acceptance arithmetic
+from the largest local field. It uses float acceptance when twice the largest field, in coefficient
+steps, is below 2^24, so every flip cost is exact in `float`. Otherwise it
+uses integer acceptance. Each replica hashes its word seed, rung, sweep,
+spin, and replica index into one 32-bit value `h` for each spin update. The
+replica's draws do not depend on the thread layout. Both rules accept
+a flip of negative cost.
+
+- Float acceptance keeps the integer coefficients. It accepts a positive
+  cost `de` when the 23-bit uniform from `h` is below `exp(-beta * de)`, and
+  a flat move when that uniform is below 0.9375.
+- Integer acceptance uses `k = h >> 16` to select the threshold `table[k]`
+  from a fixed 65,536-entry `-ln(u)` table in 32.32 fixed point. It accepts
+  a positive cost when `de <= cut && de * beta_fixed < table[k]`, with
+  `beta_fixed` and `cut` stored for each rung. It accepts a flat move when
+  `k < 61,440`. The ladder has no rung cap.
+
+The weighted dense-matrix kernel uses the integer test for a positive cost.
+It accepts a flat move without a draw and leaves one node out on every sweep
+but the last.
+
+The direct Float32 path stores real coefficients and stays separate.
 
 The 2026-09-15 runs used Apple M4 Max with 40 GPU cores and
 `tests/fixtures/advantage2-system1.edges`, the Advantage2 System 1 working
@@ -273,7 +391,11 @@ proofs per second of 128 reads at 16384 sweeps. The chance per job is flat
 from 14336 to 16384 sweeps.
 Three rounds at 7392 sweeps covered 1, 2, 5, 10, and 40 jobs.
 Their largest `max_chunk_ms` was 261. The sweep-range runs peaked at 258 ms.
-See `tests/msa_bench.rs` for the commands to repeat each run.
+Commit `44a4126` removed `tests/msa_bench.rs`, the benchmark that made these
+runs. Its module comment holds the commands to repeat each run, at
+the last revision that holds the file:
+[`tests/msa_bench.rs` at `802af94`](https://gitlab.com/quip.network/quip-solver-metal/-/blob/802af944573e43b1f20ada2ec454cd0f6f3bc374/tests/msa_bench.rs).
+Print it with `git show 802af94:tests/msa_bench.rs`.
 
 ## Tests
 
@@ -282,12 +404,9 @@ cargo test -- --test-threads=1                       # the default run, as CI ru
 cargo test --features long-tests -- --test-threads=1 # adds the tests that take more than ten seconds
 ```
 
-To run the CI deadline check, build both binary profiles, then run the tests
-with the deadline variables:
+To run the CI deadline check, run the tests with the deadline variables:
 
 ```sh
-cargo build --bins
-cargo build --release --bins
 RUSTC_BOOTSTRAP=1 \
 RUST_TEST_TIME_UNIT=10000,30000 \
 RUST_TEST_TIME_INTEGRATION=10000,30000 \
@@ -302,14 +421,20 @@ CI uses a macOS runner and fails any test that takes more than 30 seconds.
 The default run skips tests that take more than ten seconds in a dev build.
 Run those tests with `--features long-tests` before a release.
 
-The measurement tests carry a plain `#[ignore]`, and `long-tests` does not
-run them. Each one takes minutes to hours of device time, or reports a timing
-instead of checking a property. Two examples follow. `tests/msa_bench.rs` times one problem through both kernels at a job
-shape the environment sets. `tests/probe_screen.rs` draws fresh nonces on the
-testnet's own instance distribution and runs each nonce through a list of
-read and sweep shapes. That measures what a short probe says about the full
-job. Each file's module comment carries its commands and its environment
-knobs.
+The hardware tests that need minutes of device time, a quiet GPU, or input
+files carry a plain `#[ignore]`, and `long-tests` does not run them.
+
+The measurement, calibration, and profiling drivers report a rate, a digest,
+or a trace instead of checking a property. A plain `cargo test` does not
+compile them. The `measurements` feature compiles them, and each one stays
+ignored, so select it by name:
+
+```sh
+cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
+```
+
+Each driver's comment carries its command and its environment variables.
+`tests/capacity_bench_grid.sh` builds `capacity_run` with the feature.
 
 ## License
 
