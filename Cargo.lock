@@ -1030,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-metal"
-version = "0.4.3-rc2"
+version = "0.4.3-rc3"
 dependencies = [
  "blake3",
  "clap",
