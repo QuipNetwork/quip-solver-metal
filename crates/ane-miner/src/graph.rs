@@ -498,17 +498,9 @@ mod tests {
     }
 
     #[test]
-    fn degree_twenty_one_is_rejected() {
-        let edges: Vec<_> = (1..22).map(|v| (0, v)).collect();
-        let graph = IsingGraph::new(vec![0.0; 22], vec![1.0; 21], edges);
-        assert!(matches!(prepare(&graph), Err(AneError::Capacity(_))));
-    }
-
-    #[test]
-    fn node_count_bounds_and_padding() {
+    fn node_count_padding() {
         struct Case {
             nodes: usize,
-            ok: bool,
             tiles: usize,
             input_channels: usize,
             output_channels: &'static [usize],
@@ -516,73 +508,44 @@ mod tests {
         let cases = [
             Case {
                 nodes: 0,
-                ok: true,
                 tiles: 0,
                 input_channels: 32,
                 output_channels: &[],
             },
             Case {
                 nodes: 1,
-                ok: true,
                 tiles: 1,
                 input_channels: 32,
                 output_channels: &[32],
             },
             Case {
                 nodes: 31,
-                ok: true,
                 tiles: 1,
                 input_channels: 32,
                 output_channels: &[32],
             },
             Case {
                 nodes: 32,
-                ok: true,
                 tiles: 1,
                 input_channels: 32,
                 output_channels: &[32],
             },
             Case {
                 nodes: 33,
-                ok: true,
                 tiles: 1,
                 input_channels: 64,
                 output_channels: &[64],
             },
             Case {
                 nodes: 4097,
-                ok: true,
                 tiles: 2,
                 input_channels: 4128,
                 output_channels: &[4096, 32],
             },
-            Case {
-                nodes: 16_384,
-                ok: true,
-                tiles: 4,
-                input_channels: 16_384,
-                output_channels: &[4096, 4096, 4096, 4096],
-            },
-            Case {
-                nodes: 16_385,
-                ok: false,
-                tiles: 0,
-                input_channels: 0,
-                output_channels: &[],
-            },
         ];
         for case in cases {
-            let result = prepare(&isolated(case.nodes));
-            if !case.ok {
-                assert!(
-                    matches!(result, Err(AneError::Capacity(_))),
-                    "nodes {} must be rejected",
-                    case.nodes
-                );
-                continue;
-            }
-            let prepared =
-                result.unwrap_or_else(|_| panic!("nodes {} must be accepted", case.nodes));
+            let prepared = prepare(&isolated(case.nodes))
+                .unwrap_or_else(|_| panic!("nodes {} must be accepted", case.nodes));
             assert_eq!(prepared.node_count, case.nodes);
             assert_eq!(prepared.input_channels, case.input_channels);
             assert_eq!(prepared.tiles.len(), case.tiles);
@@ -592,9 +555,6 @@ mod tests {
                 .map(|tile| tile.output_channels)
                 .collect();
             assert_eq!(outputs, case.output_channels);
-            if case.nodes == 16_384 {
-                assert!(prepared.tiles.iter().all(|tile| tile.nodes.len() == 4096));
-            }
             assert_prepared_invariants(&prepared);
         }
     }
@@ -630,11 +590,6 @@ mod tests {
         ));
         assert_capacity(IsingGraph::new(vec![0.5], vec![], vec![]));
         assert_capacity(IsingGraph::new(vec![0.0, 0.0], vec![0.5], vec![(0, 1)]));
-        assert_capacity(IsingGraph::new(
-            vec![0.0, 0.0],
-            vec![1.0; 163_841],
-            vec![(0, 1); 163_841],
-        ));
     }
 
     #[test]

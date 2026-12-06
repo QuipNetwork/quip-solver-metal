@@ -13,11 +13,12 @@ enable_metal = true
 | `quip-metal-sa` | Uses Metal. `enable_ane` has no effect on jobs. |
 | `quip-metal-gibbs` | Uses Metal. `enable_ane` has no effect on jobs. |
 
-To use only Metal, set `enable_ane = false`. To use only ANE for MSA, set `enable_metal = false`.
+To use only Metal, set `enable_ane = false`, or start `quip-metal-msa` with `--no-ane`. The flag sets `enable_ane = false` before the first job. To use only ANE for MSA, set `enable_metal = false`.
 Disabling Metal for SA or Gibbs is invalid because those algorithms have no ANE engine. Disabling both engines is also invalid.
 
 The miner keeps one coordinator connection and one identity. Each job goes to one engine and returns at most one result.
 For one `--solve` job, Metal takes priority when it can run the job. ANE handles jobs that cannot use Metal.
+In a stream, a model of 6,016 nodes or fewer goes to ANE first and spills to Metal. A larger model goes to Metal first and spills to ANE.
 Metal keeps its batched stream. The router reserves at most one job for ANE.
 A bounded queue lets ready Metal work pass a job that must wait for ANE.
 
@@ -28,9 +29,9 @@ The existing `utilization` and `yielding` keys control Metal, including when it 
 ANE accepts unit values from `{-1,0,1}`, at most 128 reads, at most 163,840 edges, and nonzero degree 20.
 The ANE worker also checks its program and memory limits. Eligible jobs can still fail those later checks.
 A job outside ANE limits can use Metal if the settings permit Metal and the job fits its limits. Jobs outside every enabled engine return a capacity error.
-`quip-metal-msa` advertises Metal's 6,016-node cap, so the core refuses a larger model before it reaches either engine, and the ANE's 16,384-node limit never binds.
-Below the cap, the ANE's coefficient, read and degree limits decide whether it can take a job.
-For routing callers: ±1 models of 6,017 to 16,384 nodes with at most 128 reads, which an ANE-enabled `quip-metal-msa` used to solve, are now refused.
+`quip-metal-msa` advertises the device's capacity node limit (or `--max-nodes` when set), and Metal runs unit models past its 6,016-node threadgroup frame on its spilled unit kernel.
+Within the ANE's 16,384-node limit, the ANE's coefficient, read, edge, and degree limits decide whether it can take a job.
+The miner accepts unit models of 6,017 to 16,384 nodes with at most 128 reads. They go to Metal first and spill to ANE when Metal is busy or off.
 
 Invalid TOML or an invalid engine selection closes admission until valid settings arrive. The first affected job returns a device fault with a config reason.
 The core `apply_config` interface returns no status, so the miner cannot reject the `Configure` frame itself.

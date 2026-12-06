@@ -1,6 +1,6 @@
 [package]
 name = "quip-solver-metal"
-version = "0.4.2"
+version = "0.4.3-rc2"
 edition = "2021"
 # MSRV contract for consumers. `rust-toolchain.toml` pins the *build* toolchain
 # (1.97.1); this is the oldest compiler the crate is supported on.
@@ -29,6 +29,22 @@ path = "src/bin/quip_metal_msa.rs"
 name = "quip-metal-otsuka"
 path = "src/bin/quip_metal_otsuka.rs"
 
+[[bin]]
+name = "quip-metal-msa-descent"
+path = "src/bin/quip_metal_msa_descent.rs"
+
+[[bin]]
+name = "quip-metal-flow-loops"
+path = "src/bin/quip_metal_flow_loops.rs"
+
+[[bin]]
+name = "quip-metal-dipolar"
+path = "src/bin/quip_metal_dipolar.rs"
+
+[[bin]]
+name = "quip-metal-bench"
+path = "src/bin/quip_metal_bench.rs"
+
 # The solver contract (quip-proto, quip-protocol, quip-solver-core) is
 # published to crates.io, from quip.network/quip-solver-core. The other miner
 # repositories consume the same published versions, so all backends resolve
@@ -36,7 +52,7 @@ path = "src/bin/quip_metal_otsuka.rs"
 # this one line covers all three.
 [dependencies]
 quip-solver-ane = { path = "crates/ane-miner" }
-quip-solver-core = "0.0.16-rc2"
+quip-solver-core = "0.0.18-rc2"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync"] }
@@ -55,11 +71,18 @@ toml = "0.8"
 # command-buffer timestamps (no accessor in metal-rs 0.33).
 rayon = "1.10"
 objc = "0.2"
+# `quip-metal-bench` publishes each cell from its own temporary file.
+tempfile = "3.27.0"
 
 # Opt-in coverage that takes more than ten seconds in a debug build. A plain
 # `cargo test` marks these tests `#[ignore]`; `--features long-tests` runs them.
 [features]
 long-tests = []
+# Compiles the measurement, calibration, and profiling drivers. Each one stays
+# `#[ignore]`: select it by name and pass `--ignored`, for example
+# `cargo test --release --features measurements --test pm1_rates --
+# --ignored --nocapture`. A plain `cargo test` does not register them.
+measurements = []
 
 # The transitive block 0.1.6 crate declares an uninhabited extern static.
 # Keep its API and implementation, with an inhabited opaque FFI type.
@@ -67,10 +90,11 @@ long-tests = []
 block = { path = "vendor/block" }
 
 [dev-dependencies]
-quip-solver-conformance = "0.0.16-rc2"
+quip-solver-conformance = "0.0.18-rc2"
+# Hashes of the descent parity fixture, the version the core crate already locks.
+blake3 = "=1.8.5"
 tonic = "=0.12.3"
 tokio-stream = { version = "=0.1.19", features = ["net"] }
-tempfile = "3.27.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync", "process"] }
 # Property tests in the unit tests of `src/streaming.rs` and `src/sampler.rs`.
 proptest = "1.11"

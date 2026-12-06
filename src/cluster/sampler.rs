@@ -150,6 +150,14 @@ impl ClusterGovernor for MetalSa {
 }
 
 impl Sampler for MetalSa {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        self.0.beta_ladder(graph, params)
+    }
+
     fn sample(
         &self,
         graph: &IsingGraph,
@@ -348,7 +356,11 @@ fn structure_z(moments: &mut (f64, f64, f64), score: f64) -> Option<f64> {
     let weight = (n + 1.0).min(STRUCTURE_WINDOW);
     let rate = 1.0 / weight;
     let delta = score - mean;
-    *moments = (weight, mean + rate * delta, (1.0 - rate) * (variance + rate * delta * delta));
+    *moments = (
+        weight,
+        mean + rate * delta,
+        (1.0 - rate) * (variance + rate * delta * delta),
+    );
     z
 }
 
@@ -372,7 +384,10 @@ impl PipelineStats {
             .and_then(|v| v.parse().ok())
             .unwrap_or(STAGE1_Z);
         let z = structure_z(
-            &mut self.stage1_moments.lock().unwrap_or_else(|p| p.into_inner()),
+            &mut self
+                .stage1_moments
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
             score,
         );
         let pass = z.is_none_or(|z| z <= cut);
@@ -490,7 +505,8 @@ pub struct OtsukaSampler<D = ClusterDevice, S = MetalSa> {
 impl OtsukaSampler {
     /// Open the cluster kernel on Metal device `device`, and bind the SA
     /// engine of `quip-metal-sa` to the same device. The SA engine opens on
-    /// first use, unless `check` opens it now.
+    /// first use, unless `check` opens it now. `stall` sets the SA stream's
+    /// no-completion watchdog.
     ///
     /// # Errors
     /// The cluster device or kernel fails to open, or `check` fails.
@@ -499,11 +515,12 @@ impl OtsukaSampler {
         utilization: u32,
         yielding: bool,
         check: bool,
+        stall: crate::streaming::StallPolicy,
     ) -> Result<Self, OpenError> {
         let cluster =
             ClusterDevice::open(device).map_err(|e| OpenError(format!("cluster device: {e}")))?;
         let limits = cluster.limits();
-        let sa = CombinedSampler::new(Kernel::Sa, device, utilization, yielding);
+        let sa = CombinedSampler::new(Kernel::Sa, device, utilization, yielding).with_stall(stall);
         if check {
             sa.check()?;
         }
@@ -1439,7 +1456,10 @@ struct LeaseReport<'a> {
 
 #[derive(Default)]
 struct ReportState {
-    sent: Option<u64>,
+    /// The index and best energy of the salt last pushed. A later salt that
+    /// beats it is pushed too, so the lease's best energy is always one it
+    /// reported.
+    sent: Option<(u64, i64)>,
     held: Option<HeldSalt>,
     active: std::collections::BTreeMap<u64, HeldSalt>,
     completed: std::collections::HashSet<u64>,
@@ -1500,10 +1520,11 @@ impl ReportState {
         let Some(best) = best else {
             return vec![];
         };
-        self.sent = Some(best.index);
+        self.sent = Some((best.index, best.best));
+        let sent_index = best.index;
         let mut actions = vec![ReportAction::Push(best, true)];
         if let Some(held) = self.held.take() {
-            if Some(held.index) != self.sent {
+            if held.index != sent_index {
                 actions.push(ReportAction::Screen(held.index, held.best));
             }
         }
@@ -1524,15 +1545,21 @@ impl ReportState {
         let mut actions = self.refresh(target);
         self.completed.insert(index);
         let candidate = self.active.remove(&index);
-        if self.sent == Some(index) {
+        if self.sent.is_some_and(|(sent, _)| sent == index) {
             return actions;
         }
         let Some(candidate) = candidate else {
             actions.push(ReportAction::Screen(index, i64::MAX));
             return actions;
         };
-        if self.sent.is_some() {
-            actions.push(ReportAction::Screen(index, candidate.best));
+        if let Some((_, sent_best)) = self.sent {
+            if candidate.best < sent_best {
+                let qualifying = target.is_some_and(|target| candidate.best < target);
+                self.sent = Some((index, candidate.best));
+                actions.push(ReportAction::Push(candidate, qualifying));
+            } else {
+                actions.push(ReportAction::Screen(index, candidate.best));
+            }
         } else if self.held.as_ref().is_none_or(|held| {
             candidate.best < held.best
                 || (candidate.best == held.best && candidate.full && !held.full)
@@ -1610,7 +1637,7 @@ impl<'a> LeaseReport<'a> {
                     .out
                     .target_energy_milli()
                     .is_some_and(|target| held.best < target);
-                state.sent = Some(held.index);
+                state.sent = Some((held.index, held.best));
                 self.deliver(vec![ReportAction::Push(held, qualifying)]);
             }
         }
@@ -2094,6 +2121,14 @@ fn sample_error(error: ClusterDeviceError) -> SampleError {
 }
 
 impl<D: ClusterBackend, S: Sampler + ClusterGovernor> Sampler for OtsukaSampler<D, S> {
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        self.sa.beta_ladder(graph, params)
+    }
+
     fn sample(
         &self,
         graph: &IsingGraph,
@@ -2386,6 +2421,29 @@ mod tests {
         let actions = state.refresh(Some(-120));
         assert!(matches!(&actions[0], super::ReportAction::Push(salt, true) if salt.index == 1));
         assert!(matches!(&actions[1], super::ReportAction::Screen(2, -110)));
+    }
+
+    #[test]
+    fn a_salt_that_beats_the_sent_proof_is_pushed_not_screened() {
+        let mut state = super::ReportState::default();
+        state.retain(1, read(-100), false);
+        let actions = state.refresh(Some(-90));
+        assert!(matches!(&actions[..], [super::ReportAction::Push(salt, true)] if salt.index == 1));
+        // A worse salt is screened with its own energy.
+        let actions = state.finish_salt(2, read(-95), true, Some(-90));
+        assert!(matches!(
+            &actions[..],
+            [super::ReportAction::Screen(2, -95)]
+        ));
+        // A better salt is pushed, so the lease's best energy is one it reported.
+        let actions = state.finish_salt(3, read(-120), true, Some(-90));
+        assert!(
+            matches!(&actions[..], [super::ReportAction::Push(salt, true)] if salt.index == 3 && salt.best == -120)
+        );
+        assert!(matches!(
+            &state.finish_salt(4, read(-110), true, Some(-90))[..],
+            [super::ReportAction::Screen(4, -110)]
+        ));
     }
 
     #[test]

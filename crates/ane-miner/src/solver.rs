@@ -199,6 +199,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: Some((0.2, 2.0)),
             seed: 0x1234_5678,
+            ..Default::default()
         }
     }
 
@@ -601,6 +602,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: None,
             seed: 123,
+            ..Default::default()
         };
         let output = solve_in_process(&graph, &parameters).unwrap();
         eprintln!(

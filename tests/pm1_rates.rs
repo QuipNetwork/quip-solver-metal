@@ -5,7 +5,7 @@
 //! after comparison of the int8 path. Run on an idle host:
 //!
 //! ```sh
-//! cargo test --release --test pm1_rates -- --ignored --nocapture
+//! cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
 //! ```
 //!
 //! `QUIP_PM1_SCALE=wide` multiplies every coefficient by 1.5 so the same jobs
@@ -14,17 +14,25 @@
 //! the milli grid, so the jobs run on the kernels with a Float32 build.
 //! `QUIP_PM1_KERNEL=Msa` (or `Sa`, `Gibbs`) runs only that kernel.
 
+#[cfg(feature = "measurements")]
 use std::io::{self, Write};
+#[cfg(feature = "measurements")]
 use std::time::Instant;
 
+#[cfg(feature = "measurements")]
 use quip_solver_core::SampleParams;
+#[cfg(feature = "measurements")]
 use quip_solver_metal::metal_device::MetalDevice;
+#[cfg(feature = "measurements")]
 use quip_solver_metal::sampler::{sample_ising, Kernel};
-use quip_solver_metal::{IsingGraph, SamplerResult};
+#[cfg(feature = "measurements")]
+use quip_solver_metal::IsingGraph;
+use quip_solver_metal::SamplerResult;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+#[cfg(feature = "measurements")]
 fn edges() -> Vec<(usize, usize)> {
     include_str!("fixtures/advantage2-system1.edges")
         .lines()
@@ -36,6 +44,7 @@ fn edges() -> Vec<(usize, usize)> {
         .collect()
 }
 
+#[cfg(feature = "measurements")]
 fn pm1_job(edges: &[(usize, usize)], seed: u64, scale: f64) -> IsingGraph {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut sign = || {
@@ -69,12 +78,10 @@ fn digest_uses_little_endian_energy_then_spins() {
         energy_milli: -1234,
         spins: vec![-1, 1],
     };
-    assert_eq!(
-        digest_read(0xcbf2_9ce4_8422_2325, &read),
-        0xd053_f08c_e477_cea4
-    );
+    assert_eq!(digest_read(FNV_OFFSET_BASIS, &read), 0xd053_f08c_e477_cea4);
 }
 
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "minutes of device time; see the module comment"]
 fn pm1_rates() {

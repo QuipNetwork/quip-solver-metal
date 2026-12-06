@@ -24,11 +24,11 @@ The working tree was `c04a06c` with this change applied. The runs were sequentia
 `QUIP_PM1_SCALE=float` multiplies every coefficient of the ±1 jobs by 1.0005. Each coefficient is then off the milli grid, so the classifier selects Float32, and the jobs run on the `QUIP_FLOAT` build of `kernels/sa.metal`. The jobs keep the topology, the signs, and the read and sweep counts of the int8 run.
 
 ```sh
-cargo test --release --test pm1_rates --no-run
+cargo test --release --features measurements --test pm1_rates --no-run
 uptime
-cargo test --release --test pm1_rates -- --ignored --nocapture
+cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
 uptime
-QUIP_PM1_SCALE=float cargo test --release --test pm1_rates -- --ignored --nocapture
+QUIP_PM1_SCALE=float cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
 ```
 
 ### Raw measurements
@@ -94,11 +94,11 @@ The host was an Apple M4 Max with 16 logical CPUs and 128 GiB of memory. Other s
 The method is the method of the Simulated annealing section. The working tree was `0c31d25` with this change applied. The runs were sequential in one supervised script. `QUIP_PM1_SCALE=float` now runs both SA and Gibbs.
 
 ```sh
-cargo test --release --test pm1_rates --no-run
+cargo test --release --features measurements --test pm1_rates --no-run
 uptime
-cargo test --release --test pm1_rates -- --ignored --nocapture
+cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
 uptime
-QUIP_PM1_SCALE=float cargo test --release --test pm1_rates -- --ignored --nocapture
+QUIP_PM1_SCALE=float cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture
 ```
 
 ### Raw measurements
@@ -154,13 +154,13 @@ The load averages before the weighted and the Float32 runs differ by less than 0
 The working tree was `4f0aabf` with this change applied. The method is the method of the Simulated annealing section, with one addition. `QUIP_PM1_KERNEL=Msa` runs only the MSA kernel. `QUIP_PM1_SCALE=wide` multiplies every coefficient by 1.5, so the jobs run on the weighted lane. `QUIP_PM1_SCALE=float` multiplies every coefficient by 1.0005, so the jobs run on the Float32 build.
 
 ```sh
-cargo test --release --test pm1_rates --no-run
+cargo test --release --features measurements --test pm1_rates --no-run
 uptime
-QUIP_PM1_KERNEL=Msa cargo test --release --test pm1_rates -- --ignored --nocapture pm1_rates
+QUIP_PM1_KERNEL=Msa cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture pm1_rates
 uptime
-QUIP_PM1_SCALE=wide QUIP_PM1_KERNEL=Msa cargo test --release --test pm1_rates -- --ignored --nocapture pm1_rates
+QUIP_PM1_SCALE=wide QUIP_PM1_KERNEL=Msa cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture pm1_rates
 uptime
-QUIP_PM1_SCALE=float QUIP_PM1_KERNEL=Msa cargo test --release --test pm1_rates -- --ignored --nocapture pm1_rates
+QUIP_PM1_SCALE=float QUIP_PM1_KERNEL=Msa cargo test --release --features measurements --test pm1_rates -- --ignored --nocapture pm1_rates
 ```
 
 The script ran twice in sequence.

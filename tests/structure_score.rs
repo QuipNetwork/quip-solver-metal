@@ -10,7 +10,9 @@ use quip_solver_core::ising_generators::{
 };
 use quip_solver_metal::cluster::structure::{Structure, DEFAULT_WEIGHTS};
 use quip_solver_metal::cluster::Model;
+#[cfg(feature = "measurements")]
 use std::fmt::Write as _;
+#[cfg(feature = "measurements")]
 use std::time::Instant;
 
 fn structure(inst: &Instance) -> Structure {
@@ -81,11 +83,13 @@ fn the_score_is_deterministic_and_separates_salts() {
 }
 
 /// The label and nonce of one replay instance.
+#[cfg(feature = "measurements")]
 type Block = (String, [u8; 32]);
 
 /// A replay file: `params <hex>`, `nodes ...`, `edges u,v ...`, and
 /// `block <id> <energy> <target> <nonce hex>` lines, as `harness_instances`
 /// in `tests/cluster_device.rs` reads them.
+#[cfg(feature = "measurements")]
 fn replay(path: &str) -> (Vec<u8>, BaseTopology, Vec<Block>) {
     let text = std::fs::read_to_string(path).unwrap();
     let hex = |h: &str| -> Vec<u8> {
@@ -123,6 +127,7 @@ fn replay(path: &str) -> (Vec<u8>, BaseTopology, Vec<Block>) {
 /// random nonces (default 2,000) of the same recipe and topology, labelled
 /// `r<n>`. Generation and scoring run on `STRUCTURE_THREADS` threads
 /// (default 8); the test prints the scoring rate.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: about a minute of CPU"]
 #[expect(clippy::print_stderr, reason = "report the scoring rate")]

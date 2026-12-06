@@ -11,7 +11,7 @@
 //! [`Draw`], as its lease nonce ([`key_words`]): the kernel then draws the
 //! couplings itself, as `quip_protocol::chacha8::draw_ising` does.
 
-use crate::metal_device::MetalDevice;
+use crate::metal_device::{MetalDevice, PipelineId};
 use crate::sampler::{self, BufferPool, CachedTopology, SampleError, MSA_THREADS};
 use crate::{IsingGraph, SamplerResult};
 use metal::MTLSize;
@@ -169,18 +169,19 @@ impl ScreenBank {
             .map(|(index, bytes)| Ok((index, device.buffer_pool.take(&device.device, bytes)?)))
             .collect::<Result<_, SampleError>>()?;
         let pairs: Vec<[u32; 2]> = cached.topo.edge_pos.iter().map(|&(a, b)| [a, b]).collect();
-        let edge_pos = sampler::checked_buffer(device.device.new_buffer_with_data(
-            pairs.as_ptr().cast(),
-            (std::mem::size_of_val(pairs.as_slice()) as u64).max(8),
-            metal::MTLResourceOptions::StorageModeShared,
-        ))?;
+        let edge_pos = sampler::checked_buffer(if pairs.is_empty() {
+            device.try_zeroed_buffer(8)
+        } else {
+            device.try_buffer_from_slice(&pairs)
+        })?;
+        let pipeline = device.pipeline(PipelineId::MsaScreen)?;
         let threads = MSA_THREADS
-            .min(device.msa_screen.max_total_threads_per_threadgroup() as usize)
+            .min(pipeline.max_total_threads_per_threadgroup() as usize)
             .max(1);
         let mut bank = Self {
             cached,
             pool: Arc::clone(&device.buffer_pool),
-            pipeline: device.msa_screen.clone(),
+            pipeline: pipeline.clone(),
             edge_pos,
             buffers,
             stages: Vec::with_capacity(schedules.len()),
@@ -686,6 +687,79 @@ mod tests {
         assert_eq!(command.status(), metal::MTLCommandBufferStatus::Completed);
     }
 
+    /// Lease screens of the zero-field ring 0-1-2-3-0 at fixed beta 0.3:
+    /// every model slot of each word holds the same nonce, so a word is 32
+    /// reads of one model. Returns the ground reads of each word and the
+    /// exact Boltzmann ground probability.
+    fn ring_ground_counts(device: &MetalDevice) -> (Vec<usize>, f64) {
+        const BETA: f32 = 0.3;
+        const SEEDS: u32 = 8;
+        const WORDS: u32 = 48;
+        let nonce = [0x5a; 32];
+        let ring = IsingGraph::new(
+            vec![0.0; 4],
+            vec![1.0; 4],
+            vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+        );
+        let draw = Draw {
+            first_word: 4,
+            allowed_j: vec![-1, 1],
+        };
+        let (_, j) = crate::draw::draw_units(nonce, 4, 4, &[0], &draw.allowed_j).unwrap();
+        let j: Vec<f64> = j.iter().map(|&v| f64::from(v)).collect();
+        let energies: Vec<i64> = (0..16u32)
+            .map(|b| {
+                let spins: Vec<i8> = (0..4)
+                    .map(|i| if b >> i & 1 == 1 { 1 } else { -1 })
+                    .collect();
+                energy_milli(&spins, &ring.h, &j, &ring.edges)
+            })
+            .collect();
+        let ground = *energies.iter().min().unwrap();
+        assert_eq!(ground, -4_000, "the ring's lease draw is unfrustrated");
+        // Weights in whole energy units, relative to the ground state.
+        let weight = |e: i64| (-f64::from(BETA) * (e - ground) as f64 / 1000.0).exp();
+        let z: f64 = energies.iter().map(|&e| weight(e)).sum();
+        let p = energies.iter().filter(|&&e| e == ground).count() as f64 / z;
+
+        let cached = device
+            .topology_cache
+            .get_or_build(device, &ring, true)
+            .unwrap();
+        let key = key_words(nonce);
+        let rows = vec![key.as_slice(); GROUPS];
+        let schedule = [BETA; 256];
+        let mut bank =
+            ScreenBank::new(device, &ring, WORDS as usize, &[&schedule], Some(&draw)).unwrap();
+        let mut counts = Vec::new();
+        for s in 0..SEEDS {
+            // `push` stores `seed.max(1)`: distinct word seeds start at 1.
+            bank.clear();
+            for w in 0..WORDS {
+                bank.push(0, 1 + WORDS * s + w, &rows).unwrap();
+            }
+            run(device, &bank);
+            for w in 0..WORDS as usize {
+                let masks = bank.masks(w).unwrap();
+                for (e, &(ij, ji)) in cached.topo.edge_pos.iter().enumerate() {
+                    let expected = if j[e] < 0.0 { 0xff } else { 0 };
+                    for slot in [ij, ji] {
+                        assert_eq!(masks[slot as usize], expected, "seed {s} word {w} edge {e}");
+                    }
+                }
+                counts.push(
+                    (0..GROUPS)
+                        .map(|g| {
+                            let lanes = bank.energies(w, g).unwrap();
+                            lanes.iter().filter(|&&e| e == ground).count()
+                        })
+                        .sum(),
+                );
+            }
+        }
+        (counts, p)
+    }
+
     #[test]
     fn sign_bits_mark_negative_couplings() {
         let bits = sign_bits(&[
@@ -696,7 +770,9 @@ mod tests {
     }
 
     /// Every lane's device energy is its decoded spins' energy under its own
-    /// model, for a full word and for a partial one.
+    /// model, for a full word and for a partial one. At a fixed beta, the
+    /// 32 reads of one lease model in a word scatter as independent
+    /// Boltzmann samples.
     #[test]
     fn lane_energies_match_each_lanes_model() {
         if MetalDevice::device_count() == 0 {
@@ -735,6 +811,142 @@ mod tests {
                 }
             }
         }
+
+        // The screen draws as the batch CSR entry does: with eight identical
+        // models and the batch's 32-bit word seed, read r of model g is batch
+        // lane g + 8 r on each resident parity case. A repeated dispatch
+        // replays itself, and every energy is the host score.
+        for case in crate::slots::resident_parity_cases(&device) {
+            let crate::slots::ParityCase {
+                graph,
+                schedule,
+                word_seed,
+                batch,
+            } = case;
+            let bits = sign_bits(&units(&graph));
+            let models = vec![bits.as_slice(); GROUPS];
+            let mut bank = ScreenBank::new(&device, &graph, 1, &[&schedule], None).unwrap();
+            bank.push(0, word_seed, &models).unwrap();
+            let n = graph.num_nodes();
+            let screen = |bank: &ScreenBank| {
+                run(&device, bank);
+                (0..GROUPS)
+                    .map(|g| {
+                        let energies = bank.energies(0, g).unwrap();
+                        let reads: Vec<_> =
+                            (0..READS).map(|r| bank.spins(0, g, r).unwrap()).collect();
+                        (energies, reads)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let first = screen(&bank);
+            assert_eq!(first, screen(&bank), "{n} nodes");
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for (g, (energies, reads)) in first.iter().enumerate() {
+                for (r, spins) in reads.iter().enumerate() {
+                    let lane = &batch[g + GROUPS * r];
+                    assert_eq!(*spins, lane.spins, "{n} nodes, model {g} read {r}");
+                    assert_eq!(energies[r], lane.energy_milli, "{n} nodes");
+                    assert_eq!(
+                        energies[r],
+                        energy_milli(spins, &graph.h, &graph.j, &graph.edges)
+                    );
+                    for byte in spins
+                        .iter()
+                        .map(|&s| s.to_le_bytes()[0])
+                        .chain(energies[r].to_le_bytes())
+                    {
+                        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+            #[expect(clippy::print_stderr, reason = "records the fixed-seed fingerprint")]
+            {
+                eprintln!("screen word at {n} nodes: fingerprint {hash:#018x}");
+            }
+
+            // `Screener::harvest` gates the same word: a model passes where
+            // its batch minimum is at or below the gate. At the median minimum
+            // that model's minimum equals the gate, and one milli lower it is
+            // above the gate.
+            let minima: Vec<i64> = (0..GROUPS)
+                .map(|g| {
+                    (0..READS)
+                        .map(|r| batch[g + GROUPS * r].energy_milli)
+                        .min()
+                        .unwrap()
+                })
+                .collect();
+            let mut sorted = minima.clone();
+            sorted.sort_unstable();
+            let median = sorted[GROUPS / 2];
+            for gate in [median, median - 1] {
+                let mut screener =
+                    Screener::new(&device, &graph, &[&schedule], &[gate], None).unwrap();
+                screener.banks[0].push(0, word_seed, &models).unwrap();
+                let entries = (0..GROUPS)
+                    .map(|g| Entry {
+                        item: g,
+                        bits: bits.clone(),
+                        queued: Instant::now(),
+                    })
+                    .collect();
+                screener.loaded[0].push((0, entries));
+                screener.commit(0, &device.queue).unwrap();
+                let (verdicts, _) = screener.harvest(0, |_, _| false).unwrap();
+                let got: Vec<(usize, bool, i64)> = verdicts
+                    .into_iter()
+                    .map(|verdict| match verdict {
+                        Verdict::Passed { item, best } => (item, true, best),
+                        Verdict::Failed {
+                            item, stage, best, ..
+                        } => {
+                            assert_eq!(stage, 0);
+                            (item, false, best)
+                        }
+                        Verdict::Kept { .. } => panic!("a one-stage screen keeps no model"),
+                    })
+                    .collect();
+                let expected: Vec<(usize, bool, i64)> = minima
+                    .iter()
+                    .enumerate()
+                    .map(|(g, &best)| (g, best <= gate, best))
+                    .collect();
+                assert_eq!(got, expected, "{n} nodes, gate {gate}");
+            }
+        }
+
+        // Reads with a shared draw move together once their states match,
+        // so whole words agree even where the pooled ground share is right. The per-word statistic has mean 1 and standard deviation
+        // sqrt(2 / words), about 0.07 at 384 words: 1.5 is seven of them.
+        let (counts, p) = ring_ground_counts(&device);
+        assert!((0.05..0.95).contains(&p), "ground share {p}");
+        let lanes = sampler::MSA_LANES as f64;
+        let total = counts.len() as f64 * lanes;
+        let share = counts.iter().sum::<usize>() as f64 / total;
+        let tolerance = 4.0 * (p * (1.0 - p) / total).sqrt();
+        let variance = lanes * p * (1.0 - p);
+        let dispersion = counts
+            .iter()
+            .map(|&k| (k as f64 - lanes * p).powi(2) / variance)
+            .sum::<f64>()
+            / counts.len() as f64;
+        #[expect(clippy::print_stderr, reason = "records the screen statistics")]
+        {
+            eprintln!(
+                "ring screen: share {share:.4} (tolerance {tolerance:.4}), Boltzmann {p:.4}, \
+                 dispersion {dispersion:.3} over {} words",
+                counts.len()
+            );
+        }
+        assert!(
+            (share - p).abs() < tolerance,
+            "screen ground share {share:.4}, Boltzmann {p:.4}"
+        );
+        assert!(
+            dispersion < 1.5,
+            "screen reads of a nonce merge: dispersion {dispersion:.3}"
+        );
     }
 
     /// In draw mode the device builds, from each lease nonce, the same
@@ -816,8 +1028,9 @@ mod tests {
     ///
     /// ```text
     /// QUIP_TRACE_PROBLEMS=dir QUIP_TRACE_OUT=screen.csv QUIP_TRACE_SWEEPS=16 \
-    ///   QUIP_TRACE_SEEDS=2 cargo test --release --lib screen_trace -- --ignored --nocapture
+    ///   QUIP_TRACE_SEEDS=2 cargo test --release --features measurements --lib screen_trace -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device and QUIP_TRACE_PROBLEMS"]
     #[expect(clippy::print_stderr, reason = "the trace reports progress on stderr")]
@@ -868,6 +1081,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: None,
             seed: 1,
+            ..Default::default()
         };
         let (schedule, _, _) = crate::cascade::segment_schedule(&graph, &params, &[]);
         let device = MetalDevice::open(0).expect("Metal device 0");
@@ -907,8 +1121,9 @@ mod tests {
     /// sweep count in `QUIP_BENCH_SWEEPS`.
     ///
     /// ```text
-    /// cargo test --release --lib screen_bench -- --ignored --nocapture
+    /// cargo test --release --features measurements --lib screen_bench -- --ignored --nocapture
     /// ```
+    #[cfg(feature = "measurements")]
     #[test]
     #[ignore = "needs a Metal device; a benchmark"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports on stderr")]

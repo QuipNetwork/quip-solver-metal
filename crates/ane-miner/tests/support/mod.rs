@@ -15,6 +15,7 @@ use quip_solver_core::quip_proto::v1::{
 };
 use quip_solver_core::quip_protocol::{
     scoring::energy_milli,
+    session::PROTOCOL_VERSION,
     wire::{decode_i32_le, decode_spins_packed},
 };
 use tokio::net::UnixListener;
@@ -140,6 +141,9 @@ impl Session {
         Self {
             report: DriverReport {
                 lease: None,
+                iqm: None,
+                calibrate_deadline_ms: None,
+                calibrate_dones: Vec::new(),
                 handshake_ok: false,
                 hello: None,
                 ready_received: false,
@@ -150,6 +154,7 @@ impl Session {
                 statuses: Vec::new(),
                 cancel_acked: false,
                 ping_acked: false,
+                limit_probe_sent: false,
                 capabilities_received: None,
                 cancelled_watermark: 0,
                 fatal: None,
@@ -216,6 +221,7 @@ impl Session {
             generation,
             deadline_ms,
             ising: Some(ising),
+            iqm: None,
             provenance: None,
             generator: None,
         }))
@@ -265,7 +271,7 @@ impl Session {
                 self.report.handshake_ok = hello
                     .capabilities
                     .as_ref()
-                    .is_some_and(|c| c.protocol_version == 2)
+                    .is_some_and(|c| c.protocol_version == PROTOCOL_VERSION)
                     && hello.session_token == "test-token";
                 self.report.hello = Some(hello);
             }
@@ -284,7 +290,7 @@ impl Session {
             miner_msg::Msg::Fatal(fatal) => {
                 self.report.fatal = Some((fatal.exit_code as i32, fatal.reason));
             }
-            miner_msg::Msg::LeaseDone(_) => {} // leases are not exercised by these tests
+            miner_msg::Msg::LeaseDone(_) | miner_msg::Msg::CalibrateDone(_) => {} // leases and calibration are not exercised by these tests
             miner_msg::Msg::Result(result) => {
                 let DispatchedProblem {
                     ising,

@@ -682,7 +682,10 @@ pub(super) fn binary_digest() -> Option<String> {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    Some(format!("{hash:016x}-{}", std::env::current_exe().ok()?.metadata().ok()?.len()))
+    Some(format!(
+        "{hash:016x}-{}",
+        std::env::current_exe().ok()?.metadata().ok()?.len()
+    ))
 }
 
 impl ShapeEvidence {
@@ -822,7 +825,11 @@ mod tests {
 
     #[test]
     fn shape_proof_records_the_running_binary() {
-        let runs = [(-100, vec![-99, -101]), (-100, vec![-98, -100]), (-100, vec![-100, -102])];
+        let runs = [
+            (-100, vec![-99, -101]),
+            (-100, vec![-98, -100]),
+            (-100, vec![-100, -102]),
+        ];
         let proof = ShapeEvidence::from_replays(&runs).unwrap();
         assert!(proof.binary.is_some());
         assert_eq!(proof.binary, binary_digest());
@@ -833,7 +840,10 @@ mod tests {
         // Calibration produced class probabilities from 1e-6 to 0.2. A linear
         // fit on raw probability let the one large value set the slope.
         let mut fit = Regression::default();
-        for (i, p) in [1e-6, 4e-6, 2e-5, 5e-5, 1e-4, 3e-4, 4e-4, 6e-6].iter().enumerate() {
+        for (i, p) in [1e-6, 4e-6, 2e-5, 5e-5, 1e-4, 3e-4, 4e-4, 6e-6]
+            .iter()
+            .enumerate()
+        {
             fit.add(log_odds(*p), -5_070_000.0 - 1_000.0 * i as f64, false);
         }
         let predicted = fit.predict(log_odds(0.2)).unwrap();
@@ -853,7 +863,10 @@ mod tests {
         let target = -5_089_000.0;
         let weak = fit.chance(2.0, target).unwrap();
         let strong = fit.chance(18.0, target).unwrap();
-        assert!(weak < 1e-6 && strong > 0.1 && strong < 0.9, "{weak} {strong}");
+        assert!(
+            weak < 1e-6 && strong > 0.1 && strong < 0.9,
+            "{weak} {strong}"
+        );
         assert!((normal_cdf(0.0) - 0.5).abs() < 1e-7);
         assert!((normal_cdf(-1.96) - 0.025).abs() < 1e-4);
         assert!((normal_cdf(1.96) - 0.975).abs() < 1e-4);

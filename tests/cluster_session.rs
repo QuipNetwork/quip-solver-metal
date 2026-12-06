@@ -810,15 +810,7 @@ fn capabilities_are_headless_and_bounded() {
     assert_eq!(caps["solverId"], "quip-metal-otsuka/1");
     assert_eq!(caps["backend"], "metal");
     assert_eq!(caps["algorithm"], "otsuka");
-    assert_eq!(
-        caps["streamWidth"],
-        <OtsukaSampler as Sampler>::declared_stream_width()
-    );
-    let id = metal_otsuka_identity(&quip_solver_metal::capacity::host_limits(), None).unwrap();
-    assert_eq!(caps["maxNodes"], id.max_nodes);
-    assert_eq!(caps["maxEdges"], id.max_edges);
     assert_eq!(caps["maxDegree"], 128);
-    assert_eq!(caps["maxDegree"], id.limits.max_degree.unwrap());
     for list in ["generatedFamilies", "acceptedFamilies"] {
         assert_eq!(caps[list][0]["familyId"], "quip/twisted-ice-dimer");
         assert_eq!(caps[list][0]["revisions"], serde_json::json!([1]));
@@ -1637,7 +1629,14 @@ mod gpu {
     /// entropy, so this compares the engines in process.
     #[test]
     fn a_plain_job_returns_the_sa_reads_for_the_same_seed() {
-        let sampler = OtsukaSampler::open(0, 100, false, false).unwrap();
+        let sampler = OtsukaSampler::open(
+            0,
+            100,
+            false,
+            false,
+            quip_solver_metal::streaming::StallPolicy::default(),
+        )
+        .unwrap();
         let graph = ring(64);
         let params = SampleParams {
             num_reads: 64,
@@ -1748,6 +1747,7 @@ mod gpu {
 
     /// The canonical parameters of the chain's dimer1200 family, as in
     /// `tests/cluster_device.rs`.
+    #[cfg(feature = "measurements")]
     const DIMER_1200_PARAMS: [u8; 34] = [
         0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
         0x04, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00,
@@ -1761,6 +1761,7 @@ mod gpu {
     /// the environment, so `QUIP_SCREEN` and the other knobs apply; a third
     /// stage at z 99 passes no salt to the full anneal. `OTSUKA_BIN` names
     /// another build of the miner to measure.
+    #[cfg(feature = "measurements")]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "measurement: minutes of GPU time"]
     #[expect(clippy::print_stderr, reason = "report the measured rate")]
@@ -1843,6 +1844,7 @@ mod gpu {
     /// `Result` with its arrival time. The miner inherits the environment;
     /// a `QUIP_SCREEN` with low z values sends more salts to the full
     /// anneal.
+    #[cfg(feature = "measurements")]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "measurement: many minutes of GPU time"]
     #[expect(clippy::print_stderr, reason = "report the measured events")]

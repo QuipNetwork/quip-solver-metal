@@ -56,17 +56,18 @@ Supervise the batch with taskd.
 The GPU tests use 128 reads, 8,192 sweeps, 64 beta steps, and seed 42 for every proven model.
 `tests/real_models.rs` runs the SA, Gibbs, and MSA kernels on the automatic path.
 Each node has at most 55 edges, so that path uses sparse storage.
-`tests/sa_dense.rs`, `tests/gibbs_dense.rs`, and `tests/msa_dense.rs` force dense storage and check the storage tier.
+`tests/dense_kernels.rs` forces dense storage on all three kernels for the first six models and checks the storage tier.
+`tests/sa_dense.rs`, `tests/gibbs_dense.rs`, and `tests/msa_dense.rs` do the same for the later models.
 The energy tolerance is `1e-6 * max(1, abs(proven_energy))`.
 
 Run the tests on a Mac with a Metal device:
 
 ```sh
-cargo test --test real_models --test sa_dense --test gibbs_dense --test msa_dense -- --test-threads=1
-cargo test --features long-tests --test real_models --test sa_dense --test gibbs_dense --test msa_dense -- --test-threads=1
+cargo test --test real_models --test dense_kernels -- --test-threads=1
+cargo test --features long-tests --test real_models --test sa_dense --test gibbs_dense -- --test-threads=1
 ```
 
-The second command adds the later SA and Gibbs fixtures, which take minutes.
+The second command adds the later SA and Gibbs fixtures, which take minutes, and a third MSA fixture on the automatic path.
 The later MSA fixtures carry a plain `#[ignore]`, and `long-tests` does not run them.
 Run them with this command:
 

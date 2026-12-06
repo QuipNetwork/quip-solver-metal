@@ -6,19 +6,27 @@
 #[path = "support/structure_reference.rs"]
 mod reference;
 
+#[cfg(feature = "measurements")]
 use quip_solver_core::ising_generators::{
     descriptor::{admit, params_digest, AdvertisedLimits},
     family::{admit_topology, generate_instance},
     ice::TWISTED_DIMER_V1,
 };
-use quip_solver_metal::cluster::{calibrate::Replay, structure::Structure, Model};
+#[cfg(feature = "measurements")]
+use quip_solver_metal::cluster::calibrate::Replay;
+use quip_solver_metal::cluster::{structure::Structure, Model};
+#[cfg(feature = "measurements")]
 use std::hint::black_box;
+use std::sync::Barrier;
+#[cfg(feature = "measurements")]
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Barrier, Mutex,
+    Mutex,
 };
+#[cfg(feature = "measurements")]
 use std::time::Instant;
 
+#[cfg(feature = "measurements")]
 fn replay() -> Replay {
     let path = std::env::var("SCREENPERF_REPLAY").expect("set SCREENPERF_REPLAY to a replay file");
     Replay::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
@@ -37,10 +45,12 @@ fn nonce(index: usize) -> [u8; 32] {
     nonce
 }
 
+#[cfg(feature = "measurements")]
 fn setting(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |s| s.parse().unwrap())
 }
 
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "phase profile on an external replay"]
 #[expect(clippy::print_stderr, reason = "requested phase timings")]
@@ -73,6 +83,7 @@ fn profile_structure() {
     );
 }
 
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "CPU throughput measurement on an external replay"]
 #[expect(clippy::print_stderr, reason = "requested benchmark timings")]
@@ -210,6 +221,7 @@ fn assert_structure(model: Model<'_>) {
     }
 }
 
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "2,000 replay nonces against the original scorer"]
 #[expect(clippy::print_stderr, reason = "requested correctness counts")]
@@ -239,6 +251,7 @@ fn structure_matches_original_on_replay() {
     );
 }
 
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "10,000 complete canonical instance comparisons on an external replay"]
 #[expect(clippy::print_stderr, reason = "requested correctness counts")]

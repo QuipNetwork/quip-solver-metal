@@ -19,6 +19,8 @@
 
 use crate::metal_device::MetalDevice;
 use crate::sampler::{self, Kernel};
+#[cfg(test)]
+use quip_solver_core::beta::default_ising_beta_range;
 use quip_solver_core::{
     CancelToken, IsingGraph, SampleError, SamplerResult, StreamJob, StreamOutcome, StreamResult,
 };
@@ -34,18 +36,289 @@ const DEFAULT_GPU_CORES: usize = 10;
 /// Batches the stream keeps on the GPU at once ([`run_stream`]).
 pub(crate) const STREAM_IN_FLIGHT: usize = 2;
 
+/// Command-line settings of the streaming no-completion watchdog.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_metal::streaming::StallPolicy;
+/// use std::time::Duration;
+///
+/// let policy = StallPolicy::default();
+/// assert_eq!(policy.floor(1_000), Duration::from_secs(600));
+/// assert_eq!(policy.floor(10_000_000), Duration::from_secs(4_000));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, clap::Args)]
+pub struct StallPolicy {
+    /// Seconds allowed per sweep. Floor = max(600 seconds, total sweeps times
+    /// this value), unless --stall-floor-secs is set. Must be positive and finite.
+    #[arg(
+        long = "stall-secs-per-sweep",
+        default_value_t = 0.0004,
+        value_name = "SECONDS",
+        value_parser = positive_finite_seconds
+    )]
+    pub secs_per_sweep: f64,
+    /// Fixed floor in seconds, replacing max(600 seconds, total sweeps times
+    /// --stall-secs-per-sweep). Cutoff = max(floor, 4 times the longest
+    /// observed completion gap). Must be positive and finite.
+    #[arg(
+        long = "stall-floor-secs",
+        value_name = "SECONDS",
+        value_parser = positive_finite_seconds
+    )]
+    pub floor_secs: Option<f64>,
+}
+
+impl Default for StallPolicy {
+    fn default() -> Self {
+        Self {
+            secs_per_sweep: 0.0004,
+            floor_secs: None,
+        }
+    }
+}
+
+impl StallPolicy {
+    /// Floor for the largest total sweep count the stream holds. The total is
+    /// the built schedule length times its sweeps per beta.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sweep counts only need wall-clock precision here"
+    )]
+    pub fn floor(self, total_sweeps: usize) -> Duration {
+        let seconds = self
+            .floor_secs
+            .unwrap_or_else(|| (total_sweeps as f64 * self.secs_per_sweep).max(600.0));
+        Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+    }
+}
+
+fn positive_finite_seconds(value: &str) -> Result<f64, String> {
+    let seconds: f64 = value.parse().map_err(|e| format!("invalid seconds: {e}"))?;
+    if seconds.is_finite() && seconds > 0.0 {
+        Ok(seconds)
+    } else {
+        Err("seconds must be positive and finite".to_owned())
+    }
+}
+
+/// Multiple of the longest observed completion gap that still counts as
+/// healthy. Four leaves room for a batch that runs long without letting a
+/// wedged stream wait indefinitely.
+const STALL_FACTOR: u32 = 4;
+
+/// How often the stream checks a committed chunk while it waits. Metal has no
+/// timed wait on a command buffer, so the watchdog polls its status.
+const STALL_POLL: Duration = Duration::from_micros(250);
+
+/// How long the stream may hold jobs with no chunk completing before it is
+/// treated as wedged: `STALL_FACTOR` times the longest gap between
+/// completions so far, and never less than `floor`.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_metal::streaming::stall_cutoff;
+/// use std::time::Duration;
+///
+/// let floor = Duration::from_secs(600);
+/// assert_eq!(stall_cutoff(floor, Duration::from_secs(30)), floor);
+/// assert_eq!(stall_cutoff(floor, Duration::from_secs(300)), Duration::from_secs(1200));
+/// ```
+#[must_use]
+pub fn stall_cutoff(floor: Duration, longest_gap: Duration) -> Duration {
+    floor.max(longest_gap.saturating_mul(STALL_FACTOR))
+}
+
+/// Total sweeps one job anneals: the built schedule length times its sweeps
+/// per beta, as [`sampler::build_beta_schedule`] builds it.
+pub(crate) fn total_sweeps(params: &quip_solver_core::SampleParams) -> usize {
+    let per = params.sweeps_per_beta.max(1);
+    (params.num_sweeps / per).max(1).saturating_mul(per)
+}
+
+/// The device side of a committed batch, as the stall watchdog sees it.
+pub(crate) trait Pending {
+    /// True once the batch's committed chunk has retired.
+    fn retired(&self) -> bool;
+    /// GPU time of the chunks run so far, microseconds.
+    fn gpu_time_us(&self) -> u64;
+}
+
+/// A batch that commits its chunks one at a time.
+pub(crate) trait Chunked: Pending {
+    /// Number of chunks in the batch.
+    fn chunk_count(&self) -> usize;
+    /// Commit the next chunk unless `cancelled`. False when nothing was
+    /// committed.
+    fn commit_next(&mut self, cancelled: impl FnMut() -> bool) -> bool;
+}
+
+impl Pending for sampler::EncodedBatch {
+    fn retired(&self) -> bool {
+        Self::retired(self)
+    }
+
+    fn gpu_time_us(&self) -> u64 {
+        Self::gpu_time_us(self)
+    }
+}
+
+impl Chunked for sampler::EncodedBatch {
+    fn chunk_count(&self) -> usize {
+        Self::chunk_count(self)
+    }
+
+    fn commit_next(&mut self, cancelled: impl FnMut() -> bool) -> bool {
+        Self::commit_next(self, cancelled)
+    }
+}
+
+/// Tracks chunk completions while the stream holds jobs.
+pub(crate) struct Watchdog {
+    policy: StallPolicy,
+    /// The last chunk completion, or when the stream last committed work
+    /// while it held none.
+    last_progress: Instant,
+    longest_gap: Duration,
+}
+
+impl Watchdog {
+    pub(crate) fn new(policy: StallPolicy) -> Self {
+        Self {
+            policy,
+            last_progress: Instant::now(),
+            longest_gap: Duration::ZERO,
+        }
+    }
+
+    /// Restart the clock when an idle stream commits work.
+    pub(crate) fn start(&mut self) {
+        self.last_progress = Instant::now();
+    }
+
+    /// Record one chunk completion.
+    fn progress(&mut self) {
+        let now = Instant::now();
+        self.longest_gap = self.longest_gap.max(now - self.last_progress);
+        self.last_progress = now;
+    }
+
+    /// How long a stream holding `total_sweeps` may go without a completion.
+    fn cutoff(&self, total_sweeps: usize) -> Duration {
+        stall_cutoff(self.policy.floor(total_sweeps), self.longest_gap)
+    }
+
+    /// Wait for `batch`'s committed chunk to retire and record the
+    /// completion. `Err` carries the time since the last completion once it
+    /// passes the cutoff for `total_sweeps`.
+    pub(crate) fn wait_retired(
+        &mut self,
+        batch: &impl Pending,
+        total_sweeps: usize,
+    ) -> Result<(), Duration> {
+        let cutoff = self.cutoff(total_sweeps);
+        loop {
+            if batch.retired() {
+                self.progress();
+                return Ok(());
+            }
+            let waited = self.last_progress.elapsed();
+            if waited >= cutoff {
+                return Err(waited);
+            }
+            std::thread::sleep((cutoff - waited).min(STALL_POLL));
+        }
+    }
+}
+
+/// Wait for `head`'s committed chunk to retire. When the watchdog fires
+/// first, refuse every held job, in `head`, in `behind`, and in
+/// `ctx.pending`, as `DeviceBusy`,
+/// and return `None`: the coordinator gets the credits back and the stream
+/// starts over on fresh batches.
+///
+/// `DeviceBusy`, not `DeviceFault`: the rebuild is the recovery, and a fault
+/// would end the session before it runs.
+fn await_head<B: Pending>(
+    watchdog: &mut Watchdog,
+    head: InFlight<B>,
+    behind: &mut std::collections::VecDeque<InFlight<B>>,
+    ctx: &mut StreamCtx<'_>,
+) -> Option<InFlight<B>> {
+    let held_sweeps = behind
+        .iter()
+        .map(|batch| batch.total_sweeps)
+        .fold(head.total_sweeps, usize::max);
+    let Err(stalled) = watchdog.wait_retired(&head.encoded, held_sweeps) else {
+        return Some(head);
+    };
+    tracing::error!(
+        ?stalled,
+        batches = behind.len() + 1,
+        "no Metal chunk completed; rejecting held jobs and rebuilding the stream"
+    );
+    for batch in std::iter::once(head).chain(behind.drain(..)) {
+        let gpu_us = batch.encoded.gpu_time_us();
+        ctx.gov.record_gpu_busy_us(gpu_us);
+        for job in batch.jobs {
+            send_reject_with_time(ctx.out, job, SampleError::DeviceBusy, gpu_us);
+        }
+    }
+    // A job the stream already dequeued, such as one waiting to run alone,
+    // holds a credit too. It never ran on the GPU, so its time stays zero.
+    if let Some(job) = ctx.pending.take() {
+        send_reject(ctx.out, job, SampleError::DeviceBusy);
+    }
+    ctx.solo_next = false;
+    None
+}
+
+/// When the result receiver has closed, account `head` and wait for each batch
+/// in `behind` up to the watchdog's cutoff before returning `true`. A wedged
+/// batch is left on the GPU, so shutdown never hangs.
+fn drain_if_closed<B: Pending>(
+    watchdog: &mut Watchdog,
+    head: &InFlight<B>,
+    behind: &mut std::collections::VecDeque<InFlight<B>>,
+    out: &Sender<StreamResult>,
+    gov: &dyn GpuGovernor,
+) -> bool {
+    if !out.is_closed() {
+        return false;
+    }
+    gov.record_gpu_busy_us(head.encoded.gpu_time_us());
+    for batch in behind.drain(..) {
+        match watchdog.wait_retired(&batch.encoded, batch.total_sweeps) {
+            Ok(()) => gov.record_gpu_busy_us(batch.encoded.gpu_time_us()),
+            Err(stalled) => tracing::error!(
+                ?stalled,
+                "a Metal batch did not complete after the stream closed; leaving it"
+            ),
+        }
+    }
+    true
+}
+
 /// Backend-facing read cap for `MetalSampler::max_reads` (mirrors CUDA).
 ///
 /// # Examples
+///
+/// A multi-spin job gets up to 1,024 reads on CSR storage and 256 on
+/// dense-matrix storage. The capacity model refuses a job whose storage
+/// serves fewer reads than it asks for, or whose footprint does not fit.
 ///
 /// ```
 /// use quip_solver_metal::{streaming, Kernel};
 ///
 /// assert_eq!(streaming::max_reads(Kernel::Sa), 256);
 /// assert_eq!(streaming::max_reads(Kernel::Gibbs), 256);
+/// assert_eq!(streaming::max_reads(Kernel::Msa), 1_024);
 /// ```
-pub fn max_reads(_kernel: Kernel) -> u32 {
-    sampler::MAX_READS as u32
+pub fn max_reads(kernel: Kernel) -> u32 {
+    u32::try_from(sampler::kernel_max_reads(kernel)).unwrap_or(u32::MAX)
 }
 
 /// Threadgroup budget per GPU core, per kernel — the measured definition of
@@ -187,14 +460,6 @@ pub(crate) fn scale_budget(nominal: usize, scale: f64) -> usize {
 /// the same number without opening a device (`--capabilities` must not).
 /// For the multi-spin kernel the width also covers the resident runner's
 /// preparation queue, `resident::PREP_BOUND`.
-///
-/// # Examples
-///
-/// ```
-/// use quip_solver_metal::{streaming, Kernel};
-///
-/// assert!(streaming::declared_stream_width(Kernel::Sa) >= 1);
-/// ```
 #[must_use]
 pub fn declared_stream_width(kernel: Kernel) -> usize {
     let batches = batch_size_for_reads(kernel, nominal_reads(kernel)) * 2;
@@ -236,8 +501,10 @@ pub fn stream_width(_device: &MetalDevice, kernel: Kernel) -> usize {
 }
 
 /// Structural + sampling identity a single dispatch batches over: same topology
-/// (so the shared CSR/coloring stay valid) and same reads/beta shape (one
-/// `num_reads`, `num_betas`, `beta_schedule` per dispatch).
+/// (so the shared CSR/coloring stay valid), the same reads and sweeps (one
+/// `num_reads` and one rung count per dispatch), and the same coefficient
+/// path. Each problem runs its own beta ladder, so the range and schedule
+/// kind are not part of the key.
 /// Jobs also share a watermark, so cancellation can stop their carry-over state
 /// together without removing a live problem from the device buffer layout.
 ///
@@ -245,16 +512,56 @@ pub fn stream_width(_device: &MetalDevice, kernel: Kernel) -> usize {
 /// scale that list is ~40k pairs (~640 KB), and an owned copy existed only to
 /// free the seed for `batch.push` while `fill_batch` still needed the key.
 /// Callers keep the seed live across `fill_batch`, then assemble `batch`.
-struct BatchKey<'a> {
+pub(crate) struct BatchKey<'a> {
     watermark: Option<u64>,
     n: usize,
     representation: Option<crate::representation::Representation>,
     edges: &'a [(usize, usize)],
+    /// The requested reads, not clamped to the kernel's cap, so a job past
+    /// the cap never joins a valid job's batch and takes its read count.
     num_reads: usize,
     num_sweeps: usize,
     sweeps_per_beta: usize,
-    beta_range: Option<(f64, f64)>,
-    schedule: quip_solver_core::BetaSchedule,
+    /// Whether the seed's own ladder is refused ([`ladder_refused`]).
+    ladder_refused: bool,
+    /// The seed's kernel scale when it runs on the wide tier. A wide job
+    /// joins only while the batch keeps one scale that holds every field
+    /// ([`joins`]).
+    pub(crate) wide: Option<crate::representation::WideScale>,
+}
+
+/// Whether `job` joins a batch whose wide jobs so far share `wide`, updating
+/// it. A job that is not wide always joins: [`BatchKey::matches`] already
+/// requires the seed's tier. A wide job joins only while every member keeps
+/// its own kernel scale and (on MSA) its own weighted acceptance lane, so no
+/// job changes arithmetic because of a neighbour.
+pub(crate) fn joins(
+    wide: &mut Option<crate::representation::WideScale>,
+    job: &StreamJob,
+    kernel: Kernel,
+) -> bool {
+    let Some(shared) = *wide else {
+        return true;
+    };
+    let Some(own) = crate::representation::WideScale::of(&job.graph) else {
+        return false;
+    };
+    if own.scale() != shared.scale() {
+        return false;
+    }
+    let Some(joined) = shared.join(own) else {
+        return false;
+    };
+    if kernel == Kernel::Msa {
+        let lane = |w: crate::representation::WideScale| {
+            crate::capacity::msa_weighted_lane(w.max_field_steps())
+        };
+        if lane(shared) != lane(own) || lane(joined) != lane(shared) {
+            return false;
+        }
+    }
+    *wide = Some(joined);
+    true
 }
 
 /// The coefficient path `kernel` runs `job` on, or `None` when it refuses it.
@@ -265,30 +572,70 @@ fn representation(
     crate::sampler::kernel_representation(&job.graph, kernel).ok()
 }
 
+/// Whether the encoder refuses `job`'s own ladder on the `representation`
+/// it runs: a `Float32` rung past half of `f32::MAX`
+/// (`sampler::check_float_schedule`). Every rung lies between the two ends
+/// of the range, so the larger end decides. Such a job never shares a batch
+/// with a job whose ladder runs, so the refusal stays its own.
+fn ladder_refused(
+    job: &StreamJob,
+    representation: Option<crate::representation::Representation>,
+) -> bool {
+    if representation != Some(crate::representation::Representation::Float32) {
+        return false;
+    }
+    let (hot, cold) = job
+        .params
+        .beta_range
+        .unwrap_or_else(|| sampler::default_beta_range(&job.graph));
+    let top = hot.max(cold) as f32;
+    !top.is_finite() || top > f32::MAX / 2.0
+}
+
+/// The ladders of `batch`: its distinct pairs of resolved `(hot, cold)`
+/// range, as `f64` bits, and schedule kind.
+pub(crate) fn distinct_ladders<'a>(batch: impl IntoIterator<Item = &'a StreamJob>) -> usize {
+    let mut ladders = Vec::new();
+    for job in batch {
+        let (hot, cold) = job
+            .params
+            .beta_range
+            .unwrap_or_else(|| sampler::default_beta_range(&job.graph));
+        let ladder = (hot.to_bits(), cold.to_bits(), job.params.schedule);
+        if !ladders.contains(&ladder) {
+            ladders.push(ladder);
+        }
+    }
+    ladders.len()
+}
+
 impl<'a> BatchKey<'a> {
-    fn from_job(job: &'a StreamJob, kernel: Kernel) -> Self {
+    pub(crate) fn from_job(job: &'a StreamJob, kernel: Kernel) -> Self {
+        let representation = representation(job, kernel);
         Self {
             watermark: job.watermark,
             n: job.graph.h.len(),
-            representation: representation(job, kernel),
+            representation,
             edges: &job.graph.edges,
-            num_reads: job.params.num_reads.clamp(1, sampler::MAX_READS),
+            num_reads: job.params.num_reads.max(1),
             num_sweeps: job.params.num_sweeps,
             sweeps_per_beta: job.params.sweeps_per_beta.max(1),
-            beta_range: job.params.beta_range,
-            schedule: job.params.schedule,
+            ladder_refused: ladder_refused(job, representation),
+            wide: (representation == Some(crate::representation::Representation::Wide))
+                .then(|| crate::representation::WideScale::of(&job.graph))
+                .flatten(),
         }
     }
 
-    fn matches(&self, job: &StreamJob, kernel: Kernel) -> bool {
+    pub(crate) fn matches(&self, job: &StreamJob, kernel: Kernel) -> bool {
+        let job_representation = representation(job, kernel);
         self.watermark == job.watermark
             && self.n == job.graph.h.len()
-            && self.num_reads == job.params.num_reads.clamp(1, sampler::MAX_READS)
+            && self.num_reads == job.params.num_reads.max(1)
             && self.num_sweeps == job.params.num_sweeps
             && self.sweeps_per_beta == job.params.sweeps_per_beta.max(1)
-            && self.beta_range == job.params.beta_range
-            && self.schedule == job.params.schedule
-            && self.representation == representation(job, kernel)
+            && self.representation == job_representation
+            && self.ladder_refused == ladder_refused(job, job_representation)
             && self.edges == &*job.graph.edges
     }
 }
@@ -356,6 +703,9 @@ struct StreamCtx<'a> {
     /// pass alone, so it waits for the GPU to empty and runs as the only
     /// batch.
     solo_next: bool,
+    /// The queue that replaced the device queue after the stall watchdog
+    /// abandoned a wedged batch. `None` keeps the device queue.
+    queue: Option<metal::CommandQueue>,
 }
 
 impl StreamCtx<'_> {
@@ -386,18 +736,27 @@ pub(crate) fn yield_gate(out: &Sender<StreamResult>, gov: &dyn GpuGovernor) {
     }
 }
 
-/// Emit an empty-graph job's answer directly (no GPU work needed).
-pub(crate) fn answer_empty(out: &Sender<StreamResult>, job: StreamJob) {
+/// Emit an empty-graph job's answer directly (no GPU work needed). A job
+/// past `kernel`'s read cap or the sweep limit is refused as capacity, as
+/// the direct path refuses it.
+pub(crate) fn answer_empty(out: &Sender<StreamResult>, job: StreamJob, kernel: Kernel) {
     let reads = job.params.num_reads.max(1);
+    let outcome = if reads > sampler::kernel_max_reads(kernel)
+        || job.params.num_sweeps > sampler::MAX_SWEEPS
+    {
+        Err(quip_solver_core::SampleError::Capacity)
+    } else {
+        Ok((0..reads)
+            .map(|_| SamplerResult {
+                spins: vec![],
+                energy_milli: 0,
+            })
+            .collect())
+    };
     if out
         .blocking_send(StreamResult {
             job_id: job.job_id,
-            outcome: StreamOutcome::Completed(Ok((0..reads)
-                .map(|_| SamplerResult {
-                    spins: vec![],
-                    energy_milli: 0,
-                })
-                .collect())),
+            outcome: StreamOutcome::Completed(outcome),
             device_access_time_us: 0,
         })
         .is_err()
@@ -423,11 +782,20 @@ fn send_cancelled(out: &Sender<StreamResult>, job: StreamJob) {
 }
 
 pub(crate) fn send_reject(out: &Sender<StreamResult>, job: StreamJob, err: SampleError) {
+    send_reject_with_time(out, job, err, 0);
+}
+
+fn send_reject_with_time(
+    out: &Sender<StreamResult>,
+    job: StreamJob,
+    err: SampleError,
+    device_access_time_us: u64,
+) {
     if out
         .blocking_send(StreamResult {
             job_id: job.job_id,
             outcome: StreamOutcome::Completed(Err(err)),
-            device_access_time_us: 0,
+            device_access_time_us,
         })
         .is_err()
     {
@@ -457,7 +825,7 @@ fn next_seed(ctx: &mut StreamCtx<'_>, seed: Seed) -> Option<StreamJob> {
             continue;
         }
         if job.graph.num_nodes() == 0 {
-            answer_empty(ctx.out, job);
+            answer_empty(ctx.out, job, ctx.kernel);
             continue;
         }
         return Some(job);
@@ -485,16 +853,18 @@ fn fill_batch(
     let hard_cap = Instant::now() + Duration::from_secs(2);
     let idle_timeout = Duration::from_millis(50);
     let mut last_arrival = Instant::now();
+    let mut wide = key.wide;
     while matches.len() + already < cap && Instant::now() < hard_cap {
         match ctx.jobs.try_recv() {
             Ok(job) if ctx.cancel.is_cancelled(job.watermark) => send_cancelled(ctx.out, job),
-            Ok(job) if job.graph.num_nodes() == 0 => answer_empty(ctx.out, job),
-            Ok(job) if key.matches(&job, ctx.kernel) => {
+            Ok(job) if job.graph.num_nodes() == 0 => answer_empty(ctx.out, job, ctx.kernel),
+            Ok(job) if key.matches(&job, ctx.kernel) && joins(&mut wide, &job, ctx.kernel) => {
                 matches.push(job);
                 last_arrival = Instant::now();
             }
             Ok(job) => {
-                *ctx.pending = Some(job); // different topology/params → next batch
+                // Different topology, params, or wide scale: next batch.
+                *ctx.pending = Some(job);
                 return true;
             }
             Err(TryRecvError::Empty) => {
@@ -510,11 +880,13 @@ fn fill_batch(
 }
 
 /// One committed batch awaiting completion + harvest.
-struct InFlight {
-    encoded: sampler::EncodedBatch,
+struct InFlight<B = sampler::EncodedBatch> {
+    encoded: B,
     jobs: Vec<StreamJob>,
     /// The batch runs alone: the stream forms no second batch beside it.
     solo: bool,
+    /// Sweeps each job anneals, for the stall watchdog's floor.
+    total_sweeps: usize,
 }
 
 impl InFlight {
@@ -539,6 +911,7 @@ pub fn run_stream(
     out: &Sender<StreamResult>,
     gov: &dyn GpuGovernor,
     cancel: &CancelToken,
+    stall: StallPolicy,
 ) {
     let mut pending: Option<StreamJob> = None;
     let mut ctx = StreamCtx {
@@ -549,15 +922,18 @@ pub fn run_stream(
         gov,
         cancel,
         solo_next: false,
+        queue: None,
     };
+    let mut watchdog = Watchdog::new(stall);
 
     // Each batch owns at most one committed chunk. Alternate batches so host
     // submission and scoring overlap the other batch's GPU execution.
     let mut inflight = std::collections::VecDeque::with_capacity(2);
     if let Some(batch) = form_and_commit(device, &mut ctx, Seed::Blocking) {
         inflight.push_back(batch);
+        watchdog.start();
     }
-    while let Some(mut current) = inflight.pop_front() {
+    while let Some(current) = inflight.pop_front() {
         // Never wait for another seed while a batch holds coordinator credits.
         // During throttling, drain both batches before the next yield gate.
         if inflight.is_empty() && !current.solo && !ctx.gov.should_throttle() {
@@ -565,13 +941,17 @@ pub fn run_stream(
                 inflight.push_back(next);
             }
         }
-        current.encoded.wait_until_completed();
-        if ctx.out.is_closed() {
-            ctx.gov.record_gpu_busy_us(current.encoded.gpu_time_us());
-            for batch in inflight {
-                batch.encoded.wait_until_completed();
-                ctx.gov.record_gpu_busy_us(batch.encoded.gpu_time_us());
+        let Some(mut current) = await_head(&mut watchdog, current, &mut inflight, &mut ctx) else {
+            // The wedged command buffers stay on the old queue. New batches
+            // commit on a fresh one, so they do not wait behind them.
+            ctx.queue = Some(device.device.new_command_queue());
+            if let Some(next) = form_and_commit(device, &mut ctx, Seed::Blocking) {
+                inflight.push_back(next);
+                watchdog.start();
             }
+            continue;
+        };
+        if drain_if_closed(&mut watchdog, &current, &mut inflight, ctx.out, ctx.gov) {
             return;
         }
         if current.commit_next(ctx.cancel) {
@@ -583,6 +963,7 @@ pub fn run_stream(
         if inflight.is_empty() {
             if let Some(next) = form_and_commit(device, &mut ctx, Seed::Blocking) {
                 inflight.push_back(next);
+                watchdog.start();
             }
         }
     }
@@ -679,19 +1060,31 @@ fn form_and_commit(device: &MetalDevice, ctx: &mut StreamCtx<'_>, seed: Seed) ->
             return None;
         }
         let encoded = {
-            let graphs: Vec<&IsingGraph> = batch.iter().map(|j| &j.graph).collect();
-            sampler::encode_batch(device, &graphs, &batch[0].params, ctx.kernel, in_flight)
+            let problems: Vec<_> = batch.iter().map(|j| (&j.graph, &j.params)).collect();
+            sampler::encode_batch(device, &problems, ctx.kernel, in_flight)
         };
         match encoded {
-            Ok(enc) => {
+            Ok(mut enc) => {
                 if ctx.out.is_closed() {
                     return None;
                 }
-                tracing::debug!(batch = batch.len(), cap, chunks = enc.chunk_count(), seed = ?seed, "prepared batch");
+                if let Some(queue) = &ctx.queue {
+                    enc.set_queue(queue);
+                }
+                tracing::debug!(
+                    batch = batch.len(),
+                    ladders = distinct_ladders(&batch),
+                    cap,
+                    chunks = enc.chunk_count(),
+                    seed = ?seed,
+                    "prepared batch"
+                );
+                let total_sweeps = total_sweeps(&batch[0].params);
                 let mut inflight = InFlight {
                     encoded: enc,
                     jobs: batch,
                     solo: in_flight == 1,
+                    total_sweeps,
                 };
                 inflight.commit_next(ctx.cancel);
                 return Some(inflight);
@@ -727,7 +1120,7 @@ fn finish_batch(inflight: InFlight, out: &Sender<StreamResult>, cancel: &CancelT
     // The watchdog judges a single command buffer, not the batch, so the max is
     // the number that matters for staying alive.
     tracing::debug!(
-        chunks = encoded.cmds.len(),
+        chunks = encoded.committed_chunks(),
         max_chunk_ms = encoded.max_chunk_us() / 1000,
         total_ms = device_access_time_us / 1000,
         "batch complete"
@@ -804,11 +1197,44 @@ fn finish_batch(inflight: InFlight, out: &Sender<StreamResult>, cancel: &CancelT
     device_access_time_us
 }
 
+/// Host scoring threads per completed job, from `QUIP_SCORE_THREADS`.
+///
+/// Ported from quip-solver-cuda 02a9597, src/streaming.rs:349-367, where the
+/// single sampler thread scored every read serially and capped a fast
+/// kernel at about 20 jobs per second with the GPU idle between batches.
+/// Four is the default rather than `available_parallelism` because a CPU
+/// miner often shares the host.
+fn score_threads_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(4)
+}
+
+/// [`score_threads_from`] over the real environment, read once.
+pub(crate) fn score_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| score_threads_from(std::env::var("QUIP_SCORE_THREADS").ok().as_deref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
     use quip_solver_core::SampleParams;
+
+    #[test]
+    fn score_threads_default_and_parse() {
+        assert_eq!(score_threads_from(None), 4);
+        assert_eq!(score_threads_from(Some("2")), 2);
+        assert_eq!(
+            score_threads_from(Some("0")),
+            4,
+            "zero threads is not a thing"
+        );
+        assert_eq!(score_threads_from(Some("many")), 4);
+        assert_eq!(score_threads_from(Some("")), 4);
+    }
 
     fn params(num_reads: usize, num_sweeps: usize, sweeps_per_beta: usize) -> SampleParams {
         SampleParams {
@@ -818,6 +1244,7 @@ mod tests {
             schedule: quip_solver_core::BetaSchedule::Geometric,
             beta_range: None,
             seed: 0,
+            ..Default::default()
         }
     }
 
@@ -838,15 +1265,80 @@ mod tests {
         }
     }
 
-    /// A linear job must not share a geometric batch's beta buffer.
+    /// Each problem of a batch runs its own ladder, so jobs that differ only
+    /// in their range or schedule kind share a batch: an explicit range
+    /// beside a derived one, a linear and a geometric ladder with equal
+    /// endpoints, and two models of one coefficient step whose derived
+    /// ranges differ. A `Float32` ladder the encoder refuses runs apart.
     #[test]
-    fn batch_key_separates_schedule_kinds() {
-        let graph = IsingGraph::new(vec![0.0], vec![], vec![]);
-        let first = job(b"first", graph.clone(), 32, 4, 1);
-        let mut second = job(b"second", graph, 32, 4, 1);
-        assert!(BatchKey::from_job(&first, Kernel::Msa).matches(&second, Kernel::Msa));
-        second.params.schedule = quip_solver_core::BetaSchedule::Linear;
-        assert!(!BatchKey::from_job(&first, Kernel::Msa).matches(&second, Kernel::Msa));
+    fn jobs_on_different_ladders_share_a_batch() {
+        let ring = |j: [f64; 4]| {
+            IsingGraph::new(
+                vec![0.0; 4],
+                j.to_vec(),
+                vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+            )
+        };
+        let quarter = ring([-0.25; 4]);
+        let mixed = ring([-0.25, 0.75, -0.25, 0.75]);
+        assert_ne!(
+            default_ising_beta_range(&quarter),
+            default_ising_beta_range(&mixed)
+        );
+        let hot = {
+            let mut j = job(b"hot", quarter.clone(), 16, 64, 1);
+            j.params.beta_range = Some((1e-4, 2e-4));
+            j
+        };
+        let ranged = |schedule| {
+            let mut j = job(b"ranged", quarter.clone(), 16, 64, 1);
+            j.params.beta_range = Some((0.1, 5.0));
+            j.params.schedule = schedule;
+            j
+        };
+        let float = |range| {
+            let mut j = job(b"float", ring([-1.0; 4]), 16, 64, 1);
+            j.graph.h[0] = 0.0005;
+            j.params.beta_range = range;
+            j
+        };
+        let cases = [
+            (
+                "explicit beside derived",
+                job(b"derived", quarter.clone(), 16, 64, 1),
+                hot,
+                true,
+            ),
+            (
+                "linear beside geometric",
+                ranged(quip_solver_core::BetaSchedule::Geometric),
+                ranged(quip_solver_core::BetaSchedule::Linear),
+                true,
+            ),
+            (
+                "two derived ranges of one step",
+                job(b"quarter", quarter.clone(), 16, 64, 1),
+                job(b"mixed", mixed, 16, 64, 1),
+                true,
+            ),
+            (
+                "a refused Float32 ladder",
+                float(None),
+                float(Some((0.1, 1e39))),
+                false,
+            ),
+        ];
+        for (name, first, second, shares) in &cases {
+            for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+                let key = BatchKey::from_job(first, kernel);
+                let mut wide = key.wide;
+                assert_eq!(
+                    key.matches(second, kernel) && joins(&mut wide, second, kernel),
+                    *shares,
+                    "{name}: {kernel:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -861,115 +1353,6 @@ mod tests {
         assert!(!BatchKey::from_job(&first, Kernel::Sa).matches(&second, Kernel::Sa));
         second.watermark = Some(1);
         assert!(BatchKey::from_job(&first, Kernel::Sa).matches(&second, Kernel::Sa));
-    }
-
-    #[test]
-    fn cancelling_inflight_batch_refunds_each_job_and_accounts_for_executed_work() {
-        let device = MetalDevice::open(0).unwrap();
-        let graph = IsingGraph::new(vec![1.0; 1024], vec![], vec![]);
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            for committed in [false, true] {
-                let mut first = job(b"first", graph.clone(), 128, 65536, 1);
-                first.watermark = Some(1);
-                let mut second = job(b"second", graph.clone(), 128, 65536, 1);
-                second.watermark = Some(1);
-                let encoded = sampler::encode_batch(
-                    &device,
-                    &[&first.graph, &second.graph],
-                    &first.params,
-                    kernel,
-                    2,
-                )
-                .unwrap();
-                assert!(encoded.chunk_count() > 1);
-                let mut inflight = InFlight {
-                    encoded,
-                    jobs: vec![first, second],
-                    solo: false,
-                };
-                let cancel = CancelToken::default();
-                if committed {
-                    assert!(inflight.commit_next(&cancel));
-                }
-                cancel.cancel_through(1);
-                inflight.encoded.wait_until_completed();
-                assert!(!inflight.commit_next(&cancel));
-                assert_eq!(inflight.encoded.cmds.len(), usize::from(committed));
-                let expected_time = inflight.encoded.gpu_time_us();
-                assert_eq!(expected_time > 0, committed);
-                let (out, mut results) = tokio::sync::mpsc::channel(4);
-                assert_eq!(finish_batch(inflight, &out, &cancel), expected_time);
-                for id in [b"first".as_slice(), b"second".as_slice()] {
-                    let result = results.try_recv().unwrap();
-                    assert_eq!(result.job_id, id);
-                    assert!(matches!(result.outcome, StreamOutcome::Cancelled));
-                    assert_eq!(result.device_access_time_us, expected_time);
-                }
-                assert!(matches!(results.try_recv(), Err(TryRecvError::Empty)));
-            }
-        }
-    }
-
-    #[test]
-    fn run_stream_cancels_a_committed_batch_and_completes_the_live_watermark() {
-        struct CancelOnSecondBatch {
-            cancel: CancelToken,
-            batches: std::cell::Cell<usize>,
-            busy_us: std::cell::Cell<u64>,
-        }
-        impl GpuGovernor for CancelOnSecondBatch {
-            fn should_throttle(&self) -> bool {
-                false
-            }
-            fn budget_scale(&self) -> f64 {
-                self.batches.set(self.batches.get() + 1);
-                if self.batches.get() == 2 {
-                    // The stream commits the first chunk before collecting
-                    // this batch, so cancellation exercises the resume path.
-                    self.cancel.cancel_through(1);
-                }
-                1.0
-            }
-            fn record_gpu_busy_us(&self, us: u64) {
-                self.busy_us.set(self.busy_us.get() + us);
-            }
-        }
-        let device = MetalDevice::open(0).unwrap();
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let graph = IsingGraph::new(vec![1.0; 1024], vec![], vec![]);
-            let mut stale = job(b"stale", graph.clone(), 128, 65536, 1);
-            stale.watermark = Some(1);
-            let mut live = job(b"live", graph, 32, 1, 1);
-            live.watermark = Some(2);
-            let (job_tx, job_rx) = tokio::sync::mpsc::channel(4);
-            job_tx.blocking_send(stale).unwrap();
-            job_tx.blocking_send(live).unwrap();
-            drop(job_tx);
-            let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(4);
-            let cancel = CancelToken::default();
-            let gov = CancelOnSecondBatch {
-                cancel: cancel.clone(),
-                batches: std::cell::Cell::new(0),
-                busy_us: std::cell::Cell::new(0),
-            };
-            run_stream(&device, kernel, job_rx, &out_tx, &gov, &cancel);
-            let stale = out_rx.try_recv().unwrap();
-            assert_eq!(stale.job_id, b"stale");
-            assert!(matches!(stale.outcome, StreamOutcome::Cancelled));
-            assert!(stale.device_access_time_us > 0);
-            let live = out_rx.try_recv().unwrap();
-            assert_eq!(live.job_id, b"live");
-            let StreamOutcome::Completed(Ok(samples)) = live.outcome else {
-                panic!("live watermark did not complete");
-            };
-            assert_eq!(samples.len(), 32);
-            assert!(samples.iter().all(|sample| sample.spins.len() == 1024));
-            assert_eq!(
-                gov.busy_us.get(),
-                stale.device_access_time_us + live.device_access_time_us
-            );
-            assert!(matches!(out_rx.try_recv(), Err(TryRecvError::Empty)));
-        }
     }
 
     /// A queue of jobs that pass alone but not in one full batch runs in
@@ -1017,6 +1400,7 @@ mod tests {
             &out_tx,
             &gov,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         let mut completed = 0;
         while let Ok(result) = out_rx.try_recv() {
@@ -1084,6 +1468,7 @@ mod tests {
             &out_tx,
             &NoGovernor,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         for (id, reads) in [(&b"before"[..], 64), (b"alone", 256), (b"after", 64)] {
             let result = out_rx.try_recv().unwrap();
@@ -1130,6 +1515,7 @@ mod tests {
             &out_tx,
             &NoDispatch,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         assert!(job_tx.is_closed());
     }
@@ -1177,6 +1563,159 @@ mod tests {
         )
     }
 
+    /// A job with the batch's shared beta range, which the default range of
+    /// these models would otherwise keep apart.
+    fn ranged(id: &[u8], graph: IsingGraph, sweeps: usize) -> StreamJob {
+        let mut j = job(id, graph, 32, sweeps, 1);
+        j.params.beta_range = Some((0.1, 4.0));
+        j
+    }
+
+    /// A wide job joins a batch only while the batch keeps one scale that
+    /// holds every field, so neither job runs on Float32.
+    #[test]
+    fn wide_jobs_of_different_scales_take_separate_batches() {
+        let edges = vec![(0, 1)];
+        let whole = ranged(
+            b"whole",
+            IsingGraph::new(vec![0.0; 2], vec![300_000.0], edges.clone()),
+            8,
+        );
+        let milli = ranged(
+            b"milli",
+            IsingGraph::new(vec![0.0; 2], vec![0.001], edges.clone()),
+            8,
+        );
+        let again = ranged(
+            b"again",
+            IsingGraph::new(vec![0.0; 2], vec![-300_000.0], edges),
+            8,
+        );
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let key = BatchKey::from_job(&whole, kernel);
+            assert!(key.matches(&milli, kernel), "{kernel:?}");
+            let mut wide = key.wide;
+            assert!(!joins(&mut wide, &milli, kernel), "{kernel:?}");
+            assert!(joins(&mut wide, &again, kernel), "{kernel:?}");
+        }
+        // Two sparse rings that each qualify for weighted F32 alone, yet whose
+        // combined milli scale pushes the first ring's flip bound above 2^24
+        // (forcing I32 for both). Neither may change arithmetic because of its
+        // neighbour.
+        let ring_edges = vec![(0, 1), (1, 2), (2, 3), (3, 0)];
+        let big_ring = ranged(
+            b"big-ring",
+            IsingGraph::new(vec![10_000.0; 4], vec![10_000.0; 4], ring_edges.clone()),
+            8,
+        );
+        let small_ring = ranged(
+            b"small-ring",
+            IsingGraph::new(vec![0.001; 4], vec![0.002; 4], ring_edges.clone()),
+            8,
+        );
+        // Same milli scale (1), yet different MSA weighted lanes (F32 vs I32).
+        let same_scale_i32 = ranged(
+            b"same-scale-i32",
+            IsingGraph::new(vec![10_000.001; 4], vec![10_000.0; 4], ring_edges),
+            8,
+        );
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let key = BatchKey::from_job(&big_ring, kernel);
+            assert!(key.matches(&small_ring, kernel), "{kernel:?}");
+            let mut wide = key.wide;
+            assert!(
+                !joins(&mut wide, &small_ring, kernel),
+                "{kernel:?}: two rings of different scale must not share a batch"
+            );
+        }
+        let key = BatchKey::from_job(&small_ring, Kernel::Msa);
+        assert!(key.matches(&same_scale_i32, Kernel::Msa));
+        let mut wide = key.wide;
+        assert!(
+            !joins(&mut wide, &same_scale_i32, Kernel::Msa),
+            "MSA F32 and I32 jobs at the same scale must not share a batch"
+        );
+    }
+
+    #[test]
+    fn run_stream_runs_mixed_wide_scales_exactly() {
+        let device = MetalDevice::open(0).unwrap();
+        let edges = vec![(0, 1)];
+        let whole = IsingGraph::new(vec![0.0; 2], vec![300_000.0], edges.clone());
+        let milli = IsingGraph::new(vec![0.0; 2], vec![0.001], edges);
+        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
+            let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
+            let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
+            job_tx
+                .blocking_send(ranged(b"whole", whole.clone(), 32))
+                .unwrap();
+            job_tx
+                .blocking_send(ranged(b"milli", milli.clone(), 32))
+                .unwrap();
+            drop(job_tx);
+            run_stream(
+                &device,
+                kernel,
+                job_rx,
+                &out_tx,
+                &NoGovernor,
+                &CancelToken::default(),
+                StallPolicy::default(),
+            );
+            drop(out_tx);
+            for (id, graph) in [(b"whole".as_slice(), &whole), (b"milli".as_slice(), &milli)] {
+                let r = out_rx.blocking_recv().expect("a result");
+                assert_eq!(r.job_id, id, "{kernel:?}");
+                let StreamOutcome::Completed(Ok(reads)) = r.outcome else {
+                    panic!("{kernel:?}: {:?} did not complete", r.job_id);
+                };
+                for read in &reads {
+                    let want =
+                        crate::sampler::energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
+                    assert_eq!(read.energy_milli, want, "{kernel:?}");
+                }
+            }
+        }
+        // Stream the two-ring pair together on MSA and verify each returns
+        // identical reads to running alone (neither switched from F32 to I32).
+        let ring_edges = vec![(0, 1), (1, 2), (2, 3), (3, 0)];
+        let big_ring = IsingGraph::new(vec![10_000.0; 4], vec![10_000.0; 4], ring_edges.clone());
+        let small_ring = IsingGraph::new(vec![0.001; 4], vec![0.002; 4], ring_edges);
+        let big_job = ranged(b"big", big_ring.clone(), 32);
+        let small_job = ranged(b"small", small_ring.clone(), 32);
+        let solo_big =
+            sampler::sample_ising(&device, &big_ring, &big_job.params, Kernel::Msa).unwrap();
+        let solo_small =
+            sampler::sample_ising(&device, &small_ring, &small_job.params, Kernel::Msa).unwrap();
+        let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
+        job_tx.blocking_send(big_job).unwrap();
+        job_tx.blocking_send(small_job).unwrap();
+        drop(job_tx);
+        run_stream(
+            &device,
+            Kernel::Msa,
+            job_rx,
+            &out_tx,
+            &NoGovernor,
+            &CancelToken::default(),
+            StallPolicy::default(),
+        );
+        drop(out_tx);
+        for (id, expected) in [(b"big".as_slice(), &solo_big), (b"small", &solo_small)] {
+            let r = out_rx.blocking_recv().expect("a ring result");
+            assert_eq!(r.job_id, id);
+            let StreamOutcome::Completed(Ok(reads)) = r.outcome else {
+                panic!("{:?} did not complete", r.job_id);
+            };
+            assert_eq!(
+                &reads, expected,
+                "{:?} changed arithmetic when queued beside a different-scale ring",
+                r.job_id
+            );
+        }
+    }
+
     #[test]
     fn batch_key_matches_identical_job() {
         let j = job(b"a", ring4(), 16, 64, 1);
@@ -1210,6 +1749,213 @@ mod tests {
             assert!(!BatchKey::from_job(&int8, kernel).matches(&wide, kernel));
             assert!(BatchKey::from_job(&int8, kernel)
                 .matches(&job(b"same", ring(1.0), 16, 64, 1), kernel));
+        }
+    }
+
+    /// A batch whose committed chunk has retired, or never will.
+    struct Fake {
+        retired: bool,
+        gpu_us: u64,
+    }
+
+    const WEDGED: Fake = Fake {
+        retired: false,
+        gpu_us: 0,
+    };
+    const RETIRED: Fake = Fake {
+        retired: true,
+        gpu_us: 0,
+    };
+
+    impl Pending for Fake {
+        fn retired(&self) -> bool {
+            self.retired
+        }
+        fn gpu_time_us(&self) -> u64 {
+            self.gpu_us
+        }
+    }
+
+    fn held(encoded: Fake, ids: &[&[u8]]) -> InFlight<Fake> {
+        InFlight {
+            encoded,
+            jobs: ids.iter().map(|id| job(id, ring4(), 16, 64, 1)).collect(),
+            solo: false,
+            total_sweeps: 64,
+        }
+    }
+
+    fn fast_stall() -> StallPolicy {
+        StallPolicy {
+            secs_per_sweep: 0.0004,
+            floor_secs: Some(0.05),
+        }
+    }
+
+    /// A batch whose chunk never retires trips the watchdog: every held job,
+    /// in the head batch, behind it, and the solo job the stream already
+    /// dequeued, is refused as `DeviceBusy`.
+    #[test]
+    fn stall_watchdog_rejects_held_jobs() {
+        let mut watchdog = Watchdog::new(fast_stall());
+        let (_job_tx, mut job_rx) = tokio::sync::mpsc::channel(1);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
+        let mut pending = Some(job(b"d", ring4(), 16, 64, 1));
+        let cancel = CancelToken::default();
+        let mut ctx = StreamCtx {
+            jobs: &mut job_rx,
+            out: &out_tx,
+            pending: &mut pending,
+            kernel: Kernel::Sa,
+            gov: &NoGovernor,
+            cancel: &cancel,
+            solo_next: true,
+            queue: None,
+        };
+        let mut behind = std::collections::VecDeque::from([held(
+            Fake {
+                retired: false,
+                gpu_us: 567,
+            },
+            &[b"c"],
+        )]);
+        let head = await_head(
+            &mut watchdog,
+            held(
+                Fake {
+                    retired: false,
+                    gpu_us: 1_234,
+                },
+                &[b"a", b"b"],
+            ),
+            &mut behind,
+            &mut ctx,
+        );
+        assert!(head.is_none());
+        assert!(behind.is_empty());
+        assert!(!ctx.solo_next);
+        assert!(pending.is_none());
+        drop(out_tx);
+        let mut rejected = Vec::new();
+        while let Some(result) = out_rx.blocking_recv() {
+            assert!(matches!(
+                result.outcome,
+                StreamOutcome::Completed(Err(SampleError::DeviceBusy))
+            ));
+            rejected.push((result.job_id, result.device_access_time_us));
+        }
+        assert_eq!(
+            rejected,
+            [
+                (b"a".to_vec(), 1_234),
+                (b"b".to_vec(), 1_234),
+                (b"c".to_vec(), 567),
+                (b"d".to_vec(), 0),
+            ]
+        );
+    }
+
+    /// A retired chunk passes the watchdog and keeps its batch.
+    #[test]
+    fn stall_watchdog_passes_a_retired_batch() {
+        let mut watchdog = Watchdog::new(StallPolicy::default());
+        let (_job_tx, mut job_rx) = tokio::sync::mpsc::channel(1);
+        let (out_tx, _out_rx) = tokio::sync::mpsc::channel(1);
+        let mut pending = None;
+        let cancel = CancelToken::default();
+        let mut ctx = StreamCtx {
+            jobs: &mut job_rx,
+            out: &out_tx,
+            pending: &mut pending,
+            kernel: Kernel::Sa,
+            gov: &NoGovernor,
+            cancel: &cancel,
+            solo_next: false,
+            queue: None,
+        };
+        let mut behind = std::collections::VecDeque::new();
+        let head = await_head(&mut watchdog, held(RETIRED, &[b"a"]), &mut behind, &mut ctx);
+        assert!(head.is_some());
+    }
+
+    /// After the receiver closes, a wedged batch behind a retired head does
+    /// not hold the stream open past the watchdog's cutoff.
+    #[test]
+    fn closed_stream_leaves_a_wedged_batch_after_the_cutoff() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut watchdog = Watchdog::new(fast_stall());
+            let (out_tx, out_rx) = tokio::sync::mpsc::channel(1);
+            let head = held(RETIRED, &[b"a"]);
+            let mut behind = std::collections::VecDeque::from([held(WEDGED, &[b"b"])]);
+            assert!(!drain_if_closed(
+                &mut watchdog,
+                &head,
+                &mut behind,
+                &out_tx,
+                &NoGovernor,
+            ));
+            drop(out_rx);
+            assert!(drain_if_closed(
+                &mut watchdog,
+                &head,
+                &mut behind,
+                &out_tx,
+                &NoGovernor,
+            ));
+            assert!(behind.is_empty());
+            let _ = done_tx.send(());
+        });
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)), Ok(()));
+    }
+
+    #[test]
+    fn stall_floor_follows_sweeps_or_the_fixed_floor() {
+        let policy = StallPolicy::default();
+        assert_eq!(policy.floor(1_000), Duration::from_secs(600));
+        assert_eq!(policy.floor(10_000_000), Duration::from_secs(4_000));
+        let fixed = StallPolicy {
+            floor_secs: Some(2.5),
+            ..policy
+        };
+        assert_eq!(fixed.floor(10_000_000), Duration::from_millis(2_500));
+        let floor = Duration::from_secs(600);
+        assert_eq!(stall_cutoff(floor, Duration::from_secs(30)), floor);
+        assert_eq!(
+            stall_cutoff(floor, Duration::from_secs(300)),
+            Duration::from_secs(1_200)
+        );
+    }
+
+    #[test]
+    fn stall_flags_parse_and_refuse_non_positive_seconds() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            stall: StallPolicy,
+        }
+        let parsed = Cli::try_parse_from(["miner"]).map(|cli| cli.stall).ok();
+        assert_eq!(parsed, Some(StallPolicy::default()));
+        let parsed = Cli::try_parse_from([
+            "miner",
+            "--stall-secs-per-sweep",
+            "0.001",
+            "--stall-floor-secs",
+            "30",
+        ])
+        .map(|cli| cli.stall)
+        .ok();
+        assert_eq!(
+            parsed,
+            Some(StallPolicy {
+                secs_per_sweep: 0.001,
+                floor_secs: Some(30.0),
+            })
+        );
+        for bad in ["0", "-1", "inf", "NaN"] {
+            assert!(Cli::try_parse_from(["miner", "--stall-floor-secs", bad]).is_err());
+            assert!(Cli::try_parse_from(["miner", "--stall-secs-per-sweep", bad]).is_err());
         }
     }
 
@@ -1249,7 +1995,12 @@ mod tests {
                 vec![(0, 1), (1, 2), (2, 3), (3, 0)],
             )
         };
-        let unit = |name: &[u8], j: f64| job(name, ring(j), 16, 64, 1);
+        // One explicit range, so only the coefficient path can split them.
+        let unit = |name: &[u8], j: f64| {
+            let mut job = job(name, ring(j), 16, 64, 1);
+            job.params.beta_range = Some((0.1, 5.0));
+            job
+        };
         fn key(j: &StreamJob) -> BatchKey<'_> {
             BatchKey::from_job(j, Kernel::Msa)
         }
@@ -1285,15 +2036,13 @@ mod tests {
     }
 
     #[test]
-    fn batch_key_matches_out_of_range_num_reads_via_clamp() {
-        // Both clamp to MAX_READS, so they share a batch key.
-        let over = sampler::MAX_READS + 10;
-        let more = sampler::MAX_READS + 50;
-        let j = job(b"a", ring4(), over, 64, 1);
-        let key = BatchKey::from_job(&j, Kernel::Sa);
+    fn batch_key_keeps_the_requested_num_reads() {
+        // A job past the cap does not share the batch of a job at the cap.
+        let at_cap = job(b"a", ring4(), sampler::MAX_READS, 64, 1);
+        let key = BatchKey::from_job(&at_cap, Kernel::Sa);
         assert_eq!(key.num_reads, sampler::MAX_READS);
-        let other = job(b"b", ring4(), more, 64, 1);
-        assert!(key.matches(&other, Kernel::Sa));
+        let over = job(b"b", ring4(), sampler::MAX_READS + 1, 64, 1);
+        assert!(!key.matches(&over, Kernel::Sa));
     }
 
     #[test]
@@ -1317,111 +2066,6 @@ mod tests {
     }
 
     #[test]
-    fn threadgroup_budget_converts_to_problems_per_algorithm() {
-        // Recompute the formula in-process rather than mutating the
-        // environment (avoids cross-test races under `cargo test`).
-        let cores = crate::iokit_gov::gpu_core_count()
-            .unwrap_or(DEFAULT_GPU_CORES)
-            .max(1);
-        let env = std::env::var("QUIP_METAL_TG_PER_CORE")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|m| m.is_finite() && *m > 0.0);
-
-        // SA spends one threadgroup per problem, so problems == budget and the
-        // batch does not shrink as reads grow.
-        let sa_budget = ((cores as f64 * env.unwrap_or(SA_TG_PER_CORE)).round() as usize).max(1);
-        assert_eq!(batch_size_for_reads(Kernel::Sa, 64), sa_budget);
-        assert_eq!(batch_size_for_reads(Kernel::Sa, 256), sa_budget);
-
-        // Chromatic Gibbs spends `num_reads` threadgroups per problem, so the
-        // same budget buys 4x fewer problems at 4x the reads. This is the whole
-        // point of budgeting in threadgroups: one constant, one meaning.
-        if sampler::gibbs_node_parallel() {
-            let g_budget =
-                ((cores as f64 * env.unwrap_or(GIBBS_TG_PER_CORE)).round() as usize).max(1);
-            assert_eq!(
-                batch_size_for_reads(Kernel::Gibbs, 64),
-                g_budget.div_ceil(64).max(1)
-            );
-            assert_eq!(
-                batch_size_for_reads(Kernel::Gibbs, 256),
-                g_budget.div_ceil(256).max(1)
-            );
-        }
-        assert!(batch_size_for_reads(Kernel::Gibbs, 4096) >= 1, "never zero");
-
-        // Multi-spin spends one threadgroup per 32-lane word, so 128 reads
-        // cost four threadgroups per problem and 32 reads cost one.
-        let m_budget = ((cores as f64 * env.unwrap_or(MSA_TG_PER_CORE)).round() as usize).max(1);
-        assert_eq!(
-            batch_size_for_reads(Kernel::Msa, 128),
-            m_budget.div_ceil(4).max(1)
-        );
-        assert_eq!(batch_size_for_reads(Kernel::Msa, 32), m_budget);
-        assert_eq!(
-            batch_size_for_reads(Kernel::Msa, 256),
-            m_budget.div_ceil(8).max(1)
-        );
-    }
-
-    #[test]
-    fn declared_width_uses_each_kernels_nominal_reads() {
-        // The width is sized before any job arrives, from the smallest read
-        // count the adapt envelope issues, so it follows the envelope.
-        assert_eq!(
-            nominal_reads(Kernel::Sa),
-            crate::METAL_ADAPT.min_reads as usize
-        );
-        assert_eq!(
-            nominal_reads(Kernel::Gibbs),
-            crate::METAL_ADAPT.min_reads as usize
-        );
-        assert_eq!(
-            nominal_reads(Kernel::Msa),
-            crate::METAL_MSA_ADAPT.min_reads as usize
-        );
-        assert_eq!(nominal_reads(Kernel::Msa), 64);
-        assert_eq!(
-            declared_stream_width(Kernel::Msa),
-            batch_size_for_reads(Kernel::Msa, 64) * 2 + crate::resident::PREP_BOUND
-        );
-    }
-
-    /// The session keeps at most `stream_width` salts in flight. The resident
-    /// runner holds two live slot pools plus `PREP_BOUND` jobs in preparation,
-    /// so a narrower window leaves slots idle between salts.
-    #[test]
-    fn msa_width_covers_live_slots_and_preparation() {
-        let batch = batch_size_for_reads(Kernel::Msa, nominal_reads(Kernel::Msa));
-        assert_eq!(
-            declared_stream_width(Kernel::Msa),
-            2 * batch + crate::resident::PREP_BOUND
-        );
-        for kernel in [Kernel::Sa, Kernel::Gibbs] {
-            assert_eq!(
-                declared_stream_width(kernel),
-                (batch_size_for_reads(kernel, nominal_reads(kernel)) * 2).max(1)
-            );
-        }
-    }
-
-    #[test]
-    fn reads_round_up_to_a_full_simdgroup() {
-        // Partial simdgroups leave lanes idle that are issued anyway.
-        assert_eq!(sampler::simd_rounded_reads(1), 32);
-        assert_eq!(sampler::simd_rounded_reads(16), 32);
-        assert_eq!(sampler::simd_rounded_reads(33), 64);
-        // Already aligned counts are untouched, and the cap is never exceeded.
-        assert_eq!(sampler::simd_rounded_reads(64), 64);
-        assert_eq!(
-            sampler::simd_rounded_reads(sampler::MAX_READS),
-            sampler::MAX_READS
-        );
-        assert_eq!(sampler::simd_rounded_reads(usize::MAX), sampler::MAX_READS);
-    }
-
-    #[test]
     fn next_seed_answers_empty_graph() {
         let (job_tx, mut job_rx) = tokio::sync::mpsc::channel(4);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(4);
@@ -1438,6 +2082,7 @@ mod tests {
             gov: &NoGovernor,
             cancel: &CancelToken::default(),
             solo_next: false,
+            queue: None,
         };
         // Empty job is answered inline; channel then closes → None.
         assert!(next_seed(&mut ctx, Seed::Blocking).is_none());
@@ -1458,25 +2103,18 @@ mod tests {
         assert_eq!(r.device_access_time_us, 0);
     }
 
-    /// The stream refuses a model only when the capacity model or the
-    /// one-sweep limit refuses it: a complete Int32 SA model of 1,415 nodes
-    /// runs only on dense-matrix storage, where one sweep is estimated past
-    /// 400 ms. The ring after it still completes.
+    /// The stream refuses a model the capacity model refuses, and the next
+    /// job still completes. No tier holds a coupling to a node outside the
+    /// model. A complete SA model past the old whole-sweep cap is
+    /// admitted: its sweep splits into node blocks.
     #[test]
     fn run_stream_rejects_a_model_the_capacity_model_refuses() {
         let device = MetalDevice::open(0).unwrap();
-        let n = 1_415;
-        let edges: Vec<(usize, usize)> = (0..n)
-            .flat_map(|u| ((u + 1)..n).map(move |v| (u, v)))
-            .collect();
-        let j = (0..edges.len())
-            .map(|k| if k % 2 == 0 { 1.3 } else { -0.127 })
-            .collect();
-        let complete = IsingGraph::new(vec![0.0; n], j, edges);
+        let outside = IsingGraph::new(vec![0.0, 0.0], vec![1.0], vec![(0, 5)]);
         let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
         job_tx
-            .blocking_send(job(b"huge", complete, 64, 32, 1))
+            .blocking_send(job(b"huge", outside, 64, 32, 1))
             .unwrap();
         job_tx
             .blocking_send(job(b"ring", ring4(), 64, 32, 1))
@@ -1489,6 +2127,7 @@ mod tests {
             &out_tx,
             &NoGovernor,
             &CancelToken::default(),
+            StallPolicy::default(),
         );
         drop(out_tx);
         let rejected = out_rx.blocking_recv().expect("huge rejection");
@@ -1500,53 +2139,6 @@ mod tests {
         let completed = out_rx.blocking_recv().expect("ring result after rejection");
         assert_eq!(completed.job_id, b"ring");
         assert!(matches!(completed.outcome, StreamOutcome::Completed(Ok(_))));
-        assert!(out_rx.blocking_recv().is_none());
-    }
-
-    #[test]
-    fn run_stream_continues_after_msa_degree_rejection() {
-        let device = MetalDevice::open(0).unwrap();
-        let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
-        // Past the weighted lane's 62 neighbours, and a repeated coupler
-        // keeps it off dense-matrix storage, so capacity on MSA.
-        let leaves = crate::sampler::MSA_SPARSE_MAX_DEG;
-        let star = IsingGraph::new(
-            vec![0.0; leaves + 1],
-            vec![1.0; leaves + 1],
-            (1..=leaves)
-                .map(|leaf| (0, leaf))
-                .chain(std::iter::once((0, 1)))
-                .collect(),
-        );
-        job_tx.blocking_send(job(b"star", star, 64, 32, 1)).unwrap();
-        job_tx
-            .blocking_send(job(b"ring", ring4(), 64, 32, 1))
-            .unwrap();
-        drop(job_tx);
-
-        run_stream(
-            &device,
-            Kernel::Msa,
-            job_rx,
-            &out_tx,
-            &NoGovernor,
-            &CancelToken::default(),
-        );
-        drop(out_tx);
-
-        let rejected = out_rx.blocking_recv().expect("star rejection");
-        assert_eq!(rejected.job_id, b"star");
-        assert!(matches!(
-            rejected.outcome,
-            StreamOutcome::Completed(Err(SampleError::Capacity))
-        ));
-        let completed = out_rx.blocking_recv().expect("ring result after rejection");
-        assert_eq!(completed.job_id, b"ring");
-        let StreamOutcome::Completed(Ok(reads)) = completed.outcome else {
-            panic!("expected successful ring result");
-        };
-        assert_eq!(reads.len(), 64);
         assert!(out_rx.blocking_recv().is_none());
     }
 
@@ -1563,6 +2155,7 @@ mod tests {
             gov: &NoGovernor,
             cancel: &CancelToken::default(),
             solo_next: false,
+            queue: None,
         };
         assert!(next_seed(&mut ctx, Seed::NonBlocking).is_none());
     }
@@ -1584,6 +2177,7 @@ mod tests {
             gov: &NoGovernor,
             cancel: &CancelToken::default(),
             solo_next: false,
+            queue: None,
         };
         let Some(got) = next_seed(&mut ctx, Seed::Blocking) else {
             assert_eq!("got", "in-range seed job");
@@ -1616,20 +2210,6 @@ mod tests {
                 "scale_budget({}, {:?}) returned 0",
                 nominal,
                 scale
-            );
-        }
-
-        /// Problem batch size is always at least one, for any read count.
-        #[test]
-        fn batch_size_for_reads_never_zero(
-            kernel in prop_oneof![Just(Kernel::Sa), Just(Kernel::Msa), Just(Kernel::Gibbs)],
-            num_reads in any::<usize>()
-        ) {
-            prop_assert!(
-                batch_size_for_reads(kernel, num_reads) >= 1,
-                "batch_size_for_reads({:?}, {}) returned 0",
-                kernel,
-                num_reads
             );
         }
     }

@@ -103,10 +103,7 @@ fn capabilities_json_matches_ane_msa_identity() {
         serde_json::from_slice(&out.stdout).expect("capabilities must be JSON");
     assert_eq!(value["backend"], "ane");
     assert_eq!(value["algorithm"], "msa");
-    assert_eq!(value["maxNodes"], 16_384);
-    assert_eq!(value["maxEdges"], 163_840);
-    assert_eq!(value["streamWidth"], 1);
-    assert_eq!(value["protocolVersion"], 2);
+    assert_eq!(value["protocolVersion"], 3);
     assert_eq!(
         value["supportedKinds"],
         serde_json::json!(["ISING_SAMPLE", "ISING_GENERATE"])
@@ -121,13 +118,13 @@ fn capabilities_json_matches_ane_msa_identity() {
 }
 
 #[test]
-fn version_includes_protocol_two() {
+fn version_includes_protocol_three() {
     let out = run_args(&["--version"]);
     assert!(out.status.success(), "--version failed: {:?}", out.status);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("protocol 2"),
-        "--version must name protocol 2: {text}"
+        text.contains("protocol 3"),
+        "--version must name protocol 3: {text}"
     );
 }
 
@@ -204,9 +201,19 @@ fn solve_returns_thirty_three_consensus_scored_reads() {
     let second = solve(SOLVE_INPUT);
     assert!(second.status.success(), "repeat --solve failed");
     assert_eq!(
-        first.stdout, second.stdout,
+        without_timing(solutions),
+        without_timing(parse_solutions(&second.stdout)),
         "the same --solve input must return identical results"
     );
+}
+
+/// `solutions` without the elapsed times, which differ from run to run.
+fn without_timing(mut solutions: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    for solution in &mut solutions {
+        let object = solution.as_object_mut().expect("solution object");
+        assert!(object.remove("timing").is_some(), "solution has no timing");
+    }
+    solutions
 }
 
 #[test]
@@ -290,7 +297,7 @@ async fn standalone_ane_passes_supported_coordinator_protocol() {
     assert!(session.report.handshake_ok);
     session
         .send(coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 2,
+            protocol_version: quip_solver_core::quip_protocol::session::PROTOCOL_VERSION,
         }))
         .await;
     session
@@ -300,6 +307,7 @@ async fn standalone_ane_passes_supported_coordinator_protocol() {
             heartbeat_s: 15,
             reconnect_window_s: 60,
             backend_toml: format!("num_sweeps = {CONFIGURED_SWEEPS}\n"),
+            ..Default::default()
         }))
         .await;
     session

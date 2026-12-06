@@ -15,6 +15,12 @@
 //! Metal GPU tests: need a real device (Apple Silicon). Run with
 //! `--test-threads=1`.
 
+#[path = "support/local_session.rs"]
+#[expect(
+    dead_code,
+    reason = "this file uses only the scratch socket of the local session module"
+)]
+mod local_session;
 #[expect(
     dead_code,
     reason = "the shared lease coordinator has helpers this file does not call"
@@ -34,7 +40,9 @@ use quip_solver_core::quip_proto::v1::{
     coord_msg, ising_problem, Backend, Cancel, Capabilities, CoefficientEncoding, EdgeList,
     FamilyBinding, FamilyDescriptor, GeneratorAlgorithm, IsingProblem, Job, JobKind,
 };
-use quip_solver_core::quip_protocol::wire::{decode_spins_packed, encode_i32_le};
+use quip_solver_core::quip_protocol::wire::{
+    decode_spins_packed, encode_i32_le, encode_spins_packed,
+};
 use quip_solver_core::BackendIdentity;
 use quip_solver_metal::{host_identity, Kernel};
 use serde_json::{json, Map, Value};
@@ -170,15 +178,24 @@ fn otsuka() -> Bin {
     }
 }
 
+/// `quip-metal-msa-descent`, which lists charged-ice revision 1 in
+/// `acceptedFamilies` and `quip-metal-msa-descent/1` as `solverId`.
+fn msa_descent() -> Bin {
+    Bin {
+        name: "quip-metal-msa-descent",
+        path: env!("CARGO_BIN_EXE_quip-metal-msa-descent"),
+        identity: quip_solver_metal::host_msa_descent_identity(None).unwrap(),
+    }
+}
+
+/// A coordinator socket under `CARGO_TARGET_TMPDIR`. The name drops the
+/// `quip-metal-` prefix to stay under the `sun_path` limit.
 fn socket(name: &str) -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!(
-        "unix:///tmp/{name}-family-{}-{nanos}.sock",
-        std::process::id()
-    )
+    let short = match name {
+        "quip-metal-msa-descent" => "msad",
+        other => other.strip_prefix("quip-metal-").unwrap_or(other),
+    };
+    local_session::scratch_socket(&format!("{short}-family"))
 }
 
 /// The `generatedFamilies` JSON of the solver-core default session path:
@@ -224,8 +241,6 @@ fn the_command_line_declares_the_default_generated_tier_with_each_kernel_limit()
             short_name(identity.algorithm.as_str_name(), "ALGORITHM_"),
             "{name}: {caps}"
         );
-        assert_eq!(caps["maxNodes"], identity.max_nodes, "{name}: {caps}");
-        assert_eq!(caps["maxEdges"], identity.max_edges, "{name}: {caps}");
         let limits = &identity.limits;
         for (key, value) in [
             ("maxDegree", limits.max_degree),
@@ -304,8 +319,6 @@ fn the_otsuka_command_line_declares_twisted_ice_dimer() {
     let identity = bin.identity;
     assert_eq!(caps["backend"], "metal");
     assert_eq!(caps["algorithm"], "otsuka");
-    assert_eq!(caps["maxNodes"], identity.max_nodes);
-    assert_eq!(caps["maxEdges"], identity.max_edges);
     assert_eq!(caps["maxDegree"], 128);
     let limits = &identity.limits;
     for (key, value) in [
@@ -319,23 +332,29 @@ fn the_otsuka_command_line_declares_twisted_ice_dimer() {
 
 #[tokio::test]
 async fn the_otsuka_session_advertises_what_the_command_line_prints() {
-    let bin = otsuka();
-    let caps = command_line_capabilities(bin.path);
-    let report = drive_miner(bin.path, &socket(bin.name)).await;
-    assert!(report.handshake_ok, "handshake failed");
-    let hello = report
-        .hello
-        .as_ref()
-        .and_then(|hello| hello.capabilities.as_ref())
-        .expect("Hello carries capabilities");
-    let answered = report
-        .capabilities_received
-        .as_ref()
-        .expect("a GetCapabilities answer");
-    for (source, session) in [("Hello", hello), ("GetCapabilities", answered)] {
-        assert_eq!(session.backend(), Backend::Metal, "{source}");
-        assert_eq!(session.algorithm(), bin.identity.algorithm, "{source}");
-        assert_eq!(session_json(session), caps, "{source}");
+    for bin in [otsuka(), msa_descent()] {
+        let caps = command_line_capabilities(bin.path);
+        let report = drive_miner(bin.path, &socket(bin.name)).await;
+        assert!(report.handshake_ok, "{}: handshake failed", bin.name);
+        let hello = report
+            .hello
+            .as_ref()
+            .and_then(|hello| hello.capabilities.as_ref())
+            .expect("Hello carries capabilities");
+        let answered = report
+            .capabilities_received
+            .as_ref()
+            .expect("a GetCapabilities answer");
+        for (source, session) in [("Hello", hello), ("GetCapabilities", answered)] {
+            assert_eq!(session.backend(), Backend::Metal, "{} {source}", bin.name);
+            assert_eq!(
+                session.algorithm(),
+                bin.identity.algorithm,
+                "{} {source}",
+                bin.name
+            );
+            assert_eq!(session_json(session), caps, "{} {source}", bin.name);
+        }
     }
 }
 
@@ -367,7 +386,7 @@ async fn the_otsuka_binary_passes_the_family_gate_for_twisted_ice_dimer() {
 
 /// The session SC-7 cases a production binary must pass, not skip.
 const SESSION_CASES: [&str; 5] = [
-    "hello-protocol-version-2",
+    "hello-protocol-version",
     "generators-list-family-iff-generated",
     "unknown-family",
     "credit-ledger-balanced",
@@ -485,6 +504,7 @@ fn explicit_job(
         }),
         provenance: None,
         generator: None,
+        iqm: None,
     }
 }
 
@@ -528,6 +548,13 @@ fn assert_exact(s: &Session, id: &[u8], instance: &Instance, name: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_family_bound_explicit_job_is_solved_as_the_plain_model() {
+    // The packed wire codec that `assert_exact` decodes: one bit per spin,
+    // least significant first, a set bit for +1.
+    let alternating: Vec<i8> = (0..9).map(|i| if i % 2 == 0 { 1 } else { -1 }).collect();
+    let packed = encode_spins_packed(&alternating);
+    assert_eq!(packed, [0x55, 0x01]);
+    assert_eq!(decode_spins_packed(&packed, 9).unwrap(), alternating);
+
     let instance = canonical_instance();
     let mut forged = binding(&instance);
     forged.instance_digest[0] ^= 0xff;

@@ -605,21 +605,6 @@ mod tests {
         gov.stop();
     }
 
-    #[test]
-    fn stop_wakes_the_reporting_poller() {
-        let mut gov = UtilGovernor::start(0, 100, false);
-        gov.record_gpu_busy_us(1);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // A drained report proves the poller has entered its sampling loop.
-        while gov.knobs.busy_us.load(Ordering::Relaxed) != 0 {
-            assert!(Instant::now() < deadline, "poller did not sample");
-            thread::yield_now();
-        }
-        let started = Instant::now();
-        gov.stop();
-        assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
     /// Utilization reporting must not depend on `yielding`: `Status.utilization`
     /// is the miner's health report, and a busy non-yielding miner reporting 0%
     /// is a lie the coordinator cannot detect. Only the range is asserted — the

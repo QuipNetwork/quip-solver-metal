@@ -7,11 +7,12 @@
 
 use clap::Parser;
 use quip_solver_core::CommonArgs;
-use quip_solver_metal::{host_identity, run_metal, Kernel, SaTag};
+use quip_solver_metal::streaming::StallPolicy;
+use quip_solver_metal::{host_identity, run_metal, EngineOverride, Kernel, SaTag};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 2"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,
@@ -24,30 +25,40 @@ struct Cli {
     /// Yield to other GPU users under thermal/display pressure.
     #[arg(long, default_value_t = false)]
     yielding: bool,
+    #[command(flatten)]
+    stall: StallPolicy,
     /// Advertise at most this many nodes. Default: the largest count the
     /// capacity model and the one-sweep limit admit on this host. A value
     /// past that limit is a configuration error.
     #[arg(long)]
     max_nodes: Option<usize>,
-    /// Print the largest model each connectivity and precision admits, then exit. Opens no device.
-    /// The probe applies the memory model only. A running session also applies the one-sweep
-    /// limit and `maxDegree`.
+    /// Print the largest model each connectivity and precision admits, beside the identity
+    /// `--capabilities` advertises and the planned slowdown of each tier, then exit. The grid
+    /// applies the memory model only; the identity also applies the one-sweep limit. Opens no
+    /// device unless `--measure` is given.
     #[arg(long, conflicts_with_all = ["quip_coordinator", "capabilities", "check", "solve"])]
     probe_capacity: bool,
     /// Print the probe as JSON. Only with `--probe-capacity`.
     #[arg(long, requires = "probe_capacity")]
     json: bool,
+    /// Open the device and time one sweep per tier on a degree-20 model, beside the modelled
+    /// time. Only with `--probe-capacity`.
+    #[arg(long, requires = "probe_capacity")]
+    measure: bool,
 }
 
 fn main() -> ExitCode {
     let mut cli = Cli::parse();
     if cli.probe_capacity {
-        quip_solver_metal::probe::print_probe(
-            quip_solver_metal::sampler::Kernel::Sa,
-            &quip_solver_metal::capacity::host_limits(),
-            cli.json,
-        );
-        return ExitCode::SUCCESS;
+        return match host_identity(Kernel::Sa, cli.max_nodes) {
+            Ok(identity) => quip_solver_metal::probe::print_probe(
+                Kernel::Sa,
+                &identity,
+                cli.json,
+                cli.measure.then_some(cli.device),
+            ),
+            Err(code) => code,
+        };
     }
     if cli.common.miner_id.is_none() {
         cli.common.miner_id = Some(format!("metal-{}", cli.device));
@@ -62,5 +73,7 @@ fn main() -> ExitCode {
         cli.device,
         cli.utilization,
         cli.yielding,
+        EngineOverride::default(),
+        cli.stall,
     )
 }

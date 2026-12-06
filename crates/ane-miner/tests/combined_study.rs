@@ -335,7 +335,7 @@ async fn production_channel_study() {
         .await;
     session
         .send(coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 2,
+            protocol_version: quip_solver_core::quip_protocol::session::PROTOCOL_VERSION,
         }))
         .await;
     session
@@ -345,6 +345,7 @@ async fn production_channel_study() {
             heartbeat_s: 15,
             reconnect_window_s: 60,
             backend_toml: engine.config(sweeps),
+            ..Default::default()
         }))
         .await;
     let (u, v): (Vec<_>, Vec<_>) = graph_edges

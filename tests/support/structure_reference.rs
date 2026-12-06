@@ -21,6 +21,7 @@ use quip_solver_metal::cluster::Model;
 
 /// Frozen copy of the sampler's running statistics for the funnel benchmark.
 /// Both scorer variants use the same update, mutex, warmup and cutoff.
+#[cfg(feature = "measurements")]
 #[derive(Default)]
 pub(crate) struct ScreenStats {
     key: (usize, usize, usize),
@@ -29,6 +30,7 @@ pub(crate) struct ScreenStats {
     var: f64,
 }
 
+#[cfg(feature = "measurements")]
 impl ScreenStats {
     pub(crate) fn score(&mut self, key: (usize, usize, usize), median: i64) -> (f64, u64) {
         if key != self.key {
@@ -56,6 +58,7 @@ impl ScreenStats {
 
 /// Score weights of `free`, `tiled_pairs`, `f_mean` and `m2`, fitted by the
 /// CUDA miner.
+#[cfg(feature = "measurements")]
 pub(crate) const DEFAULT_WEIGHTS: [f64; 4] = [1.0, 0.773, 20.8, 22.2];
 
 /// A strong (tile or pair) coupling in milli.
@@ -108,6 +111,7 @@ pub(crate) struct Structure {
 
 impl Structure {
     /// The weighted sum of the four parts; lower is better.
+    #[cfg(feature = "measurements")]
     #[must_use]
     #[expect(clippy::cast_precision_loss, reason = "node counts are far below 2^52")]
     pub(crate) fn score(&self, weights: &[f64; 4]) -> f64 {
@@ -125,6 +129,7 @@ impl Structure {
         Self::calculate::<false>(model).0
     }
 
+    #[cfg(feature = "measurements")]
     pub(crate) fn profiled(model: Model<'_>) -> (Self, [u128; 5]) {
         Self::calculate::<true>(model)
     }

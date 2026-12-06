@@ -8,7 +8,7 @@
 use quip_solver_core::quip_protocol::scoring::energy_milli;
 use quip_solver_core::SampleParams;
 use quip_solver_metal::metal_device::MetalDevice;
-use quip_solver_metal::sampler::{model_footprint, sample_ising, Kernel, SampleError};
+use quip_solver_metal::sampler::{sample_ising, Kernel, SampleError};
 use quip_solver_metal::IsingGraph;
 
 fn device() -> Option<MetalDevice> {
@@ -124,10 +124,10 @@ fn complete_graphs_at_16_64_65_and_200_nodes_report_exact_energies() {
     }
 }
 
-/// K_63 with unit antiferromagnetic couplings, degree 62: past the unit
-/// kernel's 20 neighbours, so MSA runs it on the weighted lane. With `M` the
-/// spin sum, `E = sum_{i<j} s_i s_j = (M^2 - n) / 2`, and odd `n` makes `M`
-/// odd, so the ground energy is `(1 - n) / 2`, at `|M| = 1`.
+/// K_n with unit antiferromagnetic couplings. Degree above 20 stays on the
+/// unit kernel, in row chunks or on a bit matrix. With `M` the spin sum,
+/// `E = sum_{i<j} s_i s_j = (M^2 - n) / 2`, and odd `n` makes `M` odd, so
+/// the ground energy is `(1 - n) / 2`, at `|M| = 1`.
 fn a_dense_unit_model_with_degree_over_20_runs_on_msa(n: usize, sweeps: usize) {
     let Some(dev) = device() else { return };
     let edges: Vec<(usize, usize)> = (0..n)
@@ -146,8 +146,8 @@ fn a_dense_unit_model_with_degree_over_20_runs_on_msa(n: usize, sweeps: usize) {
     }
 }
 
-/// The smallest odd complete graph above the unit kernel degree limit still
-/// exercises MSA's weighted lane, with the same exact-ground assertion.
+/// The smallest odd complete graph above one row chunk, with the same
+/// exact-ground assertion.
 #[test]
 fn a_small_dense_model_with_degree_over_20_runs_on_msa() {
     a_dense_unit_model_with_degree_over_20_runs_on_msa(23, 1000);
@@ -238,15 +238,15 @@ fn a_non_representable_model_is_refused_as_capacity() {
 }
 
 #[test]
-fn every_kernel_refuses_self_loops_for_unit_and_milli_models() {
+fn every_kernel_adds_a_self_loop_to_every_energy() {
     let Some(dev) = device() else { return };
-    for j in [1.0, 0.5] {
+    for (j, energy) in [(1.0, 1_000), (0.5, 500)] {
         let graph = IsingGraph::new(vec![0.0], vec![j], vec![(0, 0)]);
         for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let err = sample_ising(&dev, &graph, &params(16), kernel).unwrap_err();
+            let reads = sample_ising(&dev, &graph, &params(16), kernel).unwrap();
             assert!(
-                matches!(&err, SampleError::TooLarge(message) if message.contains("self-loop")),
-                "{kernel:?}, J={j}: {err:?}"
+                reads.iter().all(|r| r.energy_milli == energy),
+                "{kernel:?}, J={j}: {reads:?}"
             );
         }
     }
@@ -277,44 +277,4 @@ fn msa_anneals_weights_not_signs() {
     let want = brute_force_min(&triangle);
     let reads = sample_ising(&dev, &triangle, &params(500), Kernel::Msa).unwrap();
     assert!(reads.iter().all(|r| r.energy_milli == want), "{reads:?}");
-}
-
-/// A ring whose coefficients are multiples of 250 milli with one quotient
-/// above 63, so the model is wide and takes `int8_t` storage at scale 250.
-/// With `fine` set, one coefficient is 1 milli, so the gcd is 1 and a quotient
-/// of 100 000 does not fit: the same shape on plain `int` storage.
-fn scaled_ring(fine: bool) -> IsingGraph {
-    let n = 100;
-    let edges: Vec<(usize, usize)> = (0..n).map(|v| (v, (v + 1) % n)).collect();
-    let mut j: Vec<f64> = (0..n)
-        .map(|k| f64::from((k % 7) as i32 - 3) * 0.25)
-        .collect();
-    j[0] = 25.0;
-    let mut h = vec![0.25; n];
-    if fine {
-        h[1] = 0.001;
-    }
-    IsingGraph::new(h, j, edges)
-}
-
-#[test]
-fn a_scaled_i8_model_uses_one_byte_per_coupler() {
-    let scaled = scaled_ring(false);
-    let plain = scaled_ring(true);
-    let edges = scaled.edges.len();
-    let nodes = scaled.h.len();
-    for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-        let narrow = model_footprint(&scaled, &params(64), kernel).unwrap();
-        let wide = model_footprint(&plain, &params(64), kernel).unwrap();
-        assert_eq!(narrow.storage, wide.storage, "{kernel:?}");
-        // The J values (two per edge) and the h values drop from four bytes
-        // to one. Deltas and fields stay `int`.
-        let saved = 3 * (2 * edges + nodes);
-        assert_eq!(
-            wide.per_instance_bytes - narrow.per_instance_bytes,
-            saved,
-            "{kernel:?}"
-        );
-        assert_eq!(wide.shared_bytes, narrow.shared_bytes, "{kernel:?}");
-    }
 }

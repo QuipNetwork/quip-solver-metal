@@ -678,9 +678,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "ising-generators"
-version = "0.0.16-rc2"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0097ca57eb1e86ef93d811064436f380c7a937649da2af27e3b93a61556a258"
+checksum = "3fe7982963a5a0c934db4f68d2952316622347627f120c6078cb7f0da5c58ada"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -950,9 +950,9 @@ checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quip-proto"
-version = "0.0.16-rc2"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "150bd5e22ae6b5b8fcd485703b3c1eea13f3ed5454933cecd36941c92e1c9526"
+checksum = "a0778de642a5a7d77ca947f4b5a3d7b36f136af69bb7d4076d03873451b25af4"
 dependencies = [
  "prost",
  "tonic",
@@ -960,9 +960,9 @@ dependencies = [
 
 [[package]]
 name = "quip-protocol"
-version = "0.0.16-rc2"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33561012627e2fb6d00ea526ca84773f07081f00df6941ff8a7be871a9e837c8"
+checksum = "9829261dccad41bfe8d12ffff0e00cb219f8a2e7208ab3ada5c8dbea30222848"
 dependencies = [
  "ising-generators",
  "quip-proto",
@@ -985,9 +985,9 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-conformance"
-version = "0.0.16-rc2"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dcdd11ce910a82e0e780631b727444e9343586ad66e5cbfef21b7cd03b835a5"
+checksum = "b103fd4187853aaa495280905900c42ce9bc8de8bce19222de416502ad251301"
 dependencies = [
  "hyper-util",
  "ising-generators",
@@ -1004,9 +1004,9 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-core"
-version = "0.0.16-rc2"
+version = "0.0.18-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4c0af2d44f4cc1f39c17777f459ff81a59704ff3f47b61ebb4eed851f2a3f3"
+checksum = "f871c165d2606b656cc3bff6af1e46d3d941a2d3a0bcd4348e64cb913afd5827"
 dependencies = [
  "base64",
  "clap",
@@ -1030,8 +1030,9 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-metal"
-version = "0.4.2"
+version = "0.4.3-rc2"
 dependencies = [
+ "blake3",
  "clap",
  "core-foundation-sys",
  "io-kit-sys",

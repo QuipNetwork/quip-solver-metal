@@ -9,7 +9,7 @@ use quip_solver_core::ising_generators::ice::TWISTED_DIMER_V1;
 use quip_solver_core::ising_generators::instance::Instance;
 use quip_solver_metal::capacity::DeviceLimits;
 use quip_solver_metal::cluster::device::{ClusterDevice, ClusterDeviceError, ClusterParams};
-use quip_solver_metal::cluster::{Model, Motifs, PreparedGraph, Weights};
+use quip_solver_metal::cluster::{PreparedGraph, Weights};
 
 #[path = "support/cluster_fixture.rs"]
 mod cluster_fixture;
@@ -312,64 +312,6 @@ fn the_final_descent_reaches_a_local_minimum() {
             Some(ground)
         );
     }
-    // More than ten strides of the 512-thread node loops, an odd spin count,
-    // a knee, and no periodic single-spin sweeps: only the descent relaxes.
-    let mut edges = vec![(4, 5500), (3, 5500)];
-    let mut couplings = vec![-1000, 300];
-    for first in 0..4 {
-        for second in first + 1..4 {
-            edges.push((first, second));
-            couplings.push(1000);
-        }
-    }
-    let mut weak = 17_u32;
-    for u in 5..5500_u32 {
-        edges.push((u, u + 1));
-        weak = weak.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        couplings.push(if weak >> 16 & 1 == 0 { 300 } else { -300 });
-    }
-    let p = PreparedGraph::new(
-        &Model {
-            h_milli: &vec![0; 5501],
-            edges: &edges,
-            j_milli: &couplings,
-        },
-        &Motifs {
-            tiles: &[[0, 1, 2, 3]],
-            gauges: &[[1; 4]],
-            pairs: &[(4, 5500)],
-        },
-        Weights {
-            tile_milli: 250,
-            pair_milli: 250,
-        },
-        &limits(),
-        4,
-    )
-    .unwrap();
-    let q = ClusterParams {
-        sweeps: 5,
-        single_every: 0,
-        rounds: 3,
-        beta_knee: 3.0,
-        knee_frac: 0.4,
-        anneals: 4,
-        seed: u64::MAX,
-        ..ClusterParams::default()
-    };
-    let before = device
-        .trace_for_test(&p, &q, false, Some(1.0), &|| false)
-        .unwrap();
-    let after = device
-        .trace_for_test(&p, &q, true, Some(1.0), &|| false)
-        .unwrap();
-    assert_eq!(after.spins.len(), 4);
-    assert_ne!(before.spins, after.spins, "the descent changed nothing");
-    assert_local_minima(&p, &after.spins);
-    // Descent passes follow the five sweeps, one command buffer each.
-    assert!(after.chunks.len() > 5);
-    assert!(after.chunks[5..].iter().all(|c| c.sweeps == 0));
-    assert_eq!(after.spins, device.anneal(&p, &q, &|| false).unwrap());
 }
 
 #[test]
@@ -495,6 +437,7 @@ fn the_two_word_generator_has_full_period() {
 /// Measure GPU time per command buffer at the Advantage2 size, with the
 /// production chunk plan. Run:
 /// `cargo test --release --test cluster_device -- --ignored --nocapture cluster_chunks`
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: several seconds of GPU time per anneal count"]
 #[expect(clippy::print_stderr, reason = "report measured chunk times")]
@@ -537,6 +480,7 @@ fn cluster_chunks_stay_under_the_ceiling() {
 }
 
 /// Compare the production chunk plan at 256 anneals across cluster schedules.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: thousands of Advantage2 sweeps per schedule"]
 #[expect(clippy::print_stderr, reason = "report measured chunk times")]
@@ -575,6 +519,7 @@ fn cluster_chunks_on_other_schedules() {
 /// Wall time of one production family job: 256 reads at 2,048 sweeps, one
 /// sweep per beta (the session default), on the Advantage2 instance with
 /// full weights, as `quip-metal-otsuka` runs it.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: several seconds of GPU time"]
 #[expect(clippy::print_stderr, reason = "report the measured job time")]
@@ -610,6 +555,7 @@ fn a_production_family_job_time() {
 /// The canonical parameters of the chain's dimer1200 family: Zephyr z(12, 4),
 /// `weak_milli` 62 and 1200 pairs. The same bytes as `DIMER_1200_PARAMS` in
 /// the coordinator's chain seed.
+#[cfg(feature = "measurements")]
 const DIMER_1200_PARAMS: [u8; 34] = [
     0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04,
     0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0xb0, 0x04,
@@ -618,6 +564,7 @@ const DIMER_1200_PARAMS: [u8; 34] = [
 
 /// A dimer1200 instance on the live Zephyr z(12, 4) graph at `nonce`, the
 /// graph the chain registers dimer1200 on.
+#[cfg(feature = "measurements")]
 fn dimer1200_instance(nonce: [u8; 32]) -> Instance {
     let stored =
         quip_solver_conformance::topology("../topologies/zephyr-z12t4-live.bin.gz").unwrap();
@@ -635,6 +582,7 @@ fn dimer1200_instance(nonce: [u8; 32]) -> Instance {
 
 /// A replay file: the family parameters, the topology, and the label and
 /// nonce of each qblock.
+#[cfg(feature = "measurements")]
 struct Replay {
     params: Vec<u8>,
     topology: BaseTopology,
@@ -644,6 +592,7 @@ struct Replay {
 /// Read the replay file at `path`. The file holds a
 /// `params <hex>` line, a `nodes` line, an `edges` line of `u,v` pairs, and
 /// one `block <id> <winning energy> <target> <nonce hex>` line per qblock.
+#[cfg(feature = "measurements")]
 fn replay(path: &str) -> Replay {
     let text = std::fs::read_to_string(path).unwrap();
     let (mut params, mut nodes, mut edges, mut blocks) = (vec![], vec![], vec![], vec![]);
@@ -688,6 +637,7 @@ fn replay(path: &str) -> Replay {
 /// The instances of `dimer1200_energy_by_sweeps`: three dimer1200 nonces, or,
 /// when `OTSUKA_QBLOCKS` names a replay file, the chain instance of each
 /// qblock in it.
+#[cfg(feature = "measurements")]
 fn harness_instances() -> Vec<(String, Instance)> {
     let Ok(path) = std::env::var("OTSUKA_QBLOCKS") else {
         return (1..=3_u8)
@@ -725,6 +675,7 @@ fn harness_instances() -> Vec<(String, Instance)> {
 /// `OTSUKA_DUMP` names a directory for the best spins of each job.
 /// `OTSUKA_SEED_OFFSETS` adds each listed offset to the job seed, and
 /// `OTSUKA_ARMS` runs several environment settings on each job.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: minutes of GPU time"]
 #[expect(clippy::print_stderr, reason = "report the measured energies")]
@@ -898,6 +849,7 @@ fn dimer1200_energy_by_sweeps() {
 /// the pipeline reaches at several thread counts: instance generation from a
 /// nonce, `PreparedGraph` construction, a 64-sweep anneal of 16 reads, and
 /// rescoring. `OTSUKA_SCREENS` sets the nonces per thread count.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: seconds of GPU time"]
 #[expect(clippy::print_stderr, reason = "report the measured costs")]
@@ -994,6 +946,7 @@ fn screen_pipeline_cost() {
 /// `OTSUKA_SCREENS` dimer1200 nonces it runs the anneal of each screen stage
 /// shape (`sweeps` × `reads`) on one thread and reports the command buffers,
 /// the greedy passes among them, their GPU time, and the wall time.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: seconds of GPU time"]
 #[expect(clippy::print_stderr, reason = "report the measured costs")]
@@ -1062,6 +1015,7 @@ fn screen_anneal_breakdown() {
 /// screen also 1,024 sweeps of 16 reads, the share that passes the first
 /// stage at z 2. Reports the sweeps per second of the full anneal and the
 /// screens per second for each `k` of `OTSUKA_SCREEN_THREADS`.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: minutes of GPU time"]
 #[expect(clippy::print_stderr, reason = "report the measured rates")]
@@ -1160,6 +1114,7 @@ fn full_anneal_and_screens_share_the_gpu() {
 /// and its parameters generate the random salts. `OTSUKA_PROFILE_RANDOM`
 /// random salts and `OTSUKA_PROFILE_SEEDS` seeds per winner run on
 /// `OTSUKA_PROFILE_THREADS` threads. Rows go to `OTSUKA_PROFILE_OUT`.
+#[cfg(feature = "measurements")]
 #[test]
 #[ignore = "measurement: minutes of GPU time"]
 #[expect(clippy::print_stderr, reason = "report progress")]

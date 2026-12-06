@@ -97,27 +97,48 @@ fn assert_anneals_zero_field_ring(bin: &str, j: f64) {
     }
 }
 
-/// The ticket's ring: couplings of 1000.
+/// Each binary reaches the ground state of the ring with couplings of 1000,
+/// the ticket's ring, and of unit couplings, which select the narrow SA
+/// kernel and the unit multi-spin kernel.
+///
+/// The multi-spin binary also anneals a 12-spin ferromagnetic ring, `h = 0`
+/// and `J = -0.25`, with ground energy −3,000 milli. The weighted sparse
+/// kernel visits every node and accepts a flat move 15 times in 16
+/// (`wide_reference` checks the cutoff).
 #[test]
-fn quip_metal_sa_anneals_the_zero_field_ring() {
-    assert_anneals_zero_field_ring(env!("CARGO_BIN_EXE_quip-metal-sa"), 1000.0);
-}
-
-/// Unit couplings select the narrow kernel.
-#[test]
-fn quip_metal_sa_anneals_the_zero_field_unit_ring() {
-    assert_anneals_zero_field_ring(env!("CARGO_BIN_EXE_quip-metal-sa"), 1.0);
-}
-
-#[test]
-fn quip_metal_msa_anneals_the_zero_field_ring() {
-    assert_anneals_zero_field_ring(env!("CARGO_BIN_EXE_quip-metal-msa"), 1000.0);
-}
-
-/// Unit couplings select the unit multi-spin kernel.
-#[test]
-fn quip_metal_msa_anneals_the_zero_field_unit_ring() {
-    assert_anneals_zero_field_ring(env!("CARGO_BIN_EXE_quip-metal-msa"), 1.0);
+fn each_binary_anneals_the_zero_field_ring() {
+    for bin in [
+        env!("CARGO_BIN_EXE_quip-metal-sa"),
+        env!("CARGO_BIN_EXE_quip-metal-msa"),
+    ] {
+        for j in [1000.0, 1.0] {
+            assert_anneals_zero_field_ring(bin, j);
+        }
+    }
+    let n = 12_usize;
+    let edges: Vec<[usize; 2]> = (0..n)
+        .map(|i| {
+            let k = (i + 1) % n;
+            [i.min(k), i.max(k)]
+        })
+        .collect();
+    let problem = json!({
+        "h": vec![0.0; n],
+        "j": vec![-0.25; n],
+        "edges": edges,
+        "num_reads": READS,
+        "num_sweeps": 1000,
+        "sweeps_per_beta": 1,
+        "beta_range": null,
+        "seed": 7,
+    });
+    let got = energies(&solve(env!("CARGO_BIN_EXE_quip-metal-msa"), &problem));
+    assert_eq!(got.len(), READS);
+    let at_ground = got.iter().filter(|&&e| e == -3_000).count();
+    assert!(
+        at_ground >= 48,
+        "{at_ground}/{READS} reads at -3000 milli; energies {got:?}"
+    );
 }
 
 /// One field on the ring picks one of the two orientations: the best read
@@ -145,12 +166,8 @@ fn assert_repeats_its_samples(bin: &str) {
 }
 
 #[test]
-fn quip_metal_sa_repeats_its_samples_on_the_zero_field_ring() {
+fn each_binary_repeats_its_samples_on_the_zero_field_ring() {
     assert_repeats_its_samples(env!("CARGO_BIN_EXE_quip-metal-sa"));
-}
-
-#[test]
-fn quip_metal_msa_repeats_its_samples_on_the_zero_field_ring() {
     assert_repeats_its_samples(env!("CARGO_BIN_EXE_quip-metal-msa"));
 }
 
@@ -190,17 +207,14 @@ fn assert_solves_max_cut_torus(bin: &str) {
 }
 
 #[test]
-fn quip_metal_sa_solves_zero_field_max_cut_on_a_lattice() {
+fn each_binary_solves_zero_field_max_cut_on_a_lattice() {
     assert_solves_max_cut_torus(env!("CARGO_BIN_EXE_quip-metal-sa"));
-}
-
-#[test]
-fn quip_metal_msa_solves_zero_field_max_cut_on_a_lattice() {
     assert_solves_max_cut_torus(env!("CARGO_BIN_EXE_quip-metal-msa"));
 }
 
-/// A one-node model has nothing to anneal around: every read takes the spin
-/// its field prefers.
+/// A one-node model has nothing to anneal around and leaves no node out of a
+/// sweep. Each replica draws its own flips, so at the coldest default rung
+/// (beta = ln(100) / 2) about 1% of reads end against the field.
 #[test]
 fn quip_metal_msa_solves_a_single_node_with_a_field() {
     let problem = json!({
@@ -214,7 +228,13 @@ fn quip_metal_msa_solves_a_single_node_with_a_field() {
         "seed": 7,
     });
     let got = energies(&solve(env!("CARGO_BIN_EXE_quip-metal-msa"), &problem));
-    assert_eq!(got, vec![-1000; READS]);
+    assert_eq!(got.len(), READS);
+    assert!(got.iter().all(|&e| e == -1000 || e == 1000), "{got:?}");
+    let at_ground = got.iter().filter(|&&e| e == -1000).count();
+    assert!(
+        at_ground >= MIN_GROUND_READS,
+        "{at_ground}/{READS}: {got:?}"
+    );
 }
 
 /// Two unconnected nodes, each with a field, annealed for one cold sweep.
@@ -234,21 +254,14 @@ fn two_fields_one_sweep() -> Value {
 /// The last sweep of a read visits every node, so a one-sweep anneal still
 /// settles each node against its field.
 #[test]
-fn quip_metal_sa_visits_every_node_in_a_one_sweep_anneal() {
-    let got = energies(&solve(
+fn each_binary_visits_every_node_in_a_one_sweep_anneal() {
+    for bin in [
         env!("CARGO_BIN_EXE_quip-metal-sa"),
-        &two_fields_one_sweep(),
-    ));
-    assert_eq!(got, vec![-2000; READS]);
-}
-
-#[test]
-fn quip_metal_msa_visits_every_node_in_a_one_sweep_anneal() {
-    let got = energies(&solve(
         env!("CARGO_BIN_EXE_quip-metal-msa"),
-        &two_fields_one_sweep(),
-    ));
-    assert_eq!(got, vec![-2000; READS]);
+    ] {
+        let got = energies(&solve(bin, &two_fields_one_sweep()));
+        assert_eq!(got, vec![-2000; READS], "{bin}");
+    }
 }
 
 /// Coupling of the Float32 ring: off the milli grid, so the classifier
@@ -286,13 +299,10 @@ fn assert_float_build_anneals_the_zero_field_ring(kernel: Kernel) {
 }
 
 #[test]
-fn float_sa_anneals_the_zero_field_ring() {
-    assert_float_build_anneals_the_zero_field_ring(Kernel::Sa);
-}
-
-#[test]
-fn float_msa_anneals_the_zero_field_ring() {
-    assert_float_build_anneals_the_zero_field_ring(Kernel::Msa);
+fn float_builds_anneal_the_zero_field_ring() {
+    for kernel in [Kernel::Sa, Kernel::Msa] {
+        assert_float_build_anneals_the_zero_field_ring(kernel);
+    }
 }
 
 /// Assert the QUIP_MSA_SPILL build reaches the ground state of the zero-field
@@ -343,13 +353,10 @@ fn assert_spill_build_anneals_the_zero_field_ring(j: f64) {
 }
 
 #[test]
-fn msa_spill_build_anneals_the_zero_field_ring() {
-    assert_spill_build_anneals_the_zero_field_ring(1.5);
-}
-
-#[test]
-fn msa_float_spill_build_anneals_the_zero_field_ring() {
-    assert_spill_build_anneals_the_zero_field_ring(FLOAT_J);
+fn msa_spill_builds_anneal_the_zero_field_ring() {
+    for j in [1.5, FLOAT_J] {
+        assert_spill_build_anneals_the_zero_field_ring(j);
+    }
 }
 
 /// Assert the QUIP_SA_GLOBAL build reaches the ground state of the zero-field
@@ -443,15 +450,10 @@ fn assert_dense_build_anneals_the_zero_field_ring(kernel: Kernel, j: f64) {
 }
 
 #[test]
-fn sa_dense_build_anneals_the_zero_field_ring() {
-    for j in [1.0, 1000.0, FLOAT_J] {
-        assert_dense_build_anneals_the_zero_field_ring(Kernel::Sa, j);
-    }
-}
-
-#[test]
-fn msa_dense_build_anneals_the_zero_field_ring() {
-    for j in [1.0, 1000.0, FLOAT_J] {
-        assert_dense_build_anneals_the_zero_field_ring(Kernel::Msa, j);
+fn dense_builds_anneal_the_zero_field_ring() {
+    for kernel in [Kernel::Sa, Kernel::Msa] {
+        for j in [1.0, 1000.0, FLOAT_J] {
+            assert_dense_build_anneals_the_zero_field_ring(kernel, j);
+        }
     }
 }
