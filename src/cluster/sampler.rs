@@ -2090,8 +2090,9 @@ impl<D: ClusterBackend, S: Sampler + ClusterGovernor> Sampler for OtsukaSampler<
     }
 
     /// The miner works each lease itself: it generates the instances on its
-    /// workers and sends one `Result` per lease at most ([`LeaseReport`]). `QUIP_OTSUKA_LOCAL_LEASES=0` leaves the leases to the
-    /// session, which generates each salt and sends it as a stream job.
+    /// workers and sends one `Result` per finished salt.
+    /// `QUIP_OTSUKA_LOCAL_LEASES=0` leaves the leases to the session, which
+    /// generates each salt and sends it as a stream job.
     fn generates_locally() -> bool {
         std::env::var("QUIP_OTSUKA_LOCAL_LEASES").map_or(true, |v| v != "0")
     }

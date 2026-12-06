@@ -14,7 +14,7 @@
 //! - `m2`: the same mean for weak couplings between two tiles that share a
 //!   variable, in units.
 //!
-//! The CUDA weights [`DEFAULT_WEIGHTS`] were fitted on 304 winning Aglais
+//! The CUDA weights [`DEFAULT_WEIGHTS`](crate::cluster::structure::DEFAULT_WEIGHTS) were fitted on 304 winning Aglais
 //! twisted-ice instances against 2,000 random salts.
 
 use super::Model;
