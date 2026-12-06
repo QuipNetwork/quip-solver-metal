@@ -71,12 +71,14 @@ const WEIGHTS: [Weights; 5] = [
     },
 ];
 
-// Decode the ABI independently: slot-major words, high u16 node, low i16 J.
-fn ell_energy(deg: &[i32], ell: &[i32], spins: &[i8]) -> i64 {
+// Decode the ABI independently: four-slot groups of a node, group-major,
+// high u16 node, low i16 J. Padded slots are zero words.
+fn ell_energy(ell: &[i32], spins: &[i8]) -> i64 {
+    let n = spins.len();
     let mut twice = 0;
-    for u in 0..spins.len() {
-        for slot in 0..usize::try_from(deg[u]).unwrap() {
-            let bytes = ell[slot * spins.len() + u].to_le_bytes();
+    for u in 0..n {
+        for slot in 0..ell.len() / n {
+            let bytes = ell[((slot / 4) * n + u) * 4 + slot % 4].to_le_bytes();
             let v = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
             let j = i16::from_le_bytes([bytes[0], bytes[1]]);
             twice += i64::from(j) * i64::from(spins[u]) * i64::from(spins[v]);
@@ -102,8 +104,8 @@ fn every_state_preserves_energy_in_both_orders_and_all_layers() {
             assert_eq!(tile + link, p.strong_energy(&s).unwrap());
             assert_eq!(residual, p.weak_energy(&s).unwrap());
             assert_eq!(tile + link + residual, total);
-            assert_eq!(ell_energy(&d.all_deg, &d.all_ell, &device), total);
-            assert_eq!(ell_energy(&d.weak_deg, &d.weak_ell, &device), residual);
+            assert_eq!(ell_energy(&d.all_ell, &device), total);
+            assert_eq!(ell_energy(&d.weak_ell, &device), residual);
             let mut strong = 0;
             for (t, (nodes, gauge)) in d
                 .tiles
@@ -228,7 +230,6 @@ fn edgeless_and_zero_coupling_models_keep_every_node() {
     let p = f.prepare(Weights::FULL, &limits()).unwrap();
     assert!(p.layout().all_ell.is_empty());
     assert!(p.layout().weak_ell.is_empty());
-    assert_eq!(p.layout().all_deg, [0, 0, 0]);
     assert_eq!(p.layout().header, [3, 0, 0, 0, 0, 2]);
     assert_eq!(p.layout().color_off.last(), Some(&3));
     for s in states(3) {
@@ -349,13 +350,13 @@ fn footprint_counts_padded_tables_weights_state_and_rng() {
         colors: 4,
     };
     let f = cluster_footprint(shape);
-    // 32 tile + 8 gauge + 16 pair + 64 degree + 288 ELL + 20 colors
-    // + 32 field + 8 tile weight + 8 link weight + 4 descent flag.
-    assert_eq!(f.shared_bytes, 480);
+    // 32 tile + 8 gauge + 16 pair + 384 ELL (rows of 4 and 8 slots)
+    // + 20 colors + 32 field + 8 tile weight + 8 link weight + 4 descent flag.
+    assert_eq!(f.shared_bytes, 512);
     // parent and acc (8 bytes) plus one spin byte per node, then the
     // per-thread random state.
     assert_eq!(f.per_instance_bytes, 8 * 9 + 512 * 8);
-    assert_eq!(f.total(3, 1), 480 + 3 * (8 * 9 + 512 * 8));
+    assert_eq!(f.total(3, 1), 512 + 3 * (8 * 9 + 512 * 8));
     let huge = ClusterShape {
         nodes: usize::MAX,
         ..shape
@@ -457,4 +458,135 @@ fn canonical_generator_instance_prepares_and_rescores_every_state() {
             .unwrap_err(),
         PrepareError::UnsupportedFamily
     );
+}
+
+/// The canonical parameters of the chain's dimer1200 family, as in
+/// `tests/cluster_device.rs`.
+const DIMER_1200_PARAMS: [u8; 34] = [
+    0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04,
+    0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0xb0, 0x04,
+    0x00, 0x00,
+];
+
+/// FNV-1a over the bytes of every device array and both permutations.
+fn layout_digest(p: &PreparedGraph, mut hash: u64) -> u64 {
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let d = p.layout();
+    for ints in [
+        &d.header[..],
+        &d.tiles,
+        &d.pairs,
+        &d.weak_ell,
+        &d.all_ell,
+        &d.color_off,
+        &d.h,
+        &d.tile_w,
+        &d.link_w,
+    ] {
+        for v in ints {
+            eat(&v.to_le_bytes());
+        }
+    }
+    for g in &d.gauges {
+        eat(&g.to_le_bytes());
+    }
+    for perm in [p.device_to_original(), p.original_to_device()] {
+        for &v in perm {
+            eat(&(v as u64).to_le_bytes());
+        }
+    }
+    hash
+}
+
+/// The device arrays of four dimer1200 instances on the live Zephyr
+/// z(12, 4) graph, at both weight settings, hash to the value recorded from
+/// the preparation code with four-slot ELL groups (2026-11-16). The anneal
+/// reads only these arrays, so the same digest gives the same spins for the
+/// same seed.
+#[test]
+fn dimer1200_device_arrays_keep_their_recorded_digest() {
+    let stored =
+        quip_solver_conformance::topology("../topologies/zephyr-z12t4-live.bin.gz").unwrap();
+    let topology = BaseTopology::new(stored.nodes, &stored.edges).unwrap();
+    let nonces: Vec<[u8; 32]> = (0..4_u8).map(|i| [i + 7; 32]).collect();
+    let instances = quip_solver_conformance::families::export_instances(
+        &TWISTED_DIMER_V1,
+        &DIMER_1200_PARAMS,
+        &topology,
+        &nonces,
+    )
+    .unwrap();
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for instance in instances {
+        let instance = instance.unwrap();
+        for weights in [
+            Weights::FULL,
+            Weights {
+                tile_milli: 250,
+                pair_milli: 250,
+            },
+        ] {
+            let p =
+                PreparedGraph::from_instance(&instance, &TWISTED_DIMER_V1, weights, &limits(), 40)
+                    .unwrap();
+            hash = layout_digest(&p, hash);
+        }
+    }
+    assert_eq!(hash, 0x963a_d14f_d5e3_4aca, "digest {hash:#018x}");
+}
+
+/// The lease path scores a read on the prepared graph, and the stream path
+/// scores it on the job's `f64` model. Both give the instance energy, so a
+/// screen sees the same median on either path.
+#[test]
+fn the_prepared_graph_and_the_job_model_score_a_read_alike() {
+    let stored =
+        quip_solver_conformance::topology("../topologies/zephyr-z12t4-live.bin.gz").unwrap();
+    let topology = BaseTopology::new(stored.nodes, &stored.edges).unwrap();
+    let instance = quip_solver_conformance::families::export_instances(
+        &TWISTED_DIMER_V1,
+        &DIMER_1200_PARAMS,
+        &topology,
+        &[[9; 32]],
+    )
+    .unwrap()
+    .remove(0)
+    .unwrap();
+    let weights = Weights {
+        tile_milli: 250,
+        pair_milli: 250,
+    };
+    let p =
+        PreparedGraph::from_instance(&instance, &TWISTED_DIMER_V1, weights, &limits(), 4).unwrap();
+    let unit =
+        |milli: &[i32]| -> Vec<f64> { milli.iter().map(|&v| f64::from(v) / 1000.0).collect() };
+    let (h, j) = (unit(instance.h()), unit(instance.j()));
+    let edges: Vec<(usize, usize)> = instance
+        .edges()
+        .iter()
+        .map(|&(u, v)| (u as usize, v as usize))
+        .collect();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..8 {
+        let spins: Vec<i8> = (0..instance.h().len())
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if state & 1 == 0 {
+                    1
+                } else {
+                    -1
+                }
+            })
+            .collect();
+        assert_eq!(
+            p.energy(&spins).unwrap() + instance.offset_milli(),
+            quip_solver_core::quip_protocol::scoring::energy_milli(&spins, &h, &j, &edges)
+        );
+    }
 }

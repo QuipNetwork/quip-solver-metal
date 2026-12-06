@@ -101,6 +101,7 @@ impl Session {
             let mut command = Command::new(binary);
             command.args(["--quip-coordinator", socket]);
             command.args(["--miner-id", "lease-test"]);
+            command.env("QUIP_OTSUKA_STATS", "off");
             command
         })
         .await

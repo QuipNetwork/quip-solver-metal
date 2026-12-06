@@ -11,9 +11,11 @@
 //! before every command buffer.
 
 use super::{PrepareError, PreparedGraph, SpinError};
-use crate::capacity::{CapacityError, DeviceLimits, CLUSTER_THREADS};
+use crate::capacity::{cluster_ell_slots, CapacityError, DeviceLimits, CLUSTER_THREADS};
 use crate::metal_device::{shared, MetalError, PipelineId};
 use metal::{ComputePipelineState, Device, MTLResourceOptions, MTLSize};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 
 /// Cluster work per node update, as a multiple of the SA spin-update rate,
 /// for chunk sizing. Measured at 4,577 nodes and 1 to 256 anneals on an
@@ -30,7 +32,7 @@ const MAX_UINT_INDEX: usize = u32::MAX as usize;
 
 /// A cluster schedule and launch. The research defaults follow
 /// `run_cluster.py:39-46`; weights belong to the prepared graph.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClusterParams {
     /// Total cluster sweeps, in `1..=i32::MAX`.
     pub sweeps: usize,
@@ -59,7 +61,7 @@ pub struct ClusterParams {
 }
 
 /// `sweeps_per_beta` sweeps at each beta in turn.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BetaLadder {
     /// Positive, finite betas, in order.
     pub betas: Vec<f32>,
@@ -126,7 +128,7 @@ pub enum ClusterDeviceError {
     Spin(#[from] SpinError),
 }
 
-/// The kernel's `Params`, passed by value. Seven `int` then six `float`.
+/// The kernel's `Params`, passed by value. Nine `int` then six `float`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct ClusterArgs {
@@ -137,6 +139,10 @@ struct ClusterArgs {
     sweeps: i32,
     single_every: i32,
     rounds: i32,
+    /// Four-slot groups per row of the residual ELL table.
+    weak_groups: i32,
+    /// Four-slot groups per row of the original ELL table.
+    all_groups: i32,
     beta_min: f32,
     beta_knee: f32,
     knee_frac: f32,
@@ -238,6 +244,12 @@ impl ClusterParams {
             reason = "milli weights are at most 1000, exact in f32"
         )]
         let weight = |w: Option<&i32>| w.copied().unwrap_or(1000) as f32;
+        let groups = |width: i32| {
+            usize::try_from(width)
+                .ok()
+                .and_then(|w| i32::try_from(cluster_ell_slots(w) / 4).ok())
+                .ok_or(ClusterDeviceError::Parameter("ELL width exceeds i32"))
+        };
         Ok(ClusterArgs {
             n: layout.header[0],
             tiles: layout.header[1],
@@ -246,6 +258,8 @@ impl ClusterParams {
             sweeps: int(self.sweeps)?,
             single_every: int(self.single_every)?,
             rounds: int(self.rounds)?,
+            weak_groups: groups(layout.header[3])?,
+            all_groups: groups(layout.header[4])?,
             beta_min: self.beta_min,
             beta_knee: self.beta_knee,
             knee_frac: self.knee_frac,
@@ -287,7 +301,7 @@ pub struct ClusterDevice {
     device: Device,
     queue: metal::CommandQueue,
     pipeline: ComputePipelineState,
-    /// `cluster_anneal_tg`: spins and parents in threadgroup memory, for
+    /// `cluster_anneal_tg`: spins, parents, and sums in threadgroup memory, for
     /// graphs of at most [`CLUSTER_TG_NODES`] nodes.
     pipeline_tg: Option<ComputePipelineState>,
     limits: DeviceLimits,
@@ -306,6 +320,15 @@ impl std::fmt::Debug for ClusterDevice {
 }
 
 impl ClusterDevice {
+    pub(crate) fn hardware_id(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.device.name(),
+            self.device.registry_id(),
+            self.limits.memory_bytes,
+            self.limits.max_buffer_bytes
+        )
+    }
     pub(crate) fn limits(&self) -> DeviceLimits {
         self.limits
     }
@@ -374,11 +397,12 @@ impl ClusterDevice {
         params: &ClusterParams,
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<Vec<i8>>, ClusterDeviceError> {
-        self.anneal_reporting(prepared, params, stop, &|_| {})
+        self.anneal_reporting(prepared, params, stop, &|_| {}, None)
     }
 
     /// [`Self::anneal`] that passes the GPU microseconds of each completed
-    /// command buffer to `busy_us`, for the utilization governor.
+    /// command buffer to `busy_us`, for the utilization governor, and checks
+    /// a long anneal at the checkpoints of `watch`.
     ///
     /// # Errors
     /// The errors of [`Self::anneal`].
@@ -388,8 +412,9 @@ impl ClusterDevice {
         params: &ClusterParams,
         stop: &dyn Fn() -> bool,
         busy_us: &dyn Fn(u64),
+        watch: Option<&Watch<'_>>,
     ) -> Result<Vec<Vec<i8>>, ClusterDeviceError> {
-        self.run(prepared, params, stop, busy_us, true, None)
+        self.run(prepared, params, stop, busy_us, true, None, watch)
             .map(|trace| trace.spins)
     }
 
@@ -424,9 +449,14 @@ impl ClusterDevice {
             &|_| {},
             final_descent,
             planning_rate,
+            None,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the private body of the public entry points"
+    )]
     fn run(
         &self,
         prepared: &PreparedGraph,
@@ -435,6 +465,7 @@ impl ClusterDevice {
         busy_us: &dyn Fn(u64),
         final_descent: bool,
         planning_rate: Option<f64>,
+        watch: Option<&Watch<'_>>,
     ) -> Result<ClusterTrace, ClusterDeviceError> {
         let args = params.args(prepared)?;
         let n = prepared.original_graph().num_nodes();
@@ -455,7 +486,17 @@ impl ClusterDevice {
         if stop() {
             return Err(ClusterDeviceError::Cancelled);
         }
+        let saved = watch
+            .and_then(|w| w.resume)
+            .and_then(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).take());
+        if let Some(saved) = &saved {
+            saved.validate(prepared, params)?;
+        }
         let buffers = self.upload(prepared, params)?;
+        if let Some(saved) = &saved {
+            write_slice(&buffers.spins, &saved.spins);
+            write_slice(&buffers.rng, &saved.rng);
+        }
         let windows = match &params.ladder {
             Some(ladder) => ladder_windows(&plan.windows, ladder),
             None => plan
@@ -464,8 +505,51 @@ impl ClusterDevice {
                 .map(|&(start, count)| (start, count, None))
                 .collect(),
         };
+        let cross = saved.as_ref().map_or_else(Crossover::from_env, |s| s.cross);
+        let mut population = if let Some(saved) = &saved {
+            saved.population.clone()
+        } else if params.ladder.is_none() {
+            Population::from_env(params.sweeps, args.beta_min, params.seed)
+        } else {
+            None
+        };
+        // The population step replaces the copy-the-best resampling.
+        let resample = if let Some(saved) = &saved {
+            saved.resample
+        } else if population.is_some() {
+            None
+        } else {
+            Resample::from_env()
+        };
+        let adj = if cross.is_some() || population.is_some() {
+            adjacency(prepared)
+        } else {
+            Vec::new()
+        };
+        // A window never crosses a resampling or population step: split the
+        // plan so that each step falls on the end of a window.
+        let mut boundaries = Vec::new();
+        if let Some(r) = resample {
+            boundaries.push((r.every, (r.from * params.sweeps as f64).ceil() as usize));
+        }
+        if let Some(pop) = &population {
+            boundaries.push((pop.every, 0));
+        }
+        let mut windows = split_windows(&windows, &boundaries);
+        if let Some(watch) = watch {
+            windows = split_checkpoints(&windows, watch.fracs, params.sweeps);
+        }
+        if let Some(saved) = &saved {
+            windows.clone_from(&saved.windows);
+        }
+        let resumed_at = saved.as_ref().map_or(0, |s| s.sweep);
+        let mut incumbent = saved.as_ref().and_then(|s| s.best.clone());
+        resample_log(&format!("start {} {}", params.anneals, params.sweeps));
         let mut chunks = Vec::with_capacity(windows.len());
         for &(start, count, beta) in &windows {
+            if start < resumed_at {
+                continue;
+            }
             if stop() {
                 return Err(ClusterDeviceError::Cancelled);
             }
@@ -497,6 +581,82 @@ impl ClusterDevice {
                 planned_ms,
                 gpu_ms,
             });
+            let end = start + count;
+            if let Some(r) = resample {
+                if end as f64 >= r.from * params.sweeps as f64 && end % r.every == 0 {
+                    if cross.is_some_and(|c| end as f64 >= c.from * params.sweeps as f64) {
+                        cross_into_best(prepared, &adj, &buffers.spins, params.anneals, n, end)?;
+                    }
+                    resample_population(prepared, &buffers.spins, params.anneals, n, r.frac, end)?;
+                }
+            }
+            if let Some(pop) = population.as_mut() {
+                if end % pop.every == 0 && end / pop.every <= pop.resamples {
+                    if cross.is_some_and(|c| end as f64 >= c.from * params.sweeps as f64) {
+                        cross_into_best(prepared, &adj, &buffers.spins, params.anneals, n, end)?;
+                    }
+                    let beta = host_beta(&window_args, end - 1);
+                    pop.step(prepared, &adj, &buffers.spins, params.anneals, beta)?;
+                }
+            }
+            if let Some(watch) = watch {
+                let reads = checkpoint_reads(
+                    prepared,
+                    &buffers.spins,
+                    params.anneals,
+                    &population,
+                    &mut incumbent,
+                )?;
+                if let Some(report) = watch.report {
+                    report(end, params.sweeps, &reads);
+                }
+                let best = incumbent.as_ref().map_or(i64::MAX, |b| b.0);
+                let mut stop_at_gate = false;
+                for (index, &frac) in watch.fracs.iter().enumerate() {
+                    if crossed(frac, start, count, params.sweeps) && (watch.stop)(index, best) {
+                        stop_at_gate = true;
+                    }
+                }
+                if stop_at_gate {
+                    break;
+                }
+                if end < params.sweeps && watch.pause.is_some_and(|pause| pause()) {
+                    let Some(slot) = watch.resume else {
+                        return Err(ClusterDeviceError::Parameter(
+                            "pause requires a resume slot",
+                        ));
+                    };
+                    let state = AnnealState {
+                        params: params.clone(),
+                        identity: state_identity(prepared),
+                        sweep: end,
+                        spins: read_slice::<i8>(&buffers.spins, params.anneals * n),
+                        rng: read_slice::<u32>(&buffers.rng, params.anneals * CLUSTER_THREADS * 2),
+                        population,
+                        resample,
+                        cross,
+                        best: incumbent,
+                        windows,
+                    };
+                    let rng = state.rng.clone();
+                    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
+                    return Ok(ClusterTrace {
+                        spins: reads,
+                        rng,
+                        chunks,
+                    });
+                }
+            }
+        }
+        if final_descent && cross.is_some() {
+            cross_into_best(
+                prepared,
+                &adj,
+                &buffers.spins,
+                params.anneals,
+                n,
+                params.sweeps,
+            )?;
         }
         if final_descent {
             for _ in 0..MAX_DESCENT_PASSES {
@@ -510,6 +670,16 @@ impl ClusterDevice {
                     final_pass: 1,
                 };
                 let gpu_ms = self.dispatch(&buffers, &args, window, params.anneals, busy_us)?;
+                if let Some(report) = watch.and_then(|w| w.report) {
+                    let reads = checkpoint_reads(
+                        prepared,
+                        &buffers.spins,
+                        params.anneals,
+                        &population,
+                        &mut incumbent,
+                    )?;
+                    report(params.sweeps, params.sweeps, &reads);
+                }
                 chunks.push(ChunkTiming {
                     sweeps: 0,
                     planned_ms: plan.sweep_ms,
@@ -521,11 +691,13 @@ impl ClusterDevice {
                 }
             }
         }
-        let states = read_slice::<i8>(&buffers.spins, params.anneals * n);
-        let spins = states
-            .chunks_exact(n)
-            .map(|s| prepared.unpermute(s))
-            .collect::<Result<_, _>>()?;
+        let spins = checkpoint_reads(
+            prepared,
+            &buffers.spins,
+            params.anneals,
+            &population,
+            &mut incumbent,
+        )?;
         let rng = read_slice::<u32>(&buffers.rng, params.anneals * CLUSTER_THREADS * 2);
         Ok(ClusterTrace { spins, rng, chunks })
     }
@@ -544,9 +716,7 @@ impl ClusterDevice {
                 self.upload_slice(&d.tiles)?,
                 self.upload_slice(&d.gauges)?,
                 self.upload_slice(&d.pairs)?,
-                self.upload_slice(&d.weak_deg)?,
                 self.upload_slice(&d.weak_ell)?,
-                self.upload_slice(&d.all_deg)?,
                 self.upload_slice(&d.all_ell)?,
                 self.upload_slice(&d.color_off)?,
                 self.upload_slice(&d.h)?,
@@ -623,13 +793,13 @@ impl ClusterDevice {
         for (index, buffer) in buffers.uploads.iter().enumerate() {
             encoder.set_buffer(index as u64, Some(buffer), 0);
         }
-        set_value(encoder, 11, args);
-        set_value(encoder, 12, &window);
-        encoder.set_buffer(13, Some(&buffers.spins), 0);
-        encoder.set_buffer(14, Some(&buffers.rng), 0);
-        encoder.set_buffer(15, Some(&buffers.parent), 0);
-        encoder.set_buffer(16, Some(&buffers.acc), 0);
-        encoder.set_buffer(17, Some(&buffers.changed), 0);
+        set_value(encoder, 9, args);
+        set_value(encoder, 10, &window);
+        encoder.set_buffer(11, Some(&buffers.spins), 0);
+        encoder.set_buffer(12, Some(&buffers.rng), 0);
+        encoder.set_buffer(13, Some(&buffers.parent), 0);
+        encoder.set_buffer(14, Some(&buffers.acc), 0);
+        encoder.set_buffer(15, Some(&buffers.changed), 0);
         encoder.dispatch_thread_groups(
             MTLSize::new(anneals as u64, 1, 1),
             MTLSize::new(CLUSTER_THREADS as u64, 1, 1),
@@ -654,17 +824,17 @@ impl ClusterDevice {
 
 /// The buffers of one anneal call, bound at the kernel's indices.
 struct Buffers {
-    /// Buffers 0 through 10: the prepared arrays in `DeviceLayout` order.
-    uploads: [metal::Buffer; 11],
-    /// Buffer 13: `n` spins per anneal.
+    /// Buffers 0 through 8: the prepared arrays in `DeviceLayout` order.
+    uploads: [metal::Buffer; 9],
+    /// Buffer 11: `n` spins per anneal.
     spins: metal::Buffer,
-    /// Buffer 14: two words per thread.
+    /// Buffer 12: two words per thread.
     rng: metal::Buffer,
-    /// Buffer 15: `n` union-find parents per anneal.
+    /// Buffer 13: `n` union-find parents per anneal.
     parent: metal::Buffer,
-    /// Buffer 16: `n` component sums per anneal.
+    /// Buffer 14: `n` component sums per anneal.
     acc: metal::Buffer,
-    /// Buffer 17: set when a greedy pass flips a spin.
+    /// Buffer 15: set when a greedy pass flips a spin.
     changed: metal::Buffer,
 }
 
@@ -705,9 +875,9 @@ fn read_slice<T: Copy>(buffer: &metal::Buffer, len: usize) -> Vec<T> {
 }
 
 /// The bytes of every buffer one call allocates, in allocation order: the
-/// eleven uploads (one element at least), then spins, random state,
+/// nine uploads (one element at least), then spins, random state,
 /// `parent`, `acc`, and the descent flag. Saturates on overflow.
-fn buffer_bytes(prepared: &PreparedGraph, anneals: usize) -> [usize; 16] {
+fn buffer_bytes(prepared: &PreparedGraph, anneals: usize) -> [usize; 14] {
     let d = prepared.layout();
     let n = prepared.original_graph().num_nodes();
     let ints = |len: usize| len.max(1).saturating_mul(4);
@@ -716,9 +886,7 @@ fn buffer_bytes(prepared: &PreparedGraph, anneals: usize) -> [usize; 16] {
         ints(d.tiles.len()),
         d.gauges.len().max(1),
         ints(d.pairs.len()),
-        ints(d.weak_deg.len()),
         ints(d.weak_ell.len()),
-        ints(d.all_deg.len()),
         ints(d.all_ell.len()),
         ints(d.color_off.len()),
         ints(d.h.len()),
@@ -764,7 +932,7 @@ fn ladder_windows(
 ///
 /// The kernel's `uint` indices: each anneal's region starts at
 /// `anneal * n` in the spins, `parent`, and `acc`; each thread's random
-/// state is `anneal * 512 + thread`; an ELL slot is `slot * n + node`.
+/// state is `anneal * 512 + thread`; an ELL group is `group * n + node`.
 /// Preparation bounds the `int` tile, pair, colour, and ELL counts.
 fn check_capacity(
     prepared: &PreparedGraph,
@@ -971,12 +1139,176 @@ mod tests {
     }
 
     #[test]
+    fn pause_snapshot_round_trip_keeps_population_rng_and_schedule() {
+        let prepared = single_node();
+        let params = ClusterParams {
+            sweeps: 20,
+            ..ClusterParams::default()
+        };
+        let (spins, rng) = initial_state(&prepared, 1, params.seed).unwrap();
+        let state = AnnealState {
+            params: params.clone(),
+            identity: state_identity(&prepared),
+            sweep: 10,
+            spins,
+            rng,
+            population: Some(Population {
+                every: 5,
+                resamples: 4,
+                houdayer: 1,
+                last_beta: 3.25,
+                rng: 0x1234_5678_90ab_cdef,
+                best: Some((0, vec![-1])),
+            }),
+            resample: None,
+            cross: None,
+            best: Some((0, vec![-1])),
+            windows: vec![(0, 5, None), (5, 5, None), (10, 5, None), (15, 5, None)],
+        };
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let restored: AnnealState = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored, state);
+        restored.validate(&prepared, &params).unwrap();
+        let mut corrupt = restored.clone();
+        corrupt.windows[1].0 = 6;
+        assert!(corrupt.validate(&prepared, &params).is_err());
+        corrupt = restored.clone();
+        corrupt.population.as_mut().unwrap().every = 0;
+        assert!(corrupt.validate(&prepared, &params).is_err());
+        let different = ClusterParams { seed: 9, ..params };
+        assert!(restored.validate(&prepared, &different).is_err());
+    }
+
+    #[test]
+    fn command_windows_stop_at_every_gate_even_on_short_schedules() {
+        let windows = split_checkpoints(&[(0, 16, None)], &[0.5, 0.625, 0.75, 0.875], 16);
+        assert_eq!(
+            windows,
+            [
+                (0, 8, None),
+                (8, 2, None),
+                (10, 2, None),
+                (12, 2, None),
+                (14, 2, None)
+            ]
+        );
+    }
+
+    #[cfg(feature = "measurements")]
+    #[test]
+    #[ignore = "GPU measurement of exact population pause/resume"]
+    #[expect(
+        clippy::print_stderr,
+        reason = "ignored measurement reports its elapsed time"
+    )]
+    fn paused_population_matches_uninterrupted_spins_and_rng() {
+        let device = ClusterDevice::open(0).unwrap();
+        let prepared = corner_sharing();
+        let params = ClusterParams {
+            sweeps: 262_144,
+            anneals: 4,
+            seed: 71,
+            ..ClusterParams::default()
+        };
+        let full = device
+            .run(&prepared, &params, &|| false, &|_| {}, true, None, None)
+            .unwrap();
+        let resume = Mutex::new(None);
+        let paused = std::sync::atomic::AtomicBool::new(false);
+        let report = |done: usize, total: usize, _: &[Vec<i8>]| {
+            if done >= total / 2 {
+                paused.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let pause = || paused.load(std::sync::atomic::Ordering::Relaxed);
+        let watch = Watch {
+            fracs: &super::super::learn::GATES,
+            stop: &|_, _| false,
+            report: Some(&report),
+            pause: Some(&pause),
+            resume: Some(&resume),
+        };
+        let before = std::time::Instant::now();
+        device
+            .run(
+                &prepared,
+                &params,
+                &|| false,
+                &|_| {},
+                true,
+                None,
+                Some(&watch),
+            )
+            .unwrap();
+        let state = resume.lock().unwrap().take().unwrap();
+        assert!(state.sweep >= params.sweeps / 2 && state.sweep < params.sweeps);
+        let serialized = serde_json::to_vec(&state).unwrap();
+        *resume.lock().unwrap() = Some(serde_json::from_slice(&serialized).unwrap());
+        let watch = Watch {
+            pause: Some(&|| false),
+            report: None,
+            ..watch
+        };
+        let resumed = device
+            .run(
+                &prepared,
+                &params,
+                &|| false,
+                &|_| {},
+                true,
+                None,
+                Some(&watch),
+            )
+            .unwrap();
+        assert_eq!(resumed.spins, full.spins);
+        assert_eq!(resumed.rng, full.rng);
+        assert!(resume.lock().unwrap().is_none());
+        eprintln!(
+            "pause/resume measurement: {:.3} s, {} snapshot bytes",
+            before.elapsed().as_secs_f64(),
+            serialized.len()
+        );
+    }
+
+    #[cfg(feature = "measurements")]
+    #[test]
+    #[ignore = "GPU checkpoint reporting and cancellation measurement"]
+    fn checkpoint_reads_are_delivered_before_cancellation() {
+        let device = ClusterDevice::open(0).unwrap();
+        let prepared = corner_sharing();
+        let params = ClusterParams {
+            sweeps: 64,
+            anneals: 4,
+            ..ClusterParams::default()
+        };
+        let delivered = Mutex::new(Vec::new());
+        let report = |_done, _total, reads: &[Vec<i8>]| {
+            *delivered.lock().unwrap() = reads.to_vec();
+        };
+        let stop = || !delivered.lock().unwrap().is_empty();
+        let watch = Watch {
+            report: Some(&report),
+            ..Watch::gates(&[0.5], &|_, _| false)
+        };
+        assert!(matches!(
+            device.anneal_reporting(&prepared, &params, &stop, &|_| {}, Some(&watch)),
+            Err(ClusterDeviceError::Cancelled)
+        ));
+        let reads = delivered.into_inner().unwrap();
+        assert_eq!(reads.len(), 4);
+        for read in reads {
+            prepared.energy(&read).unwrap();
+        }
+    }
+
+    #[test]
     fn args_match_the_kernel_layout() {
-        assert_eq!(std::mem::size_of::<ClusterArgs>(), 52);
+        assert_eq!(std::mem::size_of::<ClusterArgs>(), 60);
         assert_eq!(std::mem::align_of::<ClusterArgs>(), 4);
         assert_eq!(std::mem::offset_of!(ClusterArgs, rounds), 24);
-        assert_eq!(std::mem::offset_of!(ClusterArgs, beta_min), 28);
-        assert_eq!(std::mem::offset_of!(ClusterArgs, dimer_w), 48);
+        assert_eq!(std::mem::offset_of!(ClusterArgs, all_groups), 32);
+        assert_eq!(std::mem::offset_of!(ClusterArgs, beta_min), 36);
+        assert_eq!(std::mem::offset_of!(ClusterArgs, dimer_w), 56);
         assert_eq!(std::mem::size_of::<Window>(), 12);
         assert!(include_str!("../../kernels/cluster.metal").contains("#define CLUSTER_THREADS 512"));
         assert_eq!(CLUSTER_THREADS, 512);
@@ -1068,8 +1400,8 @@ mod tests {
         // Tiles, gauges, pairs, and residual edges in both ELL tables.
         let d = full.layout();
         assert!(!d.tiles.is_empty() && !d.pairs.is_empty());
-        assert!(d.weak_deg.iter().any(|&deg| deg > 0));
-        assert!(!d.weak_ell.is_empty() && !d.all_ell.is_empty());
+        assert!(d.weak_ell.iter().any(|&word| word != 0));
+        assert!(!d.all_ell.is_empty());
         for p in [&empty, &full] {
             for anneals in [1, 3, 64] {
                 let total: usize = buffer_bytes(p, anneals).iter().sum();
@@ -1156,4 +1488,628 @@ mod tests {
             Err(ClusterDeviceError::Prepare(PrepareError::EmptyLaunch))
         ));
     }
+}
+
+/// Population resampling: overwrite the worst `frac` of the anneals with
+/// copies of the best every `every` sweeps, from the fraction `from` of the
+/// schedule on. It runs only without the population step, by default at
+/// 1024,0.05,0; `QUIP_RESAMPLE=every,frac,from` overrides it and
+/// `QUIP_RESAMPLE=off` disables it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Resample {
+    every: usize,
+    frac: f64,
+    from: f64,
+}
+
+impl Resample {
+    // 1024/0.05 on winners q605 and q604 at 1,048,576 sweeps: -5,083.6k and
+    // -5,086.1k, against -5,080.2k and -5,080.1k for 4096/0.1 (2026-11-16).
+    const DEFAULT: Self = Self {
+        every: 1024,
+        frac: 0.05,
+        from: 0.0,
+    };
+
+    fn from_env() -> Option<Self> {
+        let Ok(v) = std::env::var("QUIP_RESAMPLE") else {
+            return Some(Self::DEFAULT);
+        };
+        if v == "off" {
+            return None;
+        }
+        let f: Vec<&str> = v.split(',').collect();
+        Some(Self {
+            every: f.first()?.trim().parse().ok()?,
+            frac: f.get(1)?.trim().parse().ok()?,
+            from: f.get(2)?.trim().parse().ok()?,
+        })
+    }
+}
+
+fn resample_population(
+    prepared: &PreparedGraph,
+    spins: &metal::Buffer,
+    anneals: usize,
+    n: usize,
+    frac: f64,
+    sweep: usize,
+) -> Result<(), ClusterDeviceError> {
+    let mut states = read_slice::<i8>(spins, anneals * n);
+    // Rank by total energy. `QUIP_RESAMPLE_KEY=strong` ranks by strong
+    // energy (the defect count) first: on the qblock 338 and 337 replays at
+    // 1,048,576 sweeps it averaged -5,075.2k against -5,082.1k.
+    let by_strong = std::env::var("QUIP_RESAMPLE_KEY").is_ok_and(|v| v == "strong");
+    let mut order: Vec<(i64, i64, usize)> = Vec::with_capacity(anneals);
+    for (i, s) in states.chunks_exact(n).enumerate() {
+        let spins = prepared.unpermute(s)?;
+        let e = prepared.original_graph().energy(&spins);
+        let key = if by_strong {
+            prepared.original_graph().strong_energy(&spins)
+        } else {
+            e
+        };
+        order.push((key, e, i));
+    }
+    order.sort_unstable();
+    if std::env::var_os("QUIP_RESAMPLE_LOG").is_some() {
+        let mut line = format!("r {sweep}");
+        let mut by_strong: Vec<(i64, i64)> = Vec::with_capacity(anneals);
+        for (i, s) in states.chunks_exact(n).enumerate() {
+            let spins = prepared.unpermute(s)?;
+            by_strong.push((
+                prepared.original_graph().strong_energy(&spins),
+                order.iter().find(|o| o.2 == i).map_or(0, |o| o.1),
+            ));
+        }
+        by_strong.sort_unstable();
+        for (strong, e) in by_strong.iter().take(10) {
+            line.push_str(&format!(" {strong}:{e}"));
+        }
+        let best = by_strong.iter().map(|x| x.1).min().unwrap_or(0);
+        line.push_str(&format!(" best {best}"));
+        resample_log(&line);
+    }
+    let k = ((anneals as f64) * frac) as usize;
+    for i in 0..k.min(anneals / 2) {
+        let (best, worst) = (order[i].2, order[anneals - 1 - i].2);
+        states.copy_within(best * n..(best + 1) * n, worst * n);
+    }
+    write_slice(spins, &states);
+    Ok(())
+}
+
+/// Original-order reads and completed/total sweeps at a command-buffer boundary.
+pub type CheckpointReport<'a> = dyn Fn(usize, usize, &[Vec<i8>]) + 'a;
+
+/// Report each window before checking the gate or pause request. Gate stops run
+/// final descent. Pauses save the state without descent and resume that state.
+pub struct Watch<'a> {
+    pub fracs: &'a [f64],
+    pub stop: &'a dyn Fn(usize, i64) -> bool,
+    /// Original-order reads, delivered before a gate or pause decision.
+    pub report: Option<&'a CheckpointReport<'a>>,
+    /// A pause retains the exact state without descent or reinitialization.
+    pub pause: Option<&'a dyn Fn() -> bool>,
+    pub resume: Option<&'a Mutex<Option<AnnealState>>>,
+}
+
+impl<'a> Watch<'a> {
+    #[must_use]
+    pub fn gates(fracs: &'a [f64], stop: &'a dyn Fn(usize, i64) -> bool) -> Self {
+        Self {
+            fracs,
+            stop,
+            report: None,
+            pause: None,
+            resume: None,
+        }
+    }
+}
+
+/// A host snapshot at a command-buffer boundary. Parent and accumulator arrays
+/// are scratch: the kernel resets them at the start of each sweep.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnnealState {
+    params: ClusterParams,
+    identity: u64,
+    sweep: usize,
+    spins: Vec<i8>,
+    rng: Vec<u32>,
+    population: Option<Population>,
+    resample: Option<Resample>,
+    cross: Option<Crossover>,
+    best: Option<(i64, Vec<i8>)>,
+    windows: Vec<(usize, usize, Option<f32>)>,
+}
+
+impl AnnealState {
+    #[must_use]
+    pub fn completed_sweeps(&self) -> usize {
+        self.sweep
+    }
+
+    fn validate(
+        &self,
+        prepared: &PreparedGraph,
+        params: &ClusterParams,
+    ) -> Result<(), ClusterDeviceError> {
+        let n = prepared.original_graph().num_nodes();
+        let valid_best = |best: &Option<(i64, Vec<i8>)>| {
+            best.as_ref().is_none_or(|(_, spins)| {
+                spins.len() == n && spins.iter().all(|&s| s == -1 || s == 1)
+            })
+        };
+        let mut end = 0;
+        let valid_windows = self.windows.iter().all(|&(at, len, beta)| {
+            let contiguous = at == end && len > 0;
+            end = at.saturating_add(len);
+            contiguous && end <= params.sweeps && beta.is_none_or(|b| b.is_finite() && b > 0.0)
+        }) && end == params.sweeps;
+        if &self.params != params
+            || self.identity != state_identity(prepared)
+            || self.sweep >= params.sweeps
+            || self.spins.len() != n * params.anneals
+            || self.rng.len() != params.anneals * CLUSTER_THREADS * 2
+            || self.spins.iter().any(|&s| s != -1 && s != 1)
+            || !valid_windows
+            || !valid_best(&self.best)
+            || self.population.as_ref().is_some_and(|p| {
+                p.every == 0 || p.resamples == 0 || !p.last_beta.is_finite() || !valid_best(&p.best)
+            })
+            || self.resample.is_some_and(|r| {
+                r.every == 0 || !(0.0..=1.0).contains(&r.frac) || !(0.0..=1.0).contains(&r.from)
+            })
+            || self.cross.is_some_and(|c| !(0.0..=1.0).contains(&c.from))
+            || !self.windows.iter().any(|&(at, _, _)| at == self.sweep)
+        {
+            return Err(ClusterDeviceError::Parameter(
+                "resume state does not match this job",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn state_identity(prepared: &PreparedGraph) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let d = prepared.layout();
+    d.header.hash(&mut hash);
+    for v in [
+        &d.tiles,
+        &d.pairs,
+        &d.weak_ell,
+        &d.all_ell,
+        &d.color_off,
+        &d.h,
+        &d.tile_w,
+        &d.link_w,
+    ] {
+        v.hash(&mut hash);
+    }
+    d.gauges.hash(&mut hash);
+    prepared.device_to_original().hash(&mut hash);
+    hash.finish()
+}
+
+fn checkpoint_reads(
+    prepared: &PreparedGraph,
+    spins: &metal::Buffer,
+    anneals: usize,
+    population: &Option<Population>,
+    incumbent: &mut Option<(i64, Vec<i8>)>,
+) -> Result<Vec<Vec<i8>>, ClusterDeviceError> {
+    let n = prepared.original_graph().num_nodes();
+    let mut reads = host_states(prepared, spins, anneals, n)?;
+    if let Some(best) = population.as_ref().and_then(|p| p.best.as_ref()) {
+        if incumbent.as_ref().is_none_or(|held| best.0 < held.0) {
+            *incumbent = Some(best.clone());
+        }
+    }
+    let energies: Vec<i64> = reads
+        .iter()
+        .map(|s| prepared.original_graph().energy(s))
+        .collect();
+    if let Some((at, &energy)) = energies.iter().enumerate().min_by_key(|(_, e)| **e) {
+        if incumbent.as_ref().is_none_or(|held| energy < held.0) {
+            *incumbent = Some((energy, reads[at].clone()));
+        }
+    }
+    if let Some((energy, best)) = incumbent {
+        if energies.iter().all(|e| e > energy) {
+            if let Some((worst, _)) = energies.iter().enumerate().max_by_key(|(_, e)| **e) {
+                reads[worst].clone_from(best);
+            }
+        }
+    }
+    Ok(reads)
+}
+
+fn split_checkpoints(
+    windows: &[(usize, usize, Option<f32>)],
+    fractions: &[f64],
+    sweeps: usize,
+) -> Vec<(usize, usize, Option<f32>)> {
+    let mut cuts: Vec<usize> = fractions
+        .iter()
+        .filter(|f| f.is_finite() && **f > 0.0 && **f <= 1.0)
+        .map(|f| (*f * sweeps as f64).ceil() as usize)
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut result = Vec::new();
+    for &(start, count, beta) in windows {
+        let mut at = start;
+        for &cut in &cuts {
+            if cut > at && cut < start + count {
+                result.push((at, cut - at, beta));
+                at = cut;
+            }
+        }
+        result.push((at, start + count - at, beta));
+    }
+    result
+}
+
+/// The window `[start, start + count)` reaches `frac` of `sweeps`.
+fn crossed(frac: f64, start: usize, count: usize, sweeps: usize) -> bool {
+    #[expect(clippy::cast_precision_loss, reason = "sweep counts fit f64")]
+    let at = frac * sweeps as f64;
+    #[expect(clippy::cast_precision_loss, reason = "sweep counts fit f64")]
+    let (start, end) = (start as f64, (start + count) as f64);
+    start < at && end >= at
+}
+
+/// Shorter schedules are screens, which no checkpoint stops.
+const DEEP_MIN_SWEEPS: usize = 262_144;
+
+/// Experiment: append one line to the file `QUIP_RESAMPLE_LOG` names.
+fn resample_log(line: &str) {
+    use std::io::Write as _;
+    let Some(path) = std::env::var_os("QUIP_RESAMPLE_LOG") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Experiment: crossover into the best read. `QUIP_CROSS=from` turns it on
+/// for anneals from the fraction `from` of the schedule; it runs at each
+/// resampling or population step and once before the final descent.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Crossover {
+    from: f64,
+}
+
+impl Crossover {
+    fn from_env() -> Option<Self> {
+        let v = std::env::var("QUIP_CROSS").ok()?;
+        Some(Self {
+            from: v.trim().parse().ok()?,
+        })
+    }
+}
+
+/// Exact original couplings by node, `(neighbor, J milli)`.
+fn adjacency(prepared: &PreparedGraph) -> Vec<Vec<(u32, i32)>> {
+    let g = prepared.original_graph();
+    let mut adj = vec![Vec::new(); g.num_nodes()];
+    for (&(u, v), &j) in g.topology.ends().iter().zip(&g.j) {
+        if j != 0 {
+            adj[u].push((v as u32, j));
+            adj[v].push((u as u32, j));
+        }
+    }
+    adj
+}
+
+/// The original-order states of every anneal.
+fn host_states(
+    prepared: &PreparedGraph,
+    spins: &metal::Buffer,
+    anneals: usize,
+    n: usize,
+) -> Result<Vec<Vec<i8>>, ClusterDeviceError> {
+    read_slice::<i8>(spins, anneals * n)
+        .chunks_exact(n)
+        .map(|s| prepared.unpermute(s).map_err(Into::into))
+        .collect()
+}
+
+fn store_states(
+    prepared: &PreparedGraph,
+    spins: &metal::Buffer,
+    states: &[Vec<i8>],
+) -> Result<(), ClusterDeviceError> {
+    let mut out = Vec::with_capacity(states.len() * states.first().map_or(0, Vec::len));
+    for s in states {
+        out.extend(prepared.permute(s)?);
+    }
+    write_slice(spins, &out);
+    Ok(())
+}
+
+/// Give `best` every component of its difference with each of `others` that
+/// lowers its energy. The components are connected over all couplings, so no
+/// coupling joins two of them and their energy changes add. The model has no
+/// fields, so each other read is first aligned to the best by a global flip
+/// when that brings it closer. Returns the components taken.
+fn cross_into(adj: &[Vec<(u32, i32)>], best: &mut [i8], others: &[&[i8]]) -> usize {
+    let n = best.len();
+    let mut taken = 0_usize;
+    let mut in_d = vec![false; n];
+    let mut seen = vec![false; n];
+    let mut stack = Vec::new();
+    let mut comp = Vec::new();
+    for other in others {
+        let diff = best
+            .iter()
+            .zip(other.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        let sign: i8 = if 2 * diff > n { -1 } else { 1 };
+        for u in 0..n {
+            in_d[u] = best[u] != sign * other[u];
+            seen[u] = false;
+        }
+        for root in 0..n {
+            if !in_d[root] || seen[root] {
+                continue;
+            }
+            seen[root] = true;
+            stack.push(root);
+            comp.clear();
+            let mut delta = 0_i64;
+            while let Some(u) = stack.pop() {
+                comp.push(u);
+                for &(v, j) in &adj[u] {
+                    let v = v as usize;
+                    if in_d[v] {
+                        if !seen[v] {
+                            seen[v] = true;
+                            stack.push(v);
+                        }
+                    } else {
+                        delta -= 2 * i64::from(j) * i64::from(best[u]) * i64::from(best[v]);
+                    }
+                }
+            }
+            if delta < 0 {
+                for &u in &comp {
+                    best[u] = -best[u];
+                }
+                taken += 1;
+            }
+        }
+    }
+    taken
+}
+
+/// Crossover of every other read into the lowest-energy read, on the device
+/// buffer.
+fn cross_into_best(
+    prepared: &PreparedGraph,
+    adj: &[Vec<(u32, i32)>],
+    spins: &metal::Buffer,
+    anneals: usize,
+    n: usize,
+    sweep: usize,
+) -> Result<(), ClusterDeviceError> {
+    let g = prepared.original_graph();
+    let mut states = host_states(prepared, spins, anneals, n)?;
+    let mut order: Vec<(i64, usize)> = states.iter().map(|s| g.energy(s)).zip(0..).collect();
+    order.sort_unstable();
+    let b = order[0].1;
+    let mut best = states[b].clone();
+    let others: Vec<&[i8]> = order[1..]
+        .iter()
+        .map(|&(_, r)| states[r].as_slice())
+        .collect();
+    let taken = cross_into(adj, &mut best, &others);
+    if taken > 0 {
+        resample_log(&format!(
+            "x {sweep} {taken} {} {}",
+            order[0].0,
+            g.energy(&best)
+        ));
+        states[b] = best;
+        store_states(prepared, spins, &states)?;
+    }
+    Ok(())
+}
+
+/// Experiment: the population step of the CPU Otsuka sampler and the CUDA
+/// miner. `QUIP_POP=resamples,houdayer` runs `resamples` steps per schedule
+/// (`QUIP_POP=off` disables them; unset gives [`POPULATION_DEFAULT`] on a
+/// full anneal):
+/// systematic resampling with weights `exp(-(beta - last) (E - E_min))` on
+/// the exact energies, then `houdayer` rounds of Houdayer cluster swaps
+/// between random replica pairs from beta 3. The best state seen replaces
+/// the worst final read when it is lower than every final read.
+/// Population steps and Houdayer rounds of a full anneal (at least
+/// [`DEEP_MIN_SWEEPS`]) when `QUIP_POP` is unset, as the CUDA miner runs.
+/// Measured 2026-11-17 on Apple M4 Max with 256 reads x 262,144 sweeps,
+/// weak scale 1.5, on winning qblocks 748 and 745: -5,089.3k and -5,085.9k
+/// at beta 1 to 12, against -5,084.3k and -5,080.7k for the copy-the-best
+/// resampling at 40 x 1,048,576, beta 1 to 40 with the knee.
+const POPULATION_DEFAULT: (usize, usize) = (256, 1);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Population {
+    every: usize,
+    resamples: usize,
+    houdayer: usize,
+    last_beta: f32,
+    rng: u64,
+    best: Option<(i64, Vec<i8>)>,
+}
+
+impl Population {
+    fn from_env(sweeps: usize, beta_min: f32, seed: u64) -> Option<Self> {
+        let (resamples, houdayer) = match std::env::var("QUIP_POP").ok().as_deref() {
+            Some("off") => return None,
+            Some(v) => {
+                let f: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                (*f.first()?, f.get(1).copied().unwrap_or(1))
+            }
+            None if sweeps >= DEEP_MIN_SWEEPS => POPULATION_DEFAULT,
+            None => return None,
+        };
+        Some(Self {
+            every: (sweeps / resamples.max(1)).max(1),
+            resamples: resamples.max(1),
+            houdayer,
+            last_beta: beta_min,
+            rng: seed ^ 0x9e37_79b9_7f4a_7c15 | 1,
+            best: None,
+        })
+    }
+
+    fn next(&mut self) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn step(
+        &mut self,
+        prepared: &PreparedGraph,
+        adj: &[Vec<(u32, i32)>],
+        spins: &metal::Buffer,
+        anneals: usize,
+        beta: f32,
+    ) -> Result<(), ClusterDeviceError> {
+        let g = prepared.original_graph();
+        let n = g.num_nodes();
+        let mut states = host_states(prepared, spins, anneals, n)?;
+        let r = states.len();
+        let energy: Vec<i64> = states.iter().map(|s| g.energy(s)).collect();
+        let (low_at, low) = energy
+            .iter()
+            .copied()
+            .enumerate()
+            .min_by_key(|&(_, e)| e)
+            .unwrap_or((0, 0));
+        if self.best.as_ref().is_none_or(|b| low < b.0) {
+            self.best = Some((low, states[low_at].clone()));
+        }
+        let step = f64::from(beta - self.last_beta);
+        if step > 0.0 {
+            let weights: Vec<f64> = energy
+                .iter()
+                .map(|&e| (-step * (e - low) as f64 / 1000.0).exp())
+                .collect();
+            let stride = weights.iter().sum::<f64>() / r as f64;
+            let mut mark = self.unit() * stride;
+            let mut picks = Vec::with_capacity(r);
+            let mut reach = 0.0;
+            for (i, &w) in weights.iter().enumerate() {
+                reach += w;
+                while mark < reach && picks.len() < r {
+                    picks.push(i);
+                    mark += stride;
+                }
+            }
+            picks.resize(r, r - 1);
+            states = picks.iter().map(|&i| states[i].clone()).collect();
+        }
+        if self.houdayer > 0 && beta >= 3.0 {
+            let mut order: Vec<usize> = (0..r).collect();
+            let mut seen = vec![false; n];
+            let mut cluster: Vec<usize> = Vec::new();
+            for _ in 0..self.houdayer {
+                for i in (1..r).rev() {
+                    let j = (self.next() % (i as u64 + 1)) as usize;
+                    order.swap(i, j);
+                }
+                for pair in order.as_chunks::<2>().0 {
+                    let (a, b) = (pair[0].min(pair[1]), pair[0].max(pair[1]));
+                    let (left, right) = states.split_at_mut(b);
+                    let (sa, sb) = (&mut left[a], &mut right[0]);
+                    let differ: Vec<usize> = (0..n).filter(|&u| sa[u] != sb[u]).collect();
+                    if differ.is_empty() {
+                        continue;
+                    }
+                    let root = differ[(self.next() % differ.len() as u64) as usize];
+                    cluster.clear();
+                    cluster.push(root);
+                    seen[root] = true;
+                    let mut at = 0;
+                    while at < cluster.len() {
+                        let u = cluster[at];
+                        at += 1;
+                        for &(v, _) in &adj[u] {
+                            let v = v as usize;
+                            if !seen[v] && sa[v] != sb[v] {
+                                seen[v] = true;
+                                cluster.push(v);
+                            }
+                        }
+                    }
+                    for &u in &cluster {
+                        seen[u] = false;
+                        sa[u] = -sa[u];
+                        sb[u] = -sb[u];
+                    }
+                }
+            }
+        }
+        store_states(prepared, spins, &states)?;
+        self.last_beta = beta;
+        resample_log(&format!("p {beta} {low}"));
+        Ok(())
+    }
+}
+
+/// The kernel's `beta_at` on the host, for curve schedules.
+fn host_beta(args: &ClusterArgs, sweep: usize) -> f32 {
+    let f = if args.sweeps > 1 {
+        sweep as f32 / (args.sweeps - 1) as f32
+    } else {
+        1.0
+    };
+    if args.beta_knee > 0.0 && args.knee_frac > 0.0 && args.knee_frac < 1.0 {
+        if f < args.knee_frac {
+            return args.beta_min * (args.beta_knee / args.beta_min).powf(f / args.knee_frac);
+        }
+        return args.beta_knee
+            * (args.beta_max / args.beta_knee).powf((f - args.knee_frac) / (1.0 - args.knee_frac));
+    }
+    args.beta_min * (args.beta_max / args.beta_min).powf(f)
+}
+
+/// Split `windows` so that none crosses a multiple of `every` that is at or
+/// after `from`, for each `(every, from)` in `boundaries`.
+fn split_windows(
+    windows: &[(usize, usize, Option<f32>)],
+    boundaries: &[(usize, usize)],
+) -> Vec<(usize, usize, Option<f32>)> {
+    let mut out = Vec::with_capacity(windows.len());
+    for &(start, count, beta) in windows {
+        let end = start + count;
+        let mut at = start;
+        while at < end {
+            let mut next = end;
+            for &(every, from) in boundaries {
+                let boundary = at.max(from.saturating_sub(1)).div_euclid(every) * every + every;
+                if boundary < next {
+                    next = boundary;
+                }
+            }
+            out.push((at, next - at, beta));
+            at = next;
+        }
+    }
+    out
 }

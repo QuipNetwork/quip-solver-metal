@@ -1,6 +1,6 @@
 [package]
 name = "quip-solver-metal"
-version = "0.4.3-rc2"
+version = "0.4.3-rc3"
 edition = "2021"
 # MSRV contract for consumers. `rust-toolchain.toml` pins the *build* toolchain
 # (1.97.1); this is the oldest compiler the crate is supported on.
@@ -83,6 +83,11 @@ long-tests = []
 # `cargo test --release --features measurements --test pm1_rates --
 # --ignored --nocapture`. A plain `cargo test` does not register them.
 measurements = []
+
+# The transitive block 0.1.6 crate declares an uninhabited extern static.
+# Keep its API and implementation, with an inhabited opaque FFI type.
+[patch.crates-io]
+block = { path = "vendor/block" }
 
 [dev-dependencies]
 quip-solver-conformance = "0.0.18-rc2"

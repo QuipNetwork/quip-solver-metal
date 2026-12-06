@@ -121,22 +121,22 @@ const METAL_ADAPT: quip_solver_core::adapt::AdaptBounds = quip_solver_core::adap
 /// Otsuka cluster adapt envelope.
 ///
 /// The twisted-ice-dimer difficulty model reads 0, so jobs run at the
-/// minimum: 40 reads (one per GPU core on Apple M4 Max) at 524,288 sweeps,
-/// about 150 s on the threadgroup kernel, so two or three jobs fit in a
-/// typical round of 3 to 12 minutes. Reads add little and sweeps add about
-/// 3k to 5k per doubling: replaying winning qblocks 338 and 337 on the
-/// chain's w45/p1350 recipe (weights 250/250, beta 1 to 40 with the knee at
-/// 5) gave about -5,060k at 40 x 65,536 (about 26 s), -5,063k / -5,068k at
-/// 40 x 262,144, and -5,069k / -5,071k at 40 x 524,288. Winners were -5,082k
-/// / -5,085k, and the live round best over about 20 jobs of 65,536 sweeps
-/// was -5,052k to -5,057k. The shared `METAL_ADAPT` gave 256 sweeps, about
-/// -4,920k per round.
-const METAL_OTSUKA_ADAPT: quip_solver_core::adapt::AdaptBounds =
+/// minimum: 40 reads at 1,048,576 sweeps. Apple M4 Max (40 GPU cores) runs
+/// one 512-thread anneal per core, so the GPU time of a job steps every 40
+/// reads: at 131,072 sweeps, 21 to 24 s for 32 or 40 reads, 38 to 41 s for
+/// 48 to 80, and 63 to 65 s for 96 or 120 (2026-11-18). On winning qblocks
+/// 951, 949, 944 and 943, with the population step, weak scale 1.5 and beta
+/// 1 to 12, the mean gap to the winners was 2.8k for one 40 x 1,048,576
+/// anneal (16 runs) and 2.5k for one 64 x 1,048,576 anneal (8 runs). The
+/// best of two 40-read anneals, at the GPU time of one 64-read anneal, was
+/// 1.6k. Halving the sweeps instead was worse: 3.2k for the best of two
+/// 64 x 524,288 anneals.
+pub(crate) const METAL_OTSUKA_ADAPT: quip_solver_core::adapt::AdaptBounds =
     quip_solver_core::adapt::AdaptBounds {
-        min_sweeps: 524_288,
-        max_sweeps: 524_288,
-        min_reads: 40,
-        max_reads: 40,
+        min_sweeps: 1_048_576,
+        max_sweeps: 1_048_576,
+        min_reads: 64,
+        max_reads: 64,
         reads_solution_min_factor: 0,
         reads_solution_max_factor: 0,
         reads_solution_floor_factor: 0,

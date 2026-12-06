@@ -281,7 +281,14 @@ const CLUSTER_THREAD_STATE_BYTES: usize = 8;
 /// region per anneal, so none counts against threadgroup memory.
 const CLUSTER_ANNEAL_BYTES_PER_NODE: usize = 9;
 
-/// Sizes of the prepared cluster arrays. ELL widths count padded slots per node.
+/// Slots of one cluster ELL row of `width` couplings: whole four-slot groups,
+/// one `int4` each.
+#[must_use]
+pub fn cluster_ell_slots(width: usize) -> usize {
+    width.div_ceil(4).saturating_mul(4)
+}
+
+/// Sizes of the prepared cluster arrays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClusterShape {
     /// Number of nodes.
@@ -301,8 +308,8 @@ pub struct ClusterShape {
 /// Device memory of the Otsuka cluster solver for `shape`.
 ///
 /// `shared_bytes` counts the uploaded arrays that every anneal reads: tiles,
-/// gauges, pairs, both degree and ELL tables, colour offsets, fields, and the
-/// two weight arrays, plus the 4-byte descent flag. Each empty upload
+/// gauges, pairs, both ELL tables (rows of [`cluster_ell_slots`]), colour
+/// offsets, fields, and the two weight arrays, plus the 4-byte descent flag. Each empty upload
 /// reserves one element. Permutations
 /// and the original graph stay on the host. `per_instance_bytes` counts the
 /// device regions of one anneal: `parent`, `acc`, the spins, and the
@@ -320,10 +327,8 @@ pub fn cluster_footprint(shape: ClusterShape) -> Footprint {
     for count in [
         t.saturating_mul(4),
         p.saturating_mul(2),
-        n,
-        n.saturating_mul(shape.weak_width),
-        n,
-        n.saturating_mul(shape.all_width),
+        n.saturating_mul(cluster_ell_slots(shape.weak_width)),
+        n.saturating_mul(cluster_ell_slots(shape.all_width)),
         shape.colors.saturating_add(1),
         n,
         t,
@@ -1708,22 +1713,21 @@ mod tests {
         };
         let footprint = cluster_footprint(shape);
         // Ints, four bytes each: 4 000 tile nodes, 1 600 pair nodes,
-        // 4 577 weak degrees, 4 577 * 6 weak ELL slots, 4 577 all degrees,
-        // 4 577 * 15 all ELL slots, 11 colour offsets, 4 577 fields,
-        // 1 000 tile weights, and 800 link weights. Then 4 000 gauge bytes
-        // and the 4-byte descent flag. The tile, link, width, and colour
-        // counts are arbitrary.
-        let int_entries =
-            4_000 + 1_600 + 4_577 + 4_577 * 6 + 4_577 + 4_577 * 15 + 11 + 4_577 + 1_000 + 800;
-        assert_eq!(int_entries, 117_259);
+        // 4 577 * 8 weak ELL slots, 4 577 * 16 all ELL slots (rows of whole
+        // four-slot groups), 11 colour offsets, 4 577 fields, 1 000 tile
+        // weights, and 800 link weights. Then 4 000 gauge bytes and the
+        // 4-byte descent flag. The tile, link, width, and colour counts are
+        // arbitrary.
+        let int_entries = 4_000 + 1_600 + 4_577 * 8 + 4_577 * 16 + 11 + 4_577 + 1_000 + 800;
+        assert_eq!(int_entries, 121_836);
         assert_eq!(footprint.shared_bytes, int_entries * 4 + 4_000 + 4);
-        assert_eq!(footprint.shared_bytes, 473_040);
+        assert_eq!(footprint.shared_bytes, 491_348);
         // One anneal: parent and acc (8 bytes) plus one spin byte per node,
         // and 512 threads of 8 bytes of random state.
         assert_eq!(footprint.per_instance_bytes, 4_577 * 9 + 512 * 8);
         assert_eq!(footprint.per_instance_bytes, 45_289);
         assert_eq!(footprint.storage, Storage::Spill);
-        assert_eq!(footprint.total(3, 1), 473_040 + 3 * 45_289);
+        assert_eq!(footprint.total(3, 1), 491_348 + 3 * 45_289);
         let huge = ClusterShape {
             nodes: usize::MAX,
             ..shape
