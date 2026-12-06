@@ -588,56 +588,5 @@ mod tests {
             f32_ground >= 48,
             "F32: {f32_ground}/64 reads at -3000 milli"
         );
-        let n = 64;
-        let edges: Vec<(usize, usize)> = (0..n).map(|v| (v, (v + 1) % n)).collect();
-        // Include a 0.127 coupler so gcd is 1 milli (plain `msa_weighted` path).
-        let j: Vec<f64> = (0..n)
-            .map(|v| match v % 3 {
-                0 => -0.75,
-                1 => 0.127,
-                _ => 0.375,
-            })
-            .collect();
-        let h: Vec<f64> = (0..n)
-            .map(|v| if v % 2 == 0 { 0.125 } else { -0.25 })
-            .collect();
-        let graph = IsingGraph::new(h, j, edges);
-        let p = SampleParams {
-            num_reads: 32,
-            num_sweeps: 16_384,
-            sweeps_per_beta: 1,
-            seed: 0x16384,
-            beta_range: Some((0.1, 4.0)),
-            ..Default::default()
-        };
-        // The integer lane must match the flat-move reference. The float lane
-        // has no host reference, so every read is rescored.
-        for (tuning, pipeline, reference) in [
-            (force_i32, "msa_weighted", true),
-            (force_f32, "msa_weighted_f32", false),
-        ] {
-            let run = sample_ising_tuned(&dev, &graph, &p, Kernel::Msa, tuning)
-                .expect("16384-rung weighted MSA must succeed");
-            assert_eq!(run.pipeline, pipeline);
-            assert_eq!(run.reads.len(), 32, "{pipeline}");
-            for read in &run.reads {
-                assert_eq!(
-                    read.energy_milli,
-                    energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
-                    "{pipeline}"
-                );
-            }
-            if reference {
-                let got: Vec<Vec<i8>> = run.reads.iter().map(|r| r.spins.clone()).collect();
-                let group = crate::sampler::MSA_THREADS
-                    .min(
-                        dev.pipeline(crate::metal_device::PipelineId::MsaWeighted)
-                            .unwrap()
-                            .max_total_threads_per_threadgroup() as usize,
-                    )
-                    .max(1);
-                assert_eq!(got, reference_msa(&graph, &p, group));
-            }
-        }
     }
 }

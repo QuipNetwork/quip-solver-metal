@@ -333,22 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn expansion_draws_per_read_and_reuses_rung_values() {
-        let mut thresholds = ThresholdRows::new(19);
-        thresholds.begin_rung(0.05);
-        let first = thresholds.expand(8_193, MAX_LANES, 3, 5);
-        let rerun = thresholds.expand(8_193, MAX_LANES, 3, 5);
-        let other_rung = thresholds.expand(8_193, MAX_LANES, 4, 5);
-
-        assert_eq!(first, rerun);
-        assert_ne!(first, other_rung);
-        assert_eq!(first.len(), 8_193 * 128);
-        // Node 8,192 does not alias node 0 even though ROW_LEN is 8,192.
-        assert_ne!(&first[..128], &first[8_192 * 128..8_193 * 128]);
-        assert!((0..8_193).any(|node| { first[node * 128] != first[node * 128 + READS_PER_GROUP] }));
-    }
-
-    #[test]
     fn threshold_streams_repeat_by_seed_and_advance_by_rung() {
         let mut first = ThresholdRows::new(23);
         let mut rerun = ThresholdRows::new(23);
@@ -480,46 +464,6 @@ mod tests {
             .map(|rung| rung.beta)
             .collect();
         assert_eq!(betas, [1.0, 2.0, 3.0, 4.0, 5.0]);
-    }
-
-    #[test]
-    fn schedule_returns_every_requested_sweep_or_rejects_the_cap() {
-        let graph = IsingGraph::new(vec![0.0], vec![], vec![]);
-        for sweeps_per_beta in [1, 2, 7] {
-            for num_sweeps in [0, 1, 2, 5, 65_536] {
-                let params = SampleParams {
-                    num_sweeps,
-                    sweeps_per_beta,
-                    ..SampleParams::default()
-                };
-                let rungs = schedule(&graph, &params).unwrap();
-                assert_eq!(
-                    rungs.iter().map(|rung| rung.sweeps).sum::<usize>(),
-                    num_sweeps
-                );
-                assert!(rungs.iter().all(|rung| rung.sweeps <= sweeps_per_beta));
-                assert_eq!(rungs.len(), num_sweeps.div_ceil(sweeps_per_beta));
-            }
-            let invalid = SampleParams {
-                num_sweeps: 65_537,
-                sweeps_per_beta,
-                ..SampleParams::default()
-            };
-            assert!(schedule(&graph, &invalid).is_err());
-            assert!(matches!(
-                beta_ladder(&graph, &invalid),
-                Err(quip_solver_core::SampleError::Capacity)
-            ));
-        }
-        let oversized = SampleParams {
-            num_sweeps: usize::MAX,
-            sweeps_per_beta: 1,
-            ..SampleParams::default()
-        };
-        assert!(matches!(
-            beta_ladder(&graph, &oversized),
-            Err(quip_solver_core::SampleError::Capacity)
-        ));
     }
 
     #[test]

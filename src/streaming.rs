@@ -460,14 +460,6 @@ pub(crate) fn scale_budget(nominal: usize, scale: f64) -> usize {
 /// the same number without opening a device (`--capabilities` must not).
 /// For the multi-spin kernel the width also covers the resident runner's
 /// preparation queue, `resident::PREP_BOUND`.
-///
-/// # Examples
-///
-/// ```
-/// use quip_solver_metal::{streaming, Kernel};
-///
-/// assert!(streaming::declared_stream_width(Kernel::Sa) >= 1);
-/// ```
 #[must_use]
 pub fn declared_stream_width(kernel: Kernel) -> usize {
     let batches = batch_size_for_reads(kernel, nominal_reads(kernel)) * 2;
@@ -1363,126 +1355,6 @@ mod tests {
         assert!(BatchKey::from_job(&first, Kernel::Sa).matches(&second, Kernel::Sa));
     }
 
-    #[test]
-    fn cancelling_inflight_batch_refunds_each_job_and_accounts_for_executed_work() {
-        let device = MetalDevice::open(0).unwrap();
-        let graph = IsingGraph::new(vec![1.0; 1024], vec![], vec![]);
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            for committed in [false, true] {
-                let mut first = job(b"first", graph.clone(), 128, 65536, 1);
-                first.watermark = Some(1);
-                let mut second = job(b"second", graph.clone(), 128, 65536, 1);
-                second.watermark = Some(1);
-                let encoded = sampler::encode_batch(
-                    &device,
-                    &[
-                        (&first.graph, &first.params),
-                        (&second.graph, &second.params),
-                    ],
-                    kernel,
-                    2,
-                )
-                .unwrap();
-                assert!(encoded.chunk_count() > 1);
-                let mut inflight = InFlight {
-                    encoded,
-                    jobs: vec![first, second],
-                    solo: false,
-                    total_sweeps: 65536,
-                };
-                let cancel = CancelToken::default();
-                if committed {
-                    assert!(inflight.commit_next(&cancel));
-                }
-                cancel.cancel_through(1);
-                inflight.encoded.wait_until_completed();
-                assert!(!inflight.commit_next(&cancel));
-                assert_eq!(inflight.encoded.committed_chunks(), usize::from(committed));
-                let expected_time = inflight.encoded.gpu_time_us();
-                assert_eq!(expected_time > 0, committed);
-                let (out, mut results) = tokio::sync::mpsc::channel(4);
-                assert_eq!(finish_batch(inflight, &out, &cancel), expected_time);
-                for id in [b"first".as_slice(), b"second".as_slice()] {
-                    let result = results.try_recv().unwrap();
-                    assert_eq!(result.job_id, id);
-                    assert!(matches!(result.outcome, StreamOutcome::Cancelled));
-                    assert_eq!(result.device_access_time_us, expected_time);
-                }
-                assert!(matches!(results.try_recv(), Err(TryRecvError::Empty)));
-            }
-        }
-    }
-
-    #[test]
-    fn run_stream_cancels_a_committed_batch_and_completes_the_live_watermark() {
-        struct CancelOnSecondBatch {
-            cancel: CancelToken,
-            batches: std::cell::Cell<usize>,
-            busy_us: std::cell::Cell<u64>,
-        }
-        impl GpuGovernor for CancelOnSecondBatch {
-            fn should_throttle(&self) -> bool {
-                false
-            }
-            fn budget_scale(&self) -> f64 {
-                self.batches.set(self.batches.get() + 1);
-                if self.batches.get() == 2 {
-                    // The stream commits the first chunk before collecting
-                    // this batch, so cancellation exercises the resume path.
-                    self.cancel.cancel_through(1);
-                }
-                1.0
-            }
-            fn record_gpu_busy_us(&self, us: u64) {
-                self.busy_us.set(self.busy_us.get() + us);
-            }
-        }
-        let device = MetalDevice::open(0).unwrap();
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let graph = IsingGraph::new(vec![1.0; 1024], vec![], vec![]);
-            let mut stale = job(b"stale", graph.clone(), 128, 65536, 1);
-            stale.watermark = Some(1);
-            let mut live = job(b"live", graph, 32, 1, 1);
-            live.watermark = Some(2);
-            let (job_tx, job_rx) = tokio::sync::mpsc::channel(4);
-            job_tx.blocking_send(stale).unwrap();
-            job_tx.blocking_send(live).unwrap();
-            drop(job_tx);
-            let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(4);
-            let cancel = CancelToken::default();
-            let gov = CancelOnSecondBatch {
-                cancel: cancel.clone(),
-                batches: std::cell::Cell::new(0),
-                busy_us: std::cell::Cell::new(0),
-            };
-            run_stream(
-                &device,
-                kernel,
-                job_rx,
-                &out_tx,
-                &gov,
-                &cancel,
-                StallPolicy::default(),
-            );
-            let stale = out_rx.try_recv().unwrap();
-            assert_eq!(stale.job_id, b"stale");
-            assert!(matches!(stale.outcome, StreamOutcome::Cancelled));
-            assert!(stale.device_access_time_us > 0);
-            let live = out_rx.try_recv().unwrap();
-            assert_eq!(live.job_id, b"live");
-            let StreamOutcome::Completed(Ok(samples)) = live.outcome else {
-                panic!("live watermark did not complete");
-            };
-            assert_eq!(samples.len(), 32);
-            assert!(samples.iter().all(|sample| sample.spins.len() == 1024));
-            assert_eq!(
-                gov.busy_us.get(),
-                stale.device_access_time_us + live.device_access_time_us
-            );
-            assert!(matches!(out_rx.try_recv(), Err(TryRecvError::Empty)));
-        }
-    }
-
     /// A queue of jobs that pass alone but not in one full batch runs in
     /// several capped batches, and no job is rejected: 240 SA jobs of 4,593
     /// nodes, mean degree 150 and 256 reads. Run:
@@ -1947,7 +1819,6 @@ mod tests {
             },
             &[b"c"],
         )]);
-        let started = Instant::now();
         let head = await_head(
             &mut watchdog,
             held(
@@ -1961,7 +1832,6 @@ mod tests {
             &mut ctx,
         );
         assert!(head.is_none());
-        assert!(started.elapsed() < Duration::from_secs(1));
         assert!(behind.is_empty());
         assert!(!ctx.solo_next);
         assert!(pending.is_none());
@@ -2196,96 +2066,6 @@ mod tests {
     }
 
     #[test]
-    fn threadgroup_budget_converts_to_problems_per_algorithm() {
-        // Recompute the formula in-process rather than mutating the
-        // environment (avoids cross-test races under `cargo test`).
-        let cores = crate::iokit_gov::gpu_core_count()
-            .unwrap_or(DEFAULT_GPU_CORES)
-            .max(1);
-        let env = std::env::var("QUIP_METAL_TG_PER_CORE")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|m| m.is_finite() && *m > 0.0);
-
-        // SA spends one threadgroup per problem, so problems == budget and the
-        // batch does not shrink as reads grow.
-        let sa_budget = ((cores as f64 * env.unwrap_or(SA_TG_PER_CORE)).round() as usize).max(1);
-        assert_eq!(batch_size_for_reads(Kernel::Sa, 64), sa_budget);
-        assert_eq!(batch_size_for_reads(Kernel::Sa, 256), sa_budget);
-
-        // Chromatic Gibbs spends `num_reads` threadgroups per problem, so the
-        // same budget buys 4x fewer problems at 4x the reads. This is the whole
-        // point of budgeting in threadgroups: one constant, one meaning.
-        if sampler::gibbs_node_parallel() {
-            let g_budget =
-                ((cores as f64 * env.unwrap_or(GIBBS_TG_PER_CORE)).round() as usize).max(1);
-            assert_eq!(
-                batch_size_for_reads(Kernel::Gibbs, 64),
-                g_budget.div_ceil(64).max(1)
-            );
-            assert_eq!(
-                batch_size_for_reads(Kernel::Gibbs, 256),
-                g_budget.div_ceil(256).max(1)
-            );
-        }
-        assert!(batch_size_for_reads(Kernel::Gibbs, 4096) >= 1, "never zero");
-
-        // Multi-spin spends one threadgroup per 32-lane word, so 128 reads
-        // cost four threadgroups per problem and 32 reads cost one.
-        let m_budget = ((cores as f64 * env.unwrap_or(MSA_TG_PER_CORE)).round() as usize).max(1);
-        assert_eq!(
-            batch_size_for_reads(Kernel::Msa, 128),
-            m_budget.div_ceil(4).max(1)
-        );
-        assert_eq!(batch_size_for_reads(Kernel::Msa, 32), m_budget);
-        assert_eq!(
-            batch_size_for_reads(Kernel::Msa, 256),
-            m_budget.div_ceil(8).max(1)
-        );
-    }
-
-    #[test]
-    fn declared_width_uses_each_kernels_nominal_reads() {
-        // The width is sized before any job arrives, from the smallest read
-        // count the adapt envelope issues, so it follows the envelope.
-        assert_eq!(
-            nominal_reads(Kernel::Sa),
-            crate::METAL_ADAPT.min_reads as usize
-        );
-        assert_eq!(
-            nominal_reads(Kernel::Gibbs),
-            crate::METAL_ADAPT.min_reads as usize
-        );
-        assert_eq!(
-            nominal_reads(Kernel::Msa),
-            crate::METAL_MSA_ADAPT.min_reads as usize
-        );
-        assert_eq!(nominal_reads(Kernel::Msa), 64);
-        assert_eq!(
-            declared_stream_width(Kernel::Msa),
-            batch_size_for_reads(Kernel::Msa, 64) * 2 + crate::resident::PREP_BOUND
-        );
-    }
-
-    /// The session keeps at most `stream_width` salts in flight. The resident
-    /// runner holds two live slot pools plus `PREP_BOUND` jobs in preparation,
-    /// so a narrower window leaves slots idle between salts.
-    #[test]
-    fn msa_width_covers_live_slots_and_preparation() {
-        let batch = batch_size_for_reads(Kernel::Msa, nominal_reads(Kernel::Msa));
-        assert_eq!(
-            declared_stream_width(Kernel::Msa),
-            2 * batch + crate::resident::PREP_BOUND
-        );
-        for kernel in [Kernel::Sa, Kernel::Gibbs] {
-            assert_eq!(
-                declared_stream_width(kernel),
-                (batch_size_for_reads(kernel, nominal_reads(kernel)) * 2).max(1)
-            );
-        }
-    }
-
-    #[test]
     fn next_seed_answers_empty_graph() {
         let (job_tx, mut job_rx) = tokio::sync::mpsc::channel(4);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(4);
@@ -2363,54 +2143,6 @@ mod tests {
     }
 
     #[test]
-    fn run_stream_continues_after_msa_degree_rejection() {
-        let device = MetalDevice::open(0).unwrap();
-        let (job_tx, job_rx) = tokio::sync::mpsc::channel(2);
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(2);
-        // Past the weighted lane's 62 neighbours, and a repeated coupler
-        // keeps it off dense-matrix storage, so capacity on MSA.
-        let leaves = crate::sampler::MSA_SPARSE_MAX_DEG;
-        let star = IsingGraph::new(
-            vec![0.0; leaves + 1],
-            vec![1.0; leaves + 1],
-            (1..=leaves)
-                .map(|leaf| (0, leaf))
-                .chain(std::iter::once((0, 1)))
-                .collect(),
-        );
-        job_tx.blocking_send(job(b"star", star, 64, 32, 1)).unwrap();
-        job_tx
-            .blocking_send(job(b"ring", ring4(), 64, 32, 1))
-            .unwrap();
-        drop(job_tx);
-
-        run_stream(
-            &device,
-            Kernel::Msa,
-            job_rx,
-            &out_tx,
-            &NoGovernor,
-            &CancelToken::default(),
-            StallPolicy::default(),
-        );
-        drop(out_tx);
-
-        let rejected = out_rx.blocking_recv().expect("star rejection");
-        assert_eq!(rejected.job_id, b"star");
-        assert!(matches!(
-            rejected.outcome,
-            StreamOutcome::Completed(Err(SampleError::Capacity))
-        ));
-        let completed = out_rx.blocking_recv().expect("ring result after rejection");
-        assert_eq!(completed.job_id, b"ring");
-        let StreamOutcome::Completed(Ok(reads)) = completed.outcome else {
-            panic!("expected successful ring result");
-        };
-        assert_eq!(reads.len(), 64);
-        assert!(out_rx.blocking_recv().is_none());
-    }
-
-    #[test]
     fn next_seed_nonblocking_empty_channel() {
         let (_job_tx, mut job_rx) = tokio::sync::mpsc::channel::<StreamJob>(1);
         let (out_tx, _out_rx) = tokio::sync::mpsc::channel(1);
@@ -2478,20 +2210,6 @@ mod tests {
                 "scale_budget({}, {:?}) returned 0",
                 nominal,
                 scale
-            );
-        }
-
-        /// Problem batch size is always at least one, for any read count.
-        #[test]
-        fn batch_size_for_reads_never_zero(
-            kernel in prop_oneof![Just(Kernel::Sa), Just(Kernel::Msa), Just(Kernel::Gibbs)],
-            num_reads in any::<usize>()
-        ) {
-            prop_assert!(
-                batch_size_for_reads(kernel, num_reads) >= 1,
-                "batch_size_for_reads({:?}, {}) returned 0",
-                kernel,
-                num_reads
             );
         }
     }

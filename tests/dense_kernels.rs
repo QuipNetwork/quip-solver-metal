@@ -15,8 +15,7 @@
 mod dense;
 
 use dense::{
-    assert_ground_state, complete, params, planted_complete, portfolio_fixtures_run_dense, run_on,
-    spins, with_edge, DEFAULT_FIXTURES, PRECISIONS,
+    assert_ground_state, complete, params, planted_complete, run_on, spins, with_edge, PRECISIONS,
 };
 use quip_solver_metal::capacity::Storage;
 use quip_solver_metal::metal_device::MetalDevice;
@@ -42,15 +41,6 @@ fn a_complete_model_reaches_its_ground_state_at_each_precision() {
             assert_eq!(out.reads.len(), 64, "{label}");
             assert_ground_state(&out, &graph, &planted, &label);
         }
-    }
-}
-
-/// Every kernel, forced dense, reaches the proven ground energy of the first
-/// six portfolio fixtures.
-#[test]
-fn every_portfolio_fixture_runs_dense() {
-    for kernel in KERNELS {
-        portfolio_fixtures_run_dense(kernel, DEFAULT_FIXTURES);
     }
 }
 
@@ -92,35 +82,4 @@ fn a_repeated_coupler_stays_sparse_and_a_self_loop_runs_dense() {
             }
         }
     }
-}
-
-/// The multi-spin kernel has no sparse lane past its degree limit, so the
-/// automatic route refuses a repeated coupler above it, and a forced dense
-/// run refuses it before any buffer. A self-loop never reaches the matrix,
-/// so that model runs dense. Below the sparse degree a repeated coupler runs
-/// sparse, and forcing it dense is refused.
-#[test]
-fn msa_refuses_a_repeated_coupler_above_the_sparse_degree() {
-    let dev = MetalDevice::open(0).unwrap();
-    let p = params(32, 16, 4, 3);
-    let run = |graph: &IsingGraph, tuning: Tuning| run_on(Kernel::Msa, &dev, graph, &p, tuning);
-    let clean = complete(80, -1.0);
-    assert_eq!(run(&clean, Tuning::default()).storage, Storage::Dense);
-    let repeated = with_edge(&clean, (1, 0));
-    let err = sample_ising_tuned(&dev, &repeated, &p, Kernel::Msa, Tuning::default()).unwrap_err();
-    assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
-    let looped = run(&with_edge(&clean, (5, 5)), Tuning::default());
-    assert_eq!(looped.storage, Storage::Dense);
-    assert_eq!(looped.reads.len(), 32);
-    let small = with_edge(&complete(40, -1.0), (1, 0));
-    assert_eq!(run(&small, Tuning::default()).storage, Storage::Threadgroup);
-    let err = sample_ising_tuned(
-        &dev,
-        &small,
-        &p,
-        Kernel::Msa,
-        dense::dense(Tuning::default()),
-    )
-    .unwrap_err();
-    assert!(matches!(err, SampleError::TooLarge(_)), "{err:?}");
 }

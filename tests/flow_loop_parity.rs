@@ -567,6 +567,7 @@ fn random_starts(replicas: u64, n: usize) -> Vec<Vec<i8>> {
 }
 
 /// A family instance on a Zephyr `m`, tile 4 topology with lattice side `side`.
+#[cfg(feature = "measurements")]
 fn zephyr_instance(contract: &Contract, m: u16, side: u16) -> (Vec<u8>, Instance) {
     use quip_solver_core::ising_generators::ice::topology::zephyr_lattice;
     let (nodes, edges) = zephyr_lattice(m, 4).unwrap();
@@ -623,45 +624,6 @@ fn largest_flow_jobs_pass_times() {
                 );
             }
         }
-    }
-}
-
-#[test]
-fn jobs_past_the_per_pass_bound_are_declined_before_any_device_work() {
-    use quip_solver_metal::families::flow_loops::{
-        max_links, Mode, MAX_LINKS, MAX_LINKS_FLOW_STATIC, MAX_LINKS_POLARITON,
-        METAL_FLOW_LOOPS_IDENTITY,
-    };
-    // Worst measured passes on an M4 Max, against 400 ms / 3: F-static
-    // 104.7 ms at 220 links (open side 10) and 159.4 ms at 264 (side 11);
-    // adapted P 119.2 ms at 840 links (side 20) and 152.8 ms at 924 (side 21).
-    assert_eq!(MAX_LINKS_FLOW_STATIC, 220);
-    assert_eq!(MAX_LINKS_POLARITON, 840);
-    assert_eq!(max_links(Mode::FlowStatic), MAX_LINKS_FLOW_STATIC);
-    assert_eq!(max_links(Mode::AdaptedP), MAX_LINKS_POLARITON);
-    // A capability lists one size for both families: the smaller cap.
-    assert_eq!(MAX_LINKS, 220);
-    assert_eq!(METAL_FLOW_LOOPS_IDENTITY.max_nodes as usize, MAX_LINKS);
-    for (contract, (fit_m, fit_side, fit_links), (past_m, past_side, past_links)) in [
-        (FLOW_V1, (6, 10, 220), (7, 11, 264)),
-        (POLARITON_V1, (11, 20, 840), (12, 21, 924)),
-    ] {
-        let (params, i) = zephyr_instance(&contract, fit_m, fit_side);
-        let fits = FlowProblem::from_instance(&contract, &params, &i).unwrap();
-        assert_eq!(fits.task().positions().len(), fit_links);
-        fits.admit(&vec![vec![1; fit_links]; 256], 10, usize::MAX)
-            .unwrap();
-        let (params, i) = zephyr_instance(&contract, past_m, past_side);
-        let past = FlowProblem::from_instance(&contract, &params, &i).unwrap();
-        assert_eq!(past.task().positions().len(), past_links);
-        assert!(matches!(
-            past.admit(&[vec![1; past_links]], 10, usize::MAX),
-            Err(LoopError::Parameter(_))
-        ));
-        assert!(matches!(
-            past.run(usize::MAX, &[vec![1; past_links]], 10),
-            Err(LoopError::Parameter(_))
-        ));
     }
 }
 

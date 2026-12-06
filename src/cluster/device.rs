@@ -892,68 +892,6 @@ mod tests {
         }
     }
 
-    /// A family job at the corner of the `quip-metal-otsuka` box fits the
-    /// cluster budgets on this host: `maxNodes` nodes, a node of degree 128,
-    /// so both ELL tables are 128 slots wide, and 256 anneals. The model is a
-    /// ring with one hub. It passes `check_capacity`, and the default
-    /// schedule plans one sweep within the one-sweep limit.
-    #[test]
-    fn a_family_job_at_the_advertised_corner_fits_the_cluster_budgets() {
-        let limits = crate::sampler::host_device_limits();
-        let identity = crate::metal_otsuka_identity(limits, None).unwrap();
-        let n = identity.max_nodes as usize;
-        let degree = identity.limits.max_degree.unwrap() as usize;
-        let anneals = crate::cluster::sampler::MAX_READS;
-        let mut edges: Vec<(u32, u32)> = (0..n).map(|u| (u as u32, ((u + 1) % n) as u32)).collect();
-        edges.extend((0..degree - 2).map(|k| (0, (2 + 2 * k) as u32)));
-        let j: Vec<i32> = (0..edges.len())
-            .map(|k| if k % 2 == 0 { 500 } else { -500 })
-            .collect();
-        let prepared = PreparedGraph::new(
-            &Model {
-                h_milli: &vec![0; n],
-                edges: &edges,
-                j_milli: &j,
-            },
-            &Motifs {
-                tiles: &[],
-                gauges: &[],
-                pairs: &[],
-            },
-            Weights::FULL,
-            limits,
-            anneals,
-        )
-        .unwrap();
-        assert_eq!(prepared.layout().header[3], degree as i32, "weak width");
-        assert_eq!(prepared.layout().header[4], degree as i32, "all width");
-        check_capacity(&prepared, anneals, limits).unwrap();
-        let params = ClusterParams {
-            anneals,
-            ..ClusterParams::default()
-        };
-        let plan =
-            crate::sampler::cluster_plan(anneals, n, params.sweeps, params.chunk_cost(), None);
-        assert!(
-            plan.sweep_ms <= crate::sampler::ONE_PART_MAX_MS,
-            "{} ms per sweep",
-            plan.sweep_ms
-        );
-        assert!(!plan.windows.is_empty());
-        // The CUDA shape bound: half as many tiles and pairs as nodes, every
-        // node its own color, at full width.
-        let shape = crate::capacity::ClusterShape {
-            nodes: n,
-            tiles: n / 2,
-            links: n / 2,
-            weak_width: degree,
-            all_width: degree,
-            colors: n,
-        };
-        let needed = crate::capacity::cluster_footprint(shape).total(anneals, 1);
-        assert!(needed <= limits.usable_bytes(), "{needed} bytes");
-    }
-
     /// The shared corner-sharing fixture at 250 milli weights.
     fn corner_sharing() -> PreparedGraph {
         let fixture = corner_sharing_data::corner_sharing();

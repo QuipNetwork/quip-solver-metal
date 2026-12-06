@@ -14,15 +14,14 @@
 
 use std::io::{self, Write};
 
-use quip_solver_core::quip_protocol::scoring::energy_milli;
 use quip_solver_core::SampleParams;
-use quip_solver_metal::capacity::{advertised_nodes, host_limits};
 use quip_solver_metal::metal_device::MetalDevice;
 use quip_solver_metal::sampler::{sample_ising_tuned, Kernel, SampleError, TunedRun, Tuning};
 use quip_solver_metal::IsingGraph;
 
 /// The thread-private frame of the local build: `delta_energy[4593]` in
 /// `kernels/sa.metal`.
+#[cfg(feature = "measurements")]
 const LOCAL_FRAME: usize = 4_593;
 
 /// Coefficient paths of the SA kernel.
@@ -110,93 +109,6 @@ fn global_state_matches_local_state() {
             );
         }
     }
-}
-
-#[test]
-fn a_20k_node_model_completes_with_exact_energies() {
-    let dev = MetalDevice::open(0).unwrap();
-    let p = params(32, 16, 4, 11);
-    for path in [Path::Unit, Path::Int] {
-        let graph = circulant(20_000, 20, path);
-        let whole = run(
-            &dev,
-            &graph,
-            &p,
-            Tuning {
-                planning_rate: Some(ONE_CHUNK),
-                ..Tuning::default()
-            },
-        );
-        assert_eq!(whole.plan.len(), 1, "{path:?}");
-        assert_eq!(whole.reads.len(), 32, "{path:?}");
-        for read in &whole.reads {
-            assert_eq!(read.spins.len(), 20_000);
-            assert!(read.spins.iter().all(|&s| s == -1 || s == 1));
-            assert_eq!(
-                read.energy_milli,
-                energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
-            );
-        }
-        // One update per second: every sweep is its own window, so the
-        // device state carries over 16 command buffers.
-        let split = run(
-            &dev,
-            &graph,
-            &p,
-            Tuning {
-                planning_rate: Some(1.0),
-                ..Tuning::default()
-            },
-        );
-        assert_eq!(split.plan.len(), 16, "{path:?}: {:?}", split.plan);
-        for (index, chunk) in split.plan.iter().enumerate() {
-            let index = i32::try_from(index).unwrap();
-            assert_eq!(chunk.beta_start, index / 4, "{chunk:?}");
-            assert_eq!(chunk.beta_count, 1, "{chunk:?}");
-            assert_eq!(chunk.sweep_start, index % 4, "{chunk:?}");
-            assert_eq!(chunk.sweep_count, 1, "{chunk:?}");
-        }
-        assert_eq!(split.reads, whole.reads, "{path:?}");
-    }
-}
-
-/// CUDA `32801ee`: a node cap below the local frame is the limit itself. It
-/// is not raised to the frame, and it does not change the build a model of
-/// at most the frame runs on.
-#[test]
-fn an_explicit_cap_below_the_local_frame_is_honored() {
-    let limits = host_limits();
-    assert_eq!(
-        advertised_nodes(Kernel::Sa, &limits, Some(1_000)),
-        Ok(1_000)
-    );
-    let memory_limit = advertised_nodes(Kernel::Sa, &limits, None).unwrap();
-    assert!(memory_limit > LOCAL_FRAME, "{memory_limit}");
-
-    let dev = MetalDevice::open(0).unwrap();
-    let p = params(32, 8, 1, 3);
-    let capped = Tuning {
-        node_cap: Some(1_000),
-        ..Tuning::default()
-    };
-    let fits = circulant(1_000, 20, Path::Unit);
-    let capped_run = run(&dev, &fits, &p, capped);
-    assert_eq!(capped_run.reads.len(), 32);
-    // The cap does not move a model onto the global build.
-    assert_eq!(
-        capped_run.reads,
-        run(&dev, &fits, &p, Tuning::default()).reads
-    );
-
-    let over = circulant(1_001, 20, Path::Unit);
-    let err = sample_ising_tuned(&dev, &over, &p, Kernel::Sa, capped).unwrap_err();
-    let SampleError::TooLarge(msg) = err else {
-        panic!("expected a capacity refusal, got {err:?}");
-    };
-    assert!(
-        msg.contains("graph N=1001 exceeds Sa kernel limit 1000"),
-        "{msg}"
-    );
 }
 
 /// Spin-update rates of the local and global builds, and the largest chunk

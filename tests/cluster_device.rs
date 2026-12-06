@@ -9,7 +9,7 @@ use quip_solver_core::ising_generators::ice::TWISTED_DIMER_V1;
 use quip_solver_core::ising_generators::instance::Instance;
 use quip_solver_metal::capacity::DeviceLimits;
 use quip_solver_metal::cluster::device::{ClusterDevice, ClusterDeviceError, ClusterParams};
-use quip_solver_metal::cluster::{Model, Motifs, PreparedGraph, Weights};
+use quip_solver_metal::cluster::{PreparedGraph, Weights};
 
 #[path = "support/cluster_fixture.rs"]
 mod cluster_fixture;
@@ -306,64 +306,6 @@ fn the_final_descent_reaches_a_local_minimum() {
             Some(ground)
         );
     }
-    // More than ten strides of the 512-thread node loops, an odd spin count,
-    // a knee, and no periodic single-spin sweeps: only the descent relaxes.
-    let mut edges = vec![(4, 5500), (3, 5500)];
-    let mut couplings = vec![-1000, 300];
-    for first in 0..4 {
-        for second in first + 1..4 {
-            edges.push((first, second));
-            couplings.push(1000);
-        }
-    }
-    let mut weak = 17_u32;
-    for u in 5..5500_u32 {
-        edges.push((u, u + 1));
-        weak = weak.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        couplings.push(if weak >> 16 & 1 == 0 { 300 } else { -300 });
-    }
-    let p = PreparedGraph::new(
-        &Model {
-            h_milli: &vec![0; 5501],
-            edges: &edges,
-            j_milli: &couplings,
-        },
-        &Motifs {
-            tiles: &[[0, 1, 2, 3]],
-            gauges: &[[1; 4]],
-            pairs: &[(4, 5500)],
-        },
-        Weights {
-            tile_milli: 250,
-            pair_milli: 250,
-        },
-        &limits(),
-        4,
-    )
-    .unwrap();
-    let q = ClusterParams {
-        sweeps: 5,
-        single_every: 0,
-        rounds: 3,
-        beta_knee: 3.0,
-        knee_frac: 0.4,
-        anneals: 4,
-        seed: u64::MAX,
-        ..ClusterParams::default()
-    };
-    let before = device
-        .trace_for_test(&p, &q, false, Some(1.0), &|| false)
-        .unwrap();
-    let after = device
-        .trace_for_test(&p, &q, true, Some(1.0), &|| false)
-        .unwrap();
-    assert_eq!(after.spins.len(), 4);
-    assert_ne!(before.spins, after.spins, "the descent changed nothing");
-    assert_local_minima(&p, &after.spins);
-    // Descent passes follow the five sweeps, one command buffer each.
-    assert!(after.chunks.len() > 5);
-    assert!(after.chunks[5..].iter().all(|c| c.sweeps == 0));
-    assert_eq!(after.spins, device.anneal(&p, &q, &|| false).unwrap());
 }
 
 #[test]

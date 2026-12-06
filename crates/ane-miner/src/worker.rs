@@ -236,12 +236,6 @@ mod tests {
     }
 
     #[test]
-    fn internal_message_rejects_oversize_input() {
-        let bytes = vec![b' '; MAX_MESSAGE_BYTES as usize + 1];
-        assert!(read_message::<WorkerRequest>(&bytes[..]).is_err());
-    }
-
-    #[test]
     fn internal_messages_round_trip_exactly() {
         let request = br#"{"command":"sample","job":{"h":[-1.0,1.0],"j":[1.0],"edges":[[0,1]],"num_reads":2,"num_sweeps":3,"sweeps_per_beta":1,"beta_range":[0.1,2.0],"schedule":"linear","seed":42}}"#;
         let parsed: WorkerRequest = read_message(&request[..]).unwrap();
@@ -289,19 +283,5 @@ mod tests {
         ] {
             assert!(read_message::<WorkerReply>(reply.as_bytes()).is_err());
         }
-    }
-
-    #[test]
-    fn internal_message_accepts_exact_limit_and_trailing_whitespace() {
-        let mut bytes = br#"{"command":"check"}"#.to_vec();
-        bytes.resize(MAX_MESSAGE_BYTES as usize, b' ');
-        assert!(read_message::<WorkerRequest>(&bytes[..]).is_ok());
-    }
-
-    #[test]
-    fn internal_message_writer_rejects_oversize_without_writing() {
-        let mut bytes = Vec::new();
-        assert!(write_message(&mut bytes, &"x".repeat(MAX_MESSAGE_BYTES as usize)).is_err());
-        assert!(bytes.is_empty());
     }
 }

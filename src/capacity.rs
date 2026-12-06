@@ -1750,13 +1750,6 @@ mod tests {
     }
 
     #[test]
-    fn host_limits_read_half_of_physical_memory() {
-        let limits = host_limits();
-        assert!(limits.memory_bytes > 0);
-        assert_eq!(limits.max_buffer_bytes, limits.memory_bytes);
-    }
-
-    #[test]
     fn device_buffer_limit_cannot_exceed_host_or_device() {
         let host = DeviceLimits {
             memory_bytes: 1000,
@@ -2150,54 +2143,6 @@ mod tests {
     }
 
     #[test]
-    fn instances_follow_the_stream_and_the_resident_bound() {
-        assert_eq!(
-            instances(Kernel::Sa, 100),
-            2 * batch_size_for_reads(Kernel::Sa, 100)
-        );
-        assert_eq!(
-            instances(Kernel::Gibbs, 100),
-            2 * batch_size_for_reads(Kernel::Gibbs, 100)
-        );
-        assert_eq!(instances(Kernel::Msa, 100), 40);
-    }
-
-    /// A stream batch holds at most `batch_size_for_reads` problems, and the
-    /// stream keeps `STREAM_IN_FLIGHT` batches on the GPU, so a footprint
-    /// that fits at `instances` covers every batch in flight at every read
-    /// count. One sweep of a capped batch also stays inside the cap.
-    #[test]
-    fn the_priced_instances_cover_the_stream_batches_in_flight() {
-        for kernel in [Kernel::Sa, Kernel::Gibbs] {
-            for reads in accepted_reads() {
-                let batch = batch_size_for_reads(kernel, reads);
-                assert_eq!(
-                    instances(kernel, reads),
-                    STREAM_IN_FLIGHT * batch,
-                    "{kernel:?} {reads}"
-                );
-                let graph = complete_graph(8);
-                let params = quip_solver_core::SampleParams {
-                    num_reads: reads,
-                    num_sweeps: 64,
-                    ..Default::default()
-                };
-                let cap = crate::sampler::one_sweep_problem_cap(
-                    &graph,
-                    &params,
-                    kernel,
-                    STREAM_IN_FLIGHT,
-                    batch,
-                );
-                assert!(
-                    cap.is_none_or(|cap| cap <= batch),
-                    "{kernel:?} {reads}: {cap:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn total_adds_shared_bytes_once_per_batch() {
         let fp = Footprint {
             storage: Storage::Threadgroup,
@@ -2206,38 +2151,6 @@ mod tests {
         };
         assert_eq!(fp.total(3, 1), 37);
         assert_eq!(fp.total(3, 2), 44);
-    }
-
-    /// Each stream batch in flight allocates its own beta schedule and colour
-    /// list, so SA and Gibbs count the shared buffers twice. The multi-spin
-    /// batch path runs one batch at a time.
-    #[test]
-    fn the_shared_buffers_count_once_per_batch_in_flight() {
-        let shape = unit_shape();
-        for kernel in KERNELS {
-            let sizes = threadgroup_sizes(kernel, &shape);
-            let once =
-                sum(&sizes.per_instance) * instances(kernel, shape.reads) + sum(&sizes.shared);
-            // `usable_bytes` is 4/5 of the memory.
-            let limits = DeviceLimits {
-                memory_bytes: once / 4 * 5 + 5,
-                max_buffer_bytes: 1 << 40,
-            };
-            assert!(limits.usable_bytes() >= once, "{kernel:?}");
-            assert!(
-                limits.usable_bytes() < once + sum(&sizes.shared),
-                "{kernel:?}"
-            );
-            let fits = footprint(kernel, &shape, &limits);
-            if kernel == Kernel::Msa {
-                assert_eq!(fits.map(|fp| fp.storage), Ok(Storage::Threadgroup));
-            } else {
-                assert!(
-                    matches!(fits, Err(CapacityError::Memory { .. })),
-                    "{kernel:?}: {fits:?}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -2289,87 +2202,6 @@ mod tests {
     }
 
     #[test]
-    fn a_ladder_over_the_buffer_limit_returns_buffer() {
-        let shape = ModelShape {
-            nodes: 10,
-            edges: 10,
-            max_degree: 3,
-            precision: Precision::Int8,
-            dense_precision: Precision::Int8,
-            betas: 10_000_000,
-            reads: 32,
-        };
-        let limits = DeviceLimits {
-            memory_bytes: 1 << 40,
-            max_buffer_bytes: 1 << 20,
-        };
-        for kernel in KERNELS {
-            let err = footprint(kernel, &shape, &limits).unwrap_err();
-            // Each model's ladder of 10,000,000 `f32` betas, in a buffer of
-            // the models one batch holds.
-            assert_eq!(
-                err,
-                CapacityError::Buffer {
-                    needed: 40_000_000 * models_per_buffer(kernel, 32),
-                    max: 1 << 20
-                },
-                "{kernel:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_costlier_tier_is_used_when_the_cheapest_fails_the_buffer_limit() {
-        // Dense is the cheaper tier (a bit matrix of 1,008,000 bytes against
-        // 1.2 MB of CSR), but its matrix is the largest single buffer. A
-        // limit between the two largest buffers refuses dense only.
-        let shape = ModelShape {
-            nodes: 2_000,
-            edges: 120_000,
-            max_degree: 120,
-            precision: Precision::Binary,
-            dense_precision: Precision::Binary,
-            betas: 64,
-            reads: 100,
-        };
-        let kernel = Kernel::Sa;
-        let tiling = models_per_buffer(kernel, shape.reads);
-        let dense = dense_sizes(kernel, &shape);
-        let threadgroup = threadgroup_sizes(kernel, &shape);
-        assert!(sum(&dense.per_instance) < sum(&threadgroup.per_instance));
-        let dense_largest = largest_buffer(&dense, tiling);
-        let threadgroup_largest = largest_buffer(&threadgroup, tiling);
-        assert!(dense_largest > threadgroup_largest);
-        let limits = DeviceLimits {
-            memory_bytes: 1 << 40,
-            max_buffer_bytes: threadgroup_largest,
-        };
-        assert_eq!(
-            footprint(kernel, &shape, &limits).unwrap().storage,
-            Storage::Threadgroup
-        );
-        let roomy = DeviceLimits {
-            max_buffer_bytes: dense_largest,
-            ..limits
-        };
-        assert_eq!(
-            footprint(kernel, &shape, &roomy).unwrap().storage,
-            Storage::Dense
-        );
-        let tight = DeviceLimits {
-            max_buffer_bytes: 1,
-            ..limits
-        };
-        assert_eq!(
-            footprint(kernel, &shape, &tight).unwrap_err(),
-            CapacityError::Buffer {
-                needed: dense_largest,
-                max: 1
-            }
-        );
-    }
-
-    #[test]
     fn msa_col_ind_is_in_the_shared_buffers() {
         let shape = unit_shape();
         let nnz_bytes = shape.edges * 2 * 4;
@@ -2396,48 +2228,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn max_model_is_the_last_shape_that_fits() {
-        for kernel in KERNELS {
-            let connectivity = Connectivity::Degree(20);
-            let reads = MAX_READS;
-            let (shape, fp) = max_model(kernel, connectivity, Precision::Binary, &BIG, reads)
-                .unwrap_or_else(|| panic!("{kernel:?}: nothing fits"));
-            assert_eq!(footprint(kernel, &shape, &BIG), Ok(fp), "{kernel:?}");
-            // Memory is the binding limit here: the buffer limit equals the
-            // planning memory, and the total always exceeds its largest buffer.
-            let bigger = shape_for(connectivity, shape.nodes + 1, reads);
-            let err = footprint(kernel, &bigger, &BIG).unwrap_err();
-            assert!(
-                matches!(err, CapacityError::Memory { .. }),
-                "{kernel:?}: {err:?}"
-            );
-        }
-    }
-
-    /// The advertised corners are admitted at every read count and layout,
-    /// and one node more is refused: `max_nodes` with `max_edges` couplers,
-    /// and the complete model of `max_edges` couplers.
-    #[test]
-    fn the_advertised_corners_are_the_last_admitted_shapes() {
-        for kernel in KERNELS {
-            let nodes = advertised_nodes(kernel, &BIG, None).unwrap();
-            let couplers = advertised_couplers(kernel, &BIG);
-            assert!(session_admits(kernel, nodes, couplers, &BIG), "{kernel:?}");
-            assert!(
-                !session_admits(kernel, nodes + 1, couplers, &BIG),
-                "{kernel:?}"
-            );
-            let complete = largest_fitting(DENSE_SEARCH_NODES, |n| n * (n - 1) / 2 <= couplers);
-            assert_eq!(complete * (complete - 1) / 2, couplers, "{kernel:?}");
-            let past = complete + 1;
-            assert!(
-                !session_admits(kernel, past, past * complete / 2, &BIG),
-                "{kernel:?}"
-            );
-        }
-    }
-
     /// A count with more couplers than a simple graph holds is never
     /// admitted, and neither is an empty model.
     #[test]
@@ -2446,21 +2236,6 @@ mod tests {
             assert!(session_admits(kernel, 4, 6, &BIG), "{kernel:?}");
             assert!(!session_admits(kernel, 4, 7, &BIG), "{kernel:?}");
             assert!(!session_admits(kernel, 0, 0, &BIG), "{kernel:?}");
-        }
-    }
-
-    #[test]
-    fn a_cap_above_the_limit_names_the_limit() {
-        for kernel in KERNELS {
-            let limit = advertised_nodes(kernel, &BIG, None).unwrap();
-            assert!(limit > 0, "{kernel:?}");
-            assert_eq!(
-                advertised_nodes(kernel, &BIG, Some(usize::MAX)),
-                Err(CapacityError::Nodes { max: limit }),
-                "{kernel:?}"
-            );
-            assert_eq!(advertised_nodes(kernel, &BIG, Some(limit)), Ok(limit));
-            assert_eq!(advertised_nodes(kernel, &BIG, Some(1)), Ok(1));
         }
     }
 

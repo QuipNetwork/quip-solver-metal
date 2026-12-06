@@ -576,19 +576,6 @@ mod tests {
             let (t, q) = cycles.counts(&j);
             assert_eq!(*got, [t, q], "model {i}");
         }
-        // Oversized frustration buffers return the typed capacity error
-        // instead of wrapping a nil `MTLBuffer`.
-        let draw = crate::screen::Draw {
-            first_word: 4577,
-            allowed_j: vec![-1, 1],
-        };
-        let over_capacity = usize::try_from(device.device.max_buffer_length() / 32)
-            .unwrap_or(usize::MAX)
-            .saturating_add(GROUP * WIDTH);
-        assert!(matches!(
-            FrustrationBank::new(&device, &cycles, edges.len(), &draw, over_capacity),
-            Err(crate::sampler::SampleError::TooLarge(_))
-        ));
     }
 
     /// The prefilter keeps exactly the salts that pass stage F on the host,

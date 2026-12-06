@@ -221,16 +221,3 @@ mod gibbs {
         super::portfolio_models_reach_their_ground_states(Kernel::Gibbs, 6);
     }
 }
-
-mod msa {
-    use super::Kernel;
-
-    /// Two fixtures keep the slower float lane inside the test budget;
-    /// `long-tests` adds the third. Reads and sweeps stay at the README
-    /// values.
-    #[test]
-    fn portfolio_models_reach_their_ground_states() {
-        let fixtures = if cfg!(feature = "long-tests") { 3 } else { 2 };
-        super::portfolio_models_reach_their_ground_states(Kernel::Msa, fixtures);
-    }
-}

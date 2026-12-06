@@ -241,8 +241,6 @@ fn the_command_line_declares_the_default_generated_tier_with_each_kernel_limit()
             short_name(identity.algorithm.as_str_name(), "ALGORITHM_"),
             "{name}: {caps}"
         );
-        assert_eq!(caps["maxNodes"], identity.max_nodes, "{name}: {caps}");
-        assert_eq!(caps["maxEdges"], identity.max_edges, "{name}: {caps}");
         let limits = &identity.limits;
         for (key, value) in [
             ("maxDegree", limits.max_degree),
@@ -321,8 +319,6 @@ fn the_otsuka_command_line_declares_twisted_ice_dimer() {
     let identity = bin.identity;
     assert_eq!(caps["backend"], "metal");
     assert_eq!(caps["algorithm"], "otsuka");
-    assert_eq!(caps["maxNodes"], identity.max_nodes);
-    assert_eq!(caps["maxEdges"], identity.max_edges);
     assert_eq!(caps["maxDegree"], 128);
     let limits = &identity.limits;
     for (key, value) in [

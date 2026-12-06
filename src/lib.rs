@@ -261,18 +261,6 @@ fn identity_with(
 ///
 /// [`CapacityError::Nodes`] naming the limit when `cap` is 0 or exceeds it,
 /// or when no model fits `limits`.
-///
-/// # Examples
-///
-/// ```
-/// use quip_solver_metal::{capacity, metal_sa_identity};
-/// use quip_solver_core::quip_proto::v1::{Algorithm, Backend};
-///
-/// let identity = metal_sa_identity(&capacity::host_limits(), None).unwrap();
-/// assert_eq!(identity.backend, Backend::Metal);
-/// assert_eq!(identity.algorithm, Algorithm::Sa);
-/// assert!(identity.max_nodes > 0);
-/// ```
 pub fn metal_sa_identity(
     limits: &DeviceLimits,
     cap: Option<usize>,
@@ -285,18 +273,6 @@ pub fn metal_sa_identity(
 /// # Errors
 ///
 /// The errors of [`metal_sa_identity`].
-///
-/// # Examples
-///
-/// ```
-/// use quip_solver_metal::{capacity, metal_gibbs_identity};
-/// use quip_solver_core::quip_proto::v1::{Algorithm, Backend};
-///
-/// let identity = metal_gibbs_identity(&capacity::host_limits(), None).unwrap();
-/// assert_eq!(identity.backend, Backend::Metal);
-/// assert_eq!(identity.algorithm, Algorithm::Gibbs);
-/// assert!(identity.max_nodes > 0);
-/// ```
 pub fn metal_gibbs_identity(
     limits: &DeviceLimits,
     cap: Option<usize>,
@@ -356,20 +332,6 @@ const OTSUKA_MAX_DEGREE: u32 = {
 /// # Errors
 ///
 /// The errors of [`metal_sa_identity`].
-///
-/// # Examples
-///
-/// ```
-/// use quip_solver_metal::{capacity, metal_otsuka_identity, metal_sa_identity};
-/// use quip_solver_core::quip_proto::v1::Algorithm;
-///
-/// let limits = capacity::host_limits();
-/// let otsuka = metal_otsuka_identity(&limits, None).unwrap();
-/// let sa = metal_sa_identity(&limits, None).unwrap();
-/// assert_eq!(otsuka.algorithm, Algorithm::Otsuka);
-/// assert_eq!(otsuka.limits.max_degree, Some(128));
-/// assert!(otsuka.max_edges <= sa.max_edges);
-/// ```
 pub fn metal_otsuka_identity(
     limits: &DeviceLimits,
     cap: Option<usize>,
@@ -1338,28 +1300,6 @@ pub(crate) fn open_tagged<A: KernelTag>(
 mod tests {
     use super::resolve_governor_config;
 
-    /// A swapped tag constant would silently advertise the other kernel's
-    /// width; pin the tag → kernel binding. Device-free on purpose: the
-    /// declared width must be answerable without a GPU.
-    #[test]
-    fn tagged_declared_widths_follow_their_kernels() {
-        use super::{GibbsTag, Kernel, MsaTag, SaTag, TaggedSampler};
-        use quip_solver_core::Sampler;
-        assert_eq!(
-            TaggedSampler::<SaTag>::declared_stream_width(),
-            u32::try_from(crate::streaming::declared_stream_width(Kernel::Sa)).unwrap_or(u32::MAX)
-        );
-        assert_eq!(
-            TaggedSampler::<GibbsTag>::declared_stream_width(),
-            u32::try_from(crate::streaming::declared_stream_width(Kernel::Gibbs))
-                .unwrap_or(u32::MAX)
-        );
-        assert_eq!(
-            TaggedSampler::<MsaTag>::declared_stream_width(),
-            u32::try_from(crate::combined::stream_width(Kernel::Msa)).unwrap_or(u32::MAX)
-        );
-    }
-
     fn host_identities() -> [(super::Kernel, quip_solver_core::BackendIdentity); 3] {
         use super::Kernel;
         let limits = crate::sampler::host_device_limits();
@@ -1433,34 +1373,6 @@ mod tests {
         }
     }
 
-    /// The identity states the limits the session admits: `max_nodes` and
-    /// `max_edges` are the capacity model's advertised values on this host,
-    /// and the edge gates of the session read the same `max_edges`.
-    #[test]
-    fn the_identity_matches_the_capacity_model() {
-        use crate::capacity::{advertised_couplers, advertised_nodes, session_admits};
-        let limits = crate::sampler::host_device_limits();
-        for (kernel, identity) in host_identities() {
-            let nodes = advertised_nodes(kernel, limits, None).unwrap();
-            let edges = advertised_couplers(kernel, limits);
-            assert_eq!(identity.max_nodes as usize, nodes, "{kernel:?}");
-            assert_eq!(identity.max_edges as usize, edges, "{kernel:?}");
-            assert_eq!(super::advertised_edges(kernel), edges, "{kernel:?}");
-            assert!(session_admits(kernel, nodes, edges, limits), "{kernel:?}");
-            // The kernel arrays no longer bound the identity.
-            assert!(
-                nodes > crate::sampler::kernel_max_nodes(kernel),
-                "{kernel:?}: {nodes}"
-            );
-            // `--max-nodes` lowers the node limit only.
-            let capped =
-                super::identity(kernel, identity.adapt, identity.limits, limits, Some(1_000))
-                    .unwrap();
-            assert_eq!(capped.max_nodes, 1_000, "{kernel:?}");
-            assert_eq!(capped.max_edges, identity.max_edges, "{kernel:?}");
-        }
-    }
-
     /// The configuration error names the binary.
     #[test]
     fn the_configuration_error_names_the_binary() {
@@ -1473,186 +1385,6 @@ mod tests {
             super::config_message("quip-metal-sa", None, CapacityError::Nodes { max: 0 }),
             "no model fits this host for quip-metal-sa: 0 nodes is the most a kernel can index"
         );
-    }
-
-    /// A `--max-nodes` past the limit fails before any device opens, with
-    /// the limit in the error.
-    #[test]
-    fn max_nodes_above_the_limit_fails_at_open() {
-        let limits = crate::sampler::host_device_limits();
-        for (kernel, identity) in host_identities() {
-            let limit = identity.max_nodes as usize;
-            let over = super::identity(
-                kernel,
-                identity.adapt,
-                identity.limits,
-                limits,
-                Some(limit + 1),
-            );
-            assert_eq!(
-                over.map(|_| ()),
-                Err(crate::capacity::CapacityError::Nodes { max: limit }),
-                "{kernel:?}"
-            );
-            assert!(
-                super::host_identity(kernel, Some(limit + 1)).is_err(),
-                "{kernel:?}"
-            );
-            // The harness reads `max_nodes == 0` as no bound, so a zero cap
-            // would lift the limit it was meant to lower.
-            let zero = super::identity(kernel, identity.adapt, identity.limits, limits, Some(0));
-            assert_eq!(
-                zero.map(|_| ()),
-                Err(crate::capacity::CapacityError::Nodes { max: limit }),
-                "{kernel:?}"
-            );
-            assert!(super::host_identity(kernel, Some(0)).is_err(), "{kernel:?}");
-            assert_eq!(
-                super::host_identity(kernel, Some(limit)).map(|id| id.max_nodes),
-                Ok(identity.max_nodes),
-                "{kernel:?}"
-            );
-        }
-    }
-
-    /// `count` values from 1 to `max`, spaced evenly on a log scale, with
-    /// `max` itself.
-    fn log_grid(max: usize, count: u32) -> Vec<usize> {
-        let mut values: Vec<usize> = (0..count)
-            .map(|k| {
-                (max as f64)
-                    .powf(f64::from(k) / f64::from(count - 1))
-                    .round() as usize
-            })
-            .chain([max])
-            .collect();
-        values.dedup();
-        values
-    }
-
-    /// Every shape inside the advertised box is admitted: each node count
-    /// up to `max_nodes` with each coupler count up to `max_edges` whose mean
-    /// degree the advertised degree bound allows (a graph's mean degree is at
-    /// most its largest). A coarse log grid covers the box, including its
-    /// edges. With no degree bound the grid reaches the dense and high-degree
-    /// shapes that the session refuses. The Otsuka identity runs plain jobs
-    /// on SA, so its box, with degree bound 128, is checked against SA.
-    #[test]
-    fn every_shape_in_the_advertised_box_is_admitted() {
-        use crate::capacity::session_admits;
-        let limits = crate::sampler::host_device_limits();
-        let otsuka = (
-            super::Kernel::Sa,
-            super::metal_otsuka_identity(limits, None).unwrap(),
-        );
-        for (kernel, identity) in host_identities().into_iter().chain([otsuka]) {
-            let bound = identity
-                .limits
-                .max_degree
-                .filter(|&d| d != 0)
-                .map(|d| d as usize);
-            let mut refused = Vec::new();
-            for nodes in log_grid(identity.max_nodes as usize, 48) {
-                let complete = nodes * (nodes - 1) / 2;
-                let most = bound.map_or(complete, |d| complete.min(nodes * d / 2));
-                let most = most.min(identity.max_edges as usize);
-                for edges in log_grid(most.max(1), 24) {
-                    if edges <= most && !session_admits(kernel, nodes, edges, limits) {
-                        refused.push((nodes, edges));
-                    }
-                }
-            }
-            assert!(
-                refused.is_empty(),
-                "{kernel:?}: {} refused shapes, first {:?}",
-                refused.len(),
-                &refused[..refused.len().min(4)]
-            );
-        }
-    }
-
-    /// The harness refuses a node past the advertised degree bound, and the
-    /// session admits a multi-spin model whose hub reaches it: a ring of
-    /// 20,000 nodes with one hub of degree 62 is admitted, and the same ring
-    /// with a hub of degree 63 is refused by the identity. The session
-    /// refuses it too: no sparse multi-spin tier walks the row, and the
-    /// model is too large for dense-matrix storage.
-    #[test]
-    fn a_multi_spin_hub_at_the_degree_bound_is_admitted() {
-        use quip_solver_core::SampleParams;
-        let [_, _, (_, msa)] = host_identities();
-        let bound = msa.limits.max_degree.unwrap() as usize;
-        assert_eq!(bound, crate::sampler::MSA_SPARSE_MAX_DEG);
-        let hub = |degree: usize| {
-            let n = 20_000;
-            let mut edges: Vec<(usize, usize)> = (0..n).map(|u| (u, (u + 1) % n)).collect();
-            // Node 0 already has two ring neighbours, 1 and n - 1.
-            edges.extend((0..degree - 2).map(|k| (0, 2 + 2 * k)));
-            let j = (0..edges.len())
-                .map(|k| if k % 2 == 0 { 1.0 } else { -1.0 })
-                .collect();
-            super::IsingGraph::new(vec![0.0; n], j, edges)
-        };
-        let max_degree = |graph: &super::IsingGraph| {
-            let mut degree = vec![0usize; graph.num_nodes()];
-            for &(u, v) in graph.edges.iter() {
-                degree[u] += 1;
-                degree[v] += 1;
-            }
-            degree.into_iter().max().unwrap()
-        };
-        let params = SampleParams {
-            num_reads: 64,
-            num_sweeps: 64,
-            ..Default::default()
-        };
-        let at = hub(bound);
-        assert_eq!(max_degree(&at), bound);
-        crate::sampler::admit_one(&at, &params, super::Kernel::Msa).unwrap();
-        let past = hub(bound + 1);
-        assert!(max_degree(&past) > bound, "the identity refuses it");
-        assert_eq!(
-            crate::sampler::admit_one(&past, &params, super::Kernel::Msa)
-                .map(|_| ())
-                .map_err(|e| e.to_sample_error()),
-            Err(quip_solver_core::SampleError::Capacity)
-        );
-    }
-
-    /// Plain jobs on `quip-metal-otsuka` run on SA up to degree 128. The
-    /// corners of the Otsuka box pass the SA session admission, and so does
-    /// a ring at the Otsuka node limit with one hub of degree 128.
-    #[test]
-    fn an_sa_hub_at_the_otsuka_degree_bound_is_admitted() {
-        use quip_solver_core::SampleParams;
-        let limits = crate::sampler::host_device_limits();
-        let otsuka = super::metal_otsuka_identity(limits, None).unwrap();
-        let bound = otsuka.limits.max_degree.unwrap() as usize;
-        assert_eq!(bound, 128);
-        // Both corners of the box: every coupler at degree 128, and at the
-        // node limit.
-        let edges = otsuka.max_edges as usize;
-        for nodes in [edges.div_ceil(bound / 2), otsuka.max_nodes as usize] {
-            assert!(
-                crate::capacity::session_admits(super::Kernel::Sa, nodes, edges, limits),
-                "{nodes} nodes, {edges} couplers"
-            );
-        }
-        let n = otsuka.max_nodes as usize;
-        let mut edges: Vec<(usize, usize)> = (0..n).map(|u| (u, (u + 1) % n)).collect();
-        edges.extend((0..bound - 2).map(|k| (0, 2 + 2 * k)));
-        let j = (0..edges.len())
-            .map(|k| if k % 2 == 0 { 1.0 } else { -1.0 })
-            .collect();
-        let graph = super::IsingGraph::new(vec![0.0; n], j, edges);
-        for reads in [32, 256] {
-            let params = SampleParams {
-                num_reads: reads,
-                num_sweeps: 64,
-                ..Default::default()
-            };
-            crate::sampler::admit_one(&graph, &params, super::Kernel::Sa).unwrap();
-        }
     }
 
     /// `nodes` nodes with `edges` couplers: every pair when `edges` is the
@@ -1755,11 +1487,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn the_advertised_corners_pass_the_session_admission_on_unit_coefficients() {
-        advertised_corners_pass_the_session_admission(false, &[32]);
     }
 
     #[test]

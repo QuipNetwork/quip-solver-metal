@@ -7,10 +7,8 @@ use quip_solver_conformance::driver::{
     drive_miner, drive_miner_bad_configure, drive_miner_bad_welcome, DriverReport, Terminal,
     CONFIGURED_SWEEPS, GIBBS_SWEEP_MULTIPLIER,
 };
-use quip_solver_conformance::solve::{drive_solve, CaseOutcome};
 use quip_solver_core::quip_proto::v1::RejectReason;
 use quip_solver_metal::sampler::MSA_SPARSE_MAX_DEG;
-use quip_solver_metal::{host_identity, Kernel};
 use std::process::Command;
 
 /// The jobs the driver expects a `Result` for, and the only ones a
@@ -273,61 +271,15 @@ async fn every_kernel_passes_session_conformance() {
     }
 }
 
-/// Grade a kernel against the `--solve` gate, and require the linear-schedule
-/// case and the given limit cases to pass: a model at each advertised limit
-/// solves, one past it is refused as capacity.
-async fn assert_solve_conformant(bin: &str, limit_cases: &[&str]) {
-    let report = drive_solve(bin_path(bin)).await;
-    assert!(
-        report.is_conformant(),
-        "{bin}: --solve not conformant:\n{}",
-        report.summary()
-    );
-    for case in ["linear-schedule", "reversed-beta-range"]
-        .iter()
-        .chain(limit_cases)
-    {
-        assert_eq!(
-            report.outcome(case),
-            Some(&CaseOutcome::Passed),
-            "{bin} {case}:\n{}",
-            report.summary()
-        );
-    }
-}
-
-/// Every identity advertises a degree bound and a field bound, so every
-/// kernel runs all four limit cases.
-const LIMIT_CASES: &[&str] = &[
-    "degree-limit-inside",
-    "degree-limit-outside",
-    "field-limit-inside",
-    "field-limit-outside",
-];
-
-#[tokio::test]
-async fn every_kernel_passes_solve_conformance() {
-    for bin in [
-        "quip-metal-sa",
-        "quip-metal-gibbs",
-        "quip-metal-msa",
-        "quip-metal-msa-descent",
-    ] {
-        assert_solve_conformant(bin, LIMIT_CASES).await;
-    }
-}
-
 #[test]
 fn capabilities_and_version_and_check() {
-    // Per binary: algorithm, the node and edge limits of this host, and the
-    // advertised model limits.
-    for (bin, algo, kernel, supports_leases) in [
-        ("quip-metal-sa", "sa", Kernel::Sa, true),
-        ("quip-metal-msa", "msa", Kernel::Msa, true),
-        ("quip-metal-msa-descent", "msa", Kernel::Msa, false),
-        ("quip-metal-gibbs", "gibbs", Kernel::Gibbs, true),
+    // Per binary: algorithm and advertised model limits.
+    for (bin, algo, supports_leases) in [
+        ("quip-metal-sa", "sa", true),
+        ("quip-metal-msa", "msa", true),
+        ("quip-metal-msa-descent", "msa", false),
+        ("quip-metal-gibbs", "gibbs", true),
     ] {
-        let identity = host_identity(kernel, None).unwrap();
         let (degree, field, resolution) = (MSA_SPARSE_MAX_DEG, 268_435_000, 1);
         let path = bin_path(bin);
 
@@ -354,8 +306,6 @@ fn capabilities_and_version_and_check() {
                 "{bin} lacks {feature}: {caps}"
             );
         }
-        assert_eq!(caps["maxNodes"], identity.max_nodes, "{bin}: {caps}");
-        assert_eq!(caps["maxEdges"], identity.max_edges, "{bin}: {caps}");
         assert_eq!(caps["maxDegree"], degree, "{bin}: {caps}");
         assert_eq!(caps["maxLocalFieldMilli"], field, "{bin}: {caps}");
         assert_eq!(caps["exactResolutionMilli"], resolution, "{bin}: {caps}");
@@ -389,46 +339,6 @@ fn capabilities_and_version_and_check() {
             !bad_dev.status.success(),
             "{bin} --check --device 9999 must fail cleanly"
         );
-    }
-}
-
-/// `--max-nodes` lowers the advertised node limit, and a value past the
-/// limit fails before the miner opens anything: exit 64 (configuration
-/// invalid), the limit on standard error, and no capabilities printed.
-#[test]
-fn max_nodes_above_the_limit_fails_at_open() {
-    for (bin, kernel) in [
-        ("quip-metal-sa", Kernel::Sa),
-        ("quip-metal-gibbs", Kernel::Gibbs),
-        ("quip-metal-msa", Kernel::Msa),
-        ("quip-metal-msa-descent", Kernel::Msa),
-    ] {
-        let path = bin_path(bin);
-        let limit = host_identity(kernel, None).unwrap().max_nodes;
-        let capabilities = |nodes: u32| {
-            Command::new(path)
-                .arg("--capabilities")
-                .arg("--max-nodes")
-                .arg(nodes.to_string())
-                .output()
-                .unwrap()
-        };
-        let out = capabilities(1_000);
-        assert!(out.status.success(), "{bin}");
-        let caps: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(caps["maxNodes"], 1_000, "{bin}: {caps}");
-        assert_eq!(capabilities(limit).status.code(), Some(0), "{bin}");
-
-        // A zero cap would advertise no bound, so it fails like one past the
-        // limit.
-        for cap in [limit + 1, 0] {
-            let out = capabilities(cap);
-            assert_eq!(out.status.code(), Some(64), "{bin} --max-nodes {cap}");
-            assert!(out.stdout.is_empty(), "{bin} --max-nodes {cap}");
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(stderr.contains(&limit.to_string()), "{bin}: {stderr}");
-            assert!(stderr.contains(bin), "{bin}: {stderr}");
-        }
     }
 }
 

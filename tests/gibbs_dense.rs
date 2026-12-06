@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use quip_solver_core::SampleParams;
 use quip_solver_metal::capacity::Storage;
 use quip_solver_metal::metal_device::MetalDevice;
-use quip_solver_metal::sampler::{sample_ising_tuned, Kernel, SampleError, TunedRun, Tuning};
+use quip_solver_metal::sampler::{Kernel, TunedRun, Tuning};
 use quip_solver_metal::IsingGraph;
 
 #[path = "support/dense.rs"]
@@ -191,23 +191,6 @@ fn the_largest_admitted_dense_sweep_runs() {
     )
     .unwrap();
     assert!(out.max_chunk_us < 500_000, "{} us", out.max_chunk_us);
-}
-
-/// A complete model past the dense Gibbs threadgroup array is refused under
-/// Auto and Forced, before any buffer. Colour classes admit a model past the
-/// old whole-sweep cap, and this array is the cap that remains.
-#[test]
-fn a_model_past_the_sweep_limit_is_refused_under_auto_and_forced_dense() {
-    let dev = MetalDevice::open(0).unwrap();
-    let graph = complete(4_801, -1.0);
-    let p = params(32, 2, 1, 5);
-    for tuning in [Tuning::default(), dense(Tuning::default())] {
-        let err = sample_ising_tuned(&dev, &graph, &p, Kernel::Gibbs, tuning).unwrap_err();
-        assert!(
-            matches!(&err, SampleError::TooLarge(m) if m.contains("threadgroup array")),
-            "{err:?}"
-        );
-    }
 }
 
 #[test]

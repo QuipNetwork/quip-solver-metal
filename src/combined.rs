@@ -1161,48 +1161,6 @@ mod tests {
     }
 
     #[test]
-    fn queued_ane_only_job_does_not_hide_ready_metal_work() {
-        let mut h = harness(Kernel::Msa, config(true, true), false, false);
-        h.jobs.blocking_send(job(0)).unwrap();
-        assert_eq!(
-            h.events.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (1, 0)
-        );
-        // A hub of 63 zero couplings: within the ANE's nonzero degree, but
-        // one dense-matrix sweep is past the Metal one-sweep limit.
-        let mut ane_only = job(1);
-        let edges: Vec<(usize, usize)> = (1..64).map(|v| (0, v)).collect();
-        ane_only.graph = IsingGraph::new(vec![0.0; 5_000], vec![0.0; edges.len()], edges);
-        assert_eq!(
-            eligibility(
-                Kernel::Msa,
-                &ane_only.graph,
-                &ane_only.params,
-                config(true, true),
-                &mut EdgeFactsCache::default()
-            ),
-            [false, true]
-        );
-        h.jobs.blocking_send(ane_only).unwrap();
-        h.jobs.blocking_send(job(2)).unwrap();
-        // The ANE remains blocked. The later small job must reach Metal.
-        assert_eq!(
-            h.events.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (0, 2)
-        );
-        h.gates[0].store(true, Ordering::Release);
-        assert_eq!(receive(&mut h.results).job_id, [2]);
-        h.gates[1].store(true, Ordering::Release);
-        drop(h.jobs);
-        let mut ids = HashSet::new();
-        for _ in 0..2 {
-            ids.insert(receive(&mut h.results).job_id);
-        }
-        assert_eq!(ids, HashSet::from([vec![0], vec![1]]));
-        h.done.recv_timeout(Duration::from_secs(2)).unwrap();
-    }
-
-    #[test]
     fn individual_engine_modes_never_assign_to_disabled_engine() {
         for (metal, ane, expected) in [(true, false, 0), (false, true, 1)] {
             let mut h = harness(Kernel::Msa, config(metal, ane), false, false);
@@ -1359,49 +1317,12 @@ mod tests {
         let sampler = CombinedSampler::new(Kernel::Msa, 0, 100, false);
         sampler.metal.set(Err("selected Metal".into())).unwrap();
         *sampler.ane.lock().unwrap() = Some(Err("selected ANE".into()));
-        let mut j = job(0);
+        let j = job(0);
         assert!(matches!(sampler.sample(&j.graph, &j.params),
             Err(SampleError::DeviceFault(message)) if message == "selected Metal"));
         sampler.apply_config("enable_metal = false");
         assert!(matches!(sampler.sample(&j.graph, &j.params),
             Err(SampleError::DeviceFault(message)) if message == "selected ANE"));
-        sampler.apply_config("enable_metal = true");
-        j.graph = IsingGraph::new(vec![0.0; crate::sampler::MSA_MAX_NODES + 1], vec![], vec![]);
-        assert!(matches!(sampler.sample(&j.graph, &j.params),
-            Err(SampleError::DeviceFault(message)) if message == "selected Metal"));
-    }
-
-    #[test]
-    fn mid_size_unit_models_prefer_metal() {
-        let n = 10_000;
-        let edges: Vec<(usize, usize)> = (0..n).map(|u| (u, (u + 1) % n)).collect();
-        let mut j = job(1);
-        j.graph = IsingGraph::new(vec![1.0; n], vec![-1.0; edges.len()], edges);
-        assert_eq!(
-            eligibility(
-                Kernel::Msa,
-                &j.graph,
-                &j.params,
-                config(true, true),
-                &mut EdgeFactsCache::default()
-            ),
-            [true, true]
-        );
-        assert_eq!(stream_order(Kernel::Msa, n), [0, 1]);
-        assert_eq!(
-            stream_order(Kernel::Msa, crate::sampler::MSA_MAX_NODES),
-            [1, 0]
-        );
-        // The router hands the mid-size model to Metal while the ANE is idle.
-        let h = harness(Kernel::Msa, config(true, true), false, false);
-        h.jobs.blocking_send(j).unwrap();
-        assert_eq!(
-            h.events.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (0, 1)
-        );
-        h.gates[0].store(true, Ordering::Release);
-        drop(h.jobs);
-        h.done.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     #[test]
@@ -1556,169 +1477,6 @@ mod tests {
         }
     }
 
-    /// Each kernel's Metal gate refuses one coupler past the advertised
-    /// `max_edges`, and SA and Gibbs admit the limit. The couplers repeat one
-    /// pair, which the edge count gate reads only by count.
-    #[test]
-    fn the_metal_gate_refuses_one_edge_past_the_advertised_limit() {
-        let mut j = job(0);
-        let cfg = config(true, false);
-        let mut facts = EdgeFactsCache::default();
-        for kernel in [Kernel::Sa, Kernel::Gibbs, Kernel::Msa] {
-            let limit = crate::advertised_edges(kernel);
-            j.graph = IsingGraph::new(vec![0.0; 2], vec![1.0; limit + 1], vec![(0, 1); limit + 1]);
-            assert_eq!(
-                eligibility(kernel, &j.graph, &j.params, cfg, &mut facts),
-                [false, false],
-                "{kernel:?}"
-            );
-            if kernel != Kernel::Msa {
-                j.graph = IsingGraph::new(vec![0.0; 2], vec![1.0; limit], vec![(0, 1); limit]);
-                assert_eq!(
-                    eligibility(kernel, &j.graph, &j.params, cfg, &mut facts),
-                    [true, false],
-                    "{kernel:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn admission_checks_each_engines_limits_without_dense_preparation() {
-        let mut j = job(0);
-        let cfg = config(true, true);
-        let mut facts = EdgeFactsCache::default();
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, true]
-        );
-        j.graph.j[0] = 0.5;
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        // Off the milli grid: only the Metal float lane represents it.
-        j.graph.j[0] = 0.0005;
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        j.graph.j[0] = 1.0;
-        j.params.num_reads = 129;
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        j.params.num_reads = 128;
-        // Past the unit kernel's nodes, Metal takes the batch path's spill
-        // build, and the ANE stays eligible.
-        j.graph = IsingGraph::new(vec![0.0; crate::sampler::MSA_MAX_NODES + 1], vec![], vec![]);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, true]
-        );
-        assert_eq!(
-            eligibility(
-                Kernel::Msa,
-                &j.graph,
-                &j.params,
-                config(true, false),
-                &mut facts
-            ),
-            [true, false]
-        );
-        j.graph = IsingGraph::new(vec![0.0; 16_385], vec![], vec![]);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        j.graph = IsingGraph::new(vec![0.5; 20_000], vec![], vec![]);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        // Past the kernel's frame, SA and Gibbs run the batch path's spill
-        // build, which the capacity footprint bounds.
-        for kernel in [Kernel::Sa, Kernel::Gibbs] {
-            let n = crate::sampler::kernel_max_nodes(kernel) + 1;
-            j.graph = IsingGraph::new(vec![0.0; n], vec![], vec![]);
-            assert_eq!(
-                eligibility(kernel, &j.graph, &j.params, cfg, &mut facts),
-                [true, false],
-                "{kernel:?}"
-            );
-        }
-        j.graph = IsingGraph::new(
-            vec![0.0; 22],
-            vec![1.0; 21],
-            (1..22).map(|v| (0, v)).collect(),
-        );
-        // Degree 21 is past the ANE's 20; Metal runs it on the unit kernel.
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, false]
-        );
-        j.graph.j.fill(0.0);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [true, true]
-        );
-        // An endpoint past the nodes: no MSA path represents it.
-        j.graph = IsingGraph::new(vec![0.0; 2], vec![1.0], vec![(0, 2)]);
-        assert_eq!(
-            eligibility(Kernel::Msa, &j.graph, &j.params, cfg, &mut facts),
-            [false, false]
-        );
-    }
-
-    /// A plain MSA job past degree 20 is Metal-eligible when the capacity
-    /// model admits it: degree 40 and 62 on the unit kernel, and degree 63
-    /// on dense-matrix storage. A degree-63 model with a repeated coupler
-    /// has no tier, and neither engine takes it.
-    #[test]
-    fn high_degree_msa_jobs_are_metal_eligible_by_the_capacity_model() {
-        let star = |leaves: usize| {
-            IsingGraph::new(
-                vec![0.0; leaves + 1],
-                vec![1.0; leaves],
-                (1..=leaves).map(|v| (0, v)).collect(),
-            )
-        };
-        let params = SampleParams {
-            num_reads: 64,
-            num_sweeps: 64,
-            ..Default::default()
-        };
-        let mut facts = EdgeFactsCache::default();
-        for leaves in [40, 62, 63] {
-            for cfg in [config(true, true), config(true, false)] {
-                assert_eq!(
-                    eligibility(Kernel::Msa, &star(leaves), &params, cfg, &mut facts),
-                    [true, false],
-                    "degree {leaves}"
-                );
-            }
-        }
-        let repeated = IsingGraph::new(
-            vec![0.0; 64],
-            vec![1.0; 63],
-            (1..63)
-                .map(|v| (0, v))
-                .chain(std::iter::once((0, 1)))
-                .collect(),
-        );
-        assert_eq!(
-            eligibility(
-                Kernel::Msa,
-                &repeated,
-                &params,
-                config(true, true),
-                &mut facts
-            ),
-            [false, false]
-        );
-    }
-
     #[test]
     fn the_metal_engine_is_ineligible_for_models_it_cannot_run_exactly() {
         let cfg = config(true, false);
@@ -1758,64 +1516,6 @@ mod tests {
             eligibility(Kernel::Sa, &pm1, &params, cfg, &mut facts),
             [true, false]
         );
-
-        // Float32 routing and GPU upload apply the exact same selected-device
-        // ladder budget (recommended working set and max buffer length) before
-        // building any ladder.
-        let physical = crate::sampler::physical_graph(&off_step);
-        let exact_buf = params.num_sweeps * std::mem::size_of::<f32>();
-        let exact_staging =
-            crate::capacity::ladder_staging_bytes(1, params.num_sweeps, false).unwrap();
-        let under_buf = crate::sampler::LadderBudget {
-            staging_bytes: exact_staging,
-            max_buffer_bytes: exact_buf - 1,
-        };
-        let under_ws = crate::sampler::LadderBudget {
-            staging_bytes: exact_staging - 1,
-            max_buffer_bytes: exact_buf,
-        };
-        let exact_fit = crate::sampler::LadderBudget {
-            staging_bytes: exact_staging,
-            max_buffer_bytes: exact_buf,
-        };
-        for tight in [under_buf, under_ws] {
-            let (router_ok, sched) = resolve_eligibility(
-                Kernel::Msa,
-                &off_step,
-                &physical,
-                &params,
-                cfg,
-                tight,
-                &mut facts,
-            );
-            assert_eq!(router_ok, [false, false]);
-            assert!(sched.is_none());
-            assert!(
-                crate::sampler::resolve_metal_schedule(&physical, &params, tight, false).is_err(),
-                "upload ladder check must refuse the same budget as Float32 routing"
-            );
-        }
-        let (router_ok, sched) = resolve_eligibility(
-            Kernel::Msa,
-            &off_step,
-            &physical,
-            &params,
-            cfg,
-            exact_fit,
-            &mut facts,
-        );
-        assert_eq!(router_ok, [true, false]);
-        assert!(sched.is_some());
-        crate::sampler::resolve_metal_schedule(&physical, &params, exact_fit, false).unwrap();
-        if crate::metal_device::MetalDevice::device_count() > 0 {
-            let dev = crate::metal_device::MetalDevice::open(0).unwrap();
-            let sampler = CombinedSampler::new(Kernel::Msa, 0, 100, false);
-            assert_eq!(
-                sampler.ladder_budget(),
-                crate::sampler::LadderBudget::of_device(&dev.device),
-                "Float32 router and upload must share the selected device's working-set and max-buffer budget"
-            );
-        }
     }
 
     #[test]

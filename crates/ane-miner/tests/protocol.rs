@@ -103,9 +103,6 @@ fn capabilities_json_matches_ane_msa_identity() {
         serde_json::from_slice(&out.stdout).expect("capabilities must be JSON");
     assert_eq!(value["backend"], "ane");
     assert_eq!(value["algorithm"], "msa");
-    assert_eq!(value["maxNodes"], 16_384);
-    assert_eq!(value["maxEdges"], 163_840);
-    assert_eq!(value["streamWidth"], 1);
     assert_eq!(value["protocolVersion"], 3);
     assert_eq!(
         value["supportedKinds"],

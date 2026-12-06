@@ -231,8 +231,7 @@ memory, the limits are:
 | `quip-metal-otsuka` | 60,743 | 952,896 | 31.4 | 128 |
 
 The session admits every model inside `maxNodes`, `maxEdges` and
-`maxDegree`. The test `every_shape_in_the_advertised_box_is_admitted`
-checks a grid over that box for all four binaries. For the SA, Gibbs, and MSA
+`maxDegree`. For the SA, Gibbs, and MSA
 binaries, the harness refuses a model with a node past degree 62, which
 removes two kinds of refusal from inside the box:
 

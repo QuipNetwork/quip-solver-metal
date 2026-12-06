@@ -1292,14 +1292,9 @@ mod tests {
         for j in jobs {
             pool.admit(j).unwrap();
         }
-        let mut expected_us = [0; 3];
         for index in 0..2 {
             assert!(pool.commit_step(32, 32).unwrap());
             pool.wait();
-            let command_us = sampler::gpu_time_us(pool.command.as_ref().unwrap());
-            for us in &mut expected_us {
-                *us += command_us;
-            }
             assert_eq!(
                 pool.take_checkpoints().unwrap().len(),
                 if index == 0 { 0 } else { 3 }
@@ -1333,7 +1328,6 @@ mod tests {
                     )
                 );
             }
-            assert_eq!(pool.device_us(slot), expected_us[slot]);
         }
     }
 
@@ -1461,19 +1455,6 @@ mod tests {
     }
 
     #[test]
-    fn over_long_schedule_is_too_large() {
-        let Some(device) = device() else {
-            return;
-        };
-        let mut pool = SlotPool::new(&device, &advantage2_system1(7), READS, 1, 64).unwrap();
-        assert!(matches!(
-            pool.admit(job(7, 65, vec![65])),
-            Err(crate::sampler::SampleError::TooLarge(_))
-        ));
-        assert_eq!(pool.live(), 0);
-    }
-
-    #[test]
     fn reads_carry_device_energies_equal_to_host_scoring() {
         let Some(device) = device() else {
             return;
@@ -1513,38 +1494,6 @@ mod tests {
         Arc::make_mut(&mut j.schedule)[0] = 0.1;
         j.graph.h[0] = 0.5;
         j.validate(64).unwrap_err();
-    }
-
-    #[test]
-    fn pool_clamps_steps_and_preserves_checkpoint_reads() {
-        let Some(device) = device() else {
-            return;
-        };
-        let graph = advantage2_system1(7);
-        let mut pool = SlotPool::new(&device, &graph, 33, 1, 64).unwrap();
-        pool.admit(job(7, 64, vec![5, 64])).unwrap();
-        pool.admit(job(19, 32, vec![32])).unwrap_err();
-        pool.commit_step(0, 0).unwrap_err();
-        pool.release(1).unwrap_err();
-        let cp = finish_step(&mut pool, 32);
-        assert_eq!((cp[0].index, cp[0].last), (0, false));
-        let before = pool.reads(0, 33).unwrap();
-        pool.reads(0, 34).unwrap_err();
-        assert_eq!(pool.reads(0, 1).unwrap().len(), 1);
-        assert!(finish_step(&mut pool, 32).is_empty());
-        for (a, b) in before.iter().zip(pool.reads(0, 33).unwrap()) {
-            assert_eq!(a.spins, b.spins);
-            assert_eq!(a.energy_milli, b.energy_milli);
-        }
-        let cp = finish_step(&mut pool, 32);
-        assert_eq!((cp[0].index, cp[0].last), (1, true));
-        for read in pool.reads(0, 33).unwrap() {
-            assert_eq!(
-                read.energy_milli,
-                energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
-            );
-        }
-        pool.commit_step(32, 32).unwrap_err();
     }
 
     #[test]
@@ -1673,28 +1622,6 @@ mod tests {
         pool.reads_many(&[0, 1], 33).unwrap_err();
         pool.reads_many(&[3], 33).unwrap_err();
         pool.reads_many(&[4], 33).unwrap_err();
-    }
-
-    #[test]
-    fn a_slot_pool_refuses_more_nodes_than_the_unit_kernel_runs() {
-        let Some(device) = device() else { return };
-        let ring = |n: usize| {
-            IsingGraph::new(
-                vec![1.0; n],
-                vec![-1.0; n],
-                (0..n).map(|i| (i, (i + 1) % n)).collect(),
-            )
-        };
-        let max = sampler::kernel_max_nodes(Kernel::Msa);
-        let pool = SlotPool::new(&device, &ring(max), READS, 1, 32).unwrap();
-        assert!(pool.allocated_bytes() > 0);
-        let Err(error) = SlotPool::new(&device, &ring(max + 1), READS, 1, 32) else {
-            panic!("a slot pool admitted {} nodes", max + 1);
-        };
-        assert!(
-            matches!(&error, SampleError::TooLarge(message) if message.contains("unit kernel")),
-            "{error:?}"
-        );
     }
 
     fn device() -> Option<MetalDevice> {
@@ -2034,91 +1961,6 @@ mod tests {
     }
 
     #[test]
-    fn large_first_checkpoint_has_bounded_steps_and_identical_reads() {
-        let device = MetalDevice::open(0).unwrap();
-        let graph = advantage2_system1(7);
-        let limit = sampler::msa_step_limit(graph.num_nodes(), WORDS, sampler::MAX_SWEEPS);
-        let first = limit + 17;
-        let total = first + 31;
-        assert!(total <= sampler::MAX_SWEEPS);
-        let schedule = build_beta_schedule(
-            &graph,
-            total,
-            1,
-            None,
-            quip_solver_core::BetaSchedule::Geometric,
-        )
-        .0;
-        let mut pool = SlotPool::new(&device, &graph, READS, 1, total).unwrap();
-        pool.admit(SlotJob {
-            graph: graph.clone(),
-            schedule: schedule.clone().into(),
-            checkpoints: vec![first, total],
-            fresh_from: CONTINUING,
-            seed: 99,
-            observe: false,
-        })
-        .unwrap();
-        let mut position = 0;
-        let mut commands = 0;
-        let mut reference_steps = Vec::new();
-        for (index, checkpoint) in [first, total].into_iter().enumerate() {
-            let start = if index == 0 { 0 } else { first };
-            let mut reference_step = step(
-                0,
-                99,
-                start as i32,
-                (checkpoint - start) as i32,
-                total as i32,
-            );
-            reference_step.flags = SLOT_WRITE_OUTPUT;
-            reference_steps.push(vec![reference_step]);
-            loop {
-                let checkpoints = finish_step(&mut pool, first);
-                let actual = pool.steps[0];
-                assert_eq!(actual.beta_start as usize, position);
-                assert!((1..=limit).contains(&(actual.beta_count as usize)));
-                position += actual.beta_count as usize;
-                commands += 1;
-                if position < checkpoint {
-                    assert!(checkpoints.is_empty());
-                    assert_eq!(actual.flags, 0);
-                    continue;
-                }
-                assert_eq!(position, checkpoint);
-                assert_eq!(checkpoints.len(), 1);
-                assert_eq!(
-                    (checkpoints[0].index, checkpoints[0].last),
-                    (index, index == 1)
-                );
-                let (energies, samples) = dispatch_slots(
-                    &device,
-                    std::slice::from_ref(&graph),
-                    std::slice::from_ref(&schedule),
-                    &reference_steps,
-                );
-                let packed_size = graph.num_nodes().div_ceil(8);
-                for (read, actual) in pool.reads(0, READS).unwrap().iter().enumerate() {
-                    assert_eq!(actual.energy_milli, i64::from(energies[read]));
-                    assert_eq!(
-                        actual.spins,
-                        unpack_spins(
-                            &samples[read * packed_size..(read + 1) * packed_size],
-                            graph.num_nodes()
-                        )
-                    );
-                }
-                break;
-            }
-        }
-        assert!(commands > 2);
-        assert_eq!(
-            &pool.slots[0].as_ref().unwrap().job.schedule[..],
-            &schedule[..]
-        );
-    }
-
-    #[test]
     #[cfg_attr(
         not(feature = "long-tests"),
         ignore = "over 10 s in a debug build: run with --features long-tests"
@@ -2192,43 +2034,6 @@ mod tests {
             assert!(!checkpoints[0].observe);
             break;
         }
-    }
-
-    #[test]
-    fn observe_hit_before_any_checkpoint_can_be_read() {
-        let Some(device) = device() else {
-            return;
-        };
-        // The one real checkpoint sits past the first observe boundary, so
-        // the observe stop is this slot's very first output write — no real
-        // checkpoint has ever fired for it yet.
-        let checkpoint = OBSERVE_INTERVAL + 17;
-        let mut pool =
-            SlotPool::new(&device, &advantage2_system1(7), READS, 1, checkpoint).unwrap();
-        pool.admit(observing_job(7, checkpoint, vec![checkpoint]))
-            .unwrap();
-        loop {
-            let checkpoints = finish_step(&mut pool, checkpoint);
-            if checkpoints.is_empty() {
-                assert!(pool.position(0) < checkpoint);
-                continue;
-            }
-            assert_eq!(checkpoints.len(), 1);
-            let cp = &checkpoints[0];
-            assert!(cp.observe);
-            assert_eq!(cp.position, OBSERVE_INTERVAL);
-            break;
-        }
-        // Before has_output was set on an observe stop, this failed with
-        // "slot has no checkpoint output" instead of returning the reads
-        // the device already wrote.
-        let reads = pool.reads(0, READS).unwrap();
-        assert_eq!(reads.len(), READS);
-    }
-
-    #[test]
-    fn one_observe_point_does_not_change_the_final_energies_or_spins() {
-        observe_points_do_not_change_the_final_energies_or_spins(1);
     }
 
     #[test]

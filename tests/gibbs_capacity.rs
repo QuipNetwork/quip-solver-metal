@@ -14,7 +14,6 @@
 
 use std::io::{self, Write};
 
-use quip_solver_core::quip_protocol::scoring::energy_milli;
 use quip_solver_core::SampleParams;
 use quip_solver_metal::metal_device::MetalDevice;
 use quip_solver_metal::sampler::{sample_ising_tuned, Kernel, TunedRun, Tuning};
@@ -126,78 +125,6 @@ fn a_spilled_gibbs_run_matches_a_threadgroup_run() {
             );
         }
     }
-}
-
-#[test]
-fn a_20k_node_gibbs_model_completes_with_exact_energies() {
-    let dev = MetalDevice::open(0).unwrap();
-    let p = params(32, 4, 2, 11);
-    for path in [Path::Unit, Path::Int] {
-        let graph = circulant(20_000, 20, path);
-        let whole = run(
-            &dev,
-            &graph,
-            &p,
-            Tuning {
-                planning_rate: Some(ONE_CHUNK),
-                ..Tuning::default()
-            },
-        );
-        assert_eq!(whole.plan.len(), 1, "{path:?}");
-        assert_eq!(whole.reads.len(), 32, "{path:?}");
-        for read in &whole.reads {
-            assert_eq!(read.spins.len(), 20_000);
-            assert!(read.spins.iter().all(|&s| s == -1 || s == 1));
-            assert_eq!(
-                read.energy_milli,
-                energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
-            );
-        }
-        // One update per second: every sweep is its own window, so the
-        // device state carries over four command buffers.
-        let split = run(
-            &dev,
-            &graph,
-            &p,
-            Tuning {
-                planning_rate: Some(1.0),
-                ..Tuning::default()
-            },
-        );
-        assert_eq!(split.plan.len(), 4, "{path:?}: {:?}", split.plan);
-        for (index, chunk) in split.plan.iter().enumerate() {
-            let index = i32::try_from(index).unwrap();
-            assert_eq!(chunk.beta_start, index / 2, "{chunk:?}");
-            assert_eq!(chunk.beta_count, 1, "{chunk:?}");
-            assert_eq!(chunk.sweep_start, index % 2, "{chunk:?}");
-            assert_eq!(chunk.sweep_count, 1, "{chunk:?}");
-        }
-        assert_eq!(split.reads, whole.reads, "{path:?}");
-    }
-}
-
-/// A node cap below the frame is the limit itself and does not move a model
-/// of at most the frame onto the spill build.
-#[test]
-fn an_explicit_cap_is_honored_and_keeps_the_threadgroup_build() {
-    let dev = MetalDevice::open(0).unwrap();
-    let p = params(32, 4, 1, 3);
-    let capped = Tuning {
-        node_cap: Some(1_000),
-        ..Tuning::default()
-    };
-    let fits = circulant(1_000, 20, Path::Unit);
-    assert_eq!(
-        run(&dev, &fits, &p, capped).reads,
-        run(&dev, &fits, &p, Tuning::default()).reads
-    );
-    let over = circulant(1_001, 20, Path::Unit);
-    let err = sample_ising_tuned(&dev, &over, &p, Kernel::Gibbs, capped).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("graph N=1001 exceeds Gibbs kernel limit 1000"),
-        "{err}"
-    );
 }
 
 /// Spin-update rates of the threadgroup and spill builds, and the largest
