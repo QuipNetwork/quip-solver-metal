@@ -51,16 +51,16 @@ Run all benchmarks from the repository root with release binaries built via `car
 
 Synthetic `.qmodel` fixtures use the version 1 little-endian `QMDL` format (`src/model_file.rs`): 4-byte magic `"QMDL"`, `u32` version `1`, `u32` flags (`0` for sparse edge list, `1` for dense upper triangle), `u64` node count `n`, `u64` coupler count `m`, `f64` offset, `n` `f64` fields, and `m` normalized undirected edges (`u < v < n`) with `u32 u`, `u32 v`, and `f64 j` per edge (sparse) or `m` `f64` couplings (dense). Task 2.1 and Task 2.2 used separate generated `K_256` fixture sets rather than sharing one file set. Generate the fixtures under `"$FIXTURES"` before running model-based benchmarks:
 
-- **Task 2.1 (`"$FIXTURES/complete-k256-$prec.qmodel"`, dense upper triangle):** 256 nodes, 32,640 pairs `0 <= u < v < 256`. `binary` uses random `{-1.0, +1.0}` fields `h` and couplings `j`. `int8` uses integer `h` in `[-10, 10]` and integer `j` in `[-127, 127]`. `int32` uses 3-decimal fixed-point `h` and `j` in `[-5.0, 5.0]`. `float` uses uniform `h` and `j` in `[-1.0, 1.0]`.
-- **Task 2.2 (`"$FIXTURES/crossover/k${n}_${prec}.qmodel"`, dense upper triangle):** `K_16`, `K_20`, `K_32`, `K_48`, `K_64`, `K_128`, and `K_256`, seeded deterministically with Python `random.Random(20261214 + n * 17 + prec_index)` where `prec_index` is `0..3` for `["binary", "int8", "int32", "float"]`. `binary` sets `h = 0.0` and alternates `j` between `+1.0` (even coupler index) and `-1.0` (odd index). `int8` draws `h` in `[-127, 127]` and `j` as `±1 * randint(1, 127)`. `int32` draws `h` in `[-1000, 1000]` and `j` as `±1 * randint(1, 1000)`. `float` draws `h` from `gauss(0.0, 1.0)` and `j` as `±1.0 * abs(gauss(0.0, 1.0))`.
-- **Task 3.2 (`"$FIXTURES/torus16x16.qmodel"` and `"$FIXTURES/k80.qmodel"`):** `torus16x16.qmodel` has 256 nodes on a `16 x 16` periodic 2D grid (512 sparse edges `u < v < 256`, `h = 0.0`, `j` in `{-1.0, +1.0}`). `k80.qmodel` has 80 nodes and all 3,160 dense pairs (`0 <= u < v < 80`, `h = 0.0`, `j` in `{-1.0, +1.0}`).
+- **Task 2.1 (`"$FIXTURES/complete-k256-$prec.qmodel"`, dense upper triangle):** 256 nodes, 32,640 pairs `0 <= u < v < 256`, `offset = 0.0`. Observed payloads in the saved `.qmodel` files use random `{-1.0, +1.0}` for `h` and `j` (`binary`), integer `h` in `[-10, 10]` and integer `j` in `[-127, 127]` (`int8`), 3-decimal fixed-point `h` and `j` in `[-5.0, 5.0]` (`int32`), and uniform `f64` `h` and `j` in `[-1.0, 1.0]` (`float`). The Task 2.1 scratch generator did not log its RNG seed, and `K_256` dense throughput is independent of edge signs because the dense matrix kernel visits all `N^2` entries uniformly.
+- **Task 2.2 (`"$FIXTURES/crossover/k${n}_${prec}.qmodel"`, dense upper triangle):** `K_16`, `K_20`, `K_32`, `K_48`, `K_64`, `K_128`, and `K_256`, `offset = 0.0`, seeded deterministically in `run_calibration.py` with Python `rng = random.Random(20261214 + n * 17 + prec_index)` where `prec_index` is `0..3` for `["binary", "int8", "int32", "float"]`, drawing `n` values of `h` first and then `n * (n - 1) // 2` values of `j`. `binary` sets `h = [0.0] * n` and alternates `j` between `+1.0` (even coupler index `k % 2 == 0`) and `-1.0` (odd index). `int8` draws `float(rng.randint(-127, 127))` for `h` and `float(rng.choice([-1, 1]) * rng.randint(1, 127))` for `j`. `int32` draws `float(rng.randint(-1000, 1000))` for `h` and `float(rng.choice([-1, 1]) * rng.randint(1, 1000))` for `j`. `float` draws `rng.gauss(0.0, 1.0)` for `h` and `rng.choice([-1.0, 1.0]) * abs(rng.gauss(0.0, 1.0))` for `j`.
+- **Task 3.2 (`"$FIXTURES/torus16x16.qmodel"` and `"$FIXTURES/k80.qmodel"`):** both files set `h = 0.0` for every node, `offset = 0.0`, and draw `rng.choice([-1.0, 1.0])` per edge using Python `random.Random(42)`. `torus16x16.qmodel` has 256 nodes on a `16 x 16` periodic 2D grid (512 sparse edges, `flags = 0`, normalized `u < v`), emitted in `(u, right)` then `(u, down)` order for `y = 0..15` and `x = 0..15`. `k80.qmodel` has 80 nodes and all 3,160 dense pairs (`flags = 1`) in canonical `(i, k)` order for `0 <= i < k < 80`.
 
 ```sh
 OUT="bench-out"
 FIXTURES="fixtures"
 DST="/path/to/qblocks-archives"
 
-# Task 1.1: unit MSA and screen throughput (run at 42e2163, temporary 1-bit simd_any, d981ddf 2-bit simd_any, and 15ea232)
+# Task 1.1: unit MSA and screen throughput (run at 42e2163, d981ddf 1-bit simd_any, temporary 2-bit simd_any, and 15ea232)
 ./target/release/quip-metal-bench run \
   --kernel msa --nodes 4577 --degree 20 --reads 64 --sweeps 4096 \
   --sweeps-per-beta 1 --repeats 5 --warmup 1 --out "$OUT/t1.1-unit"
@@ -124,11 +124,15 @@ for prec in binary int8 int32 float
 do
   for deg in 20 60 64 128 256 512 1024 1900 2048
   do
-    case "$deg" in
-      20|60|64|128|256) sparse_sweeps=128 ;;
-      512) sparse_sweeps=64 ;;
-      1024|1900|2048) sparse_sweeps=32 ;;
-    esac
+    if [ "$deg" -le 256 ]
+    then
+      sparse_sweeps=128
+    elif [ "$deg" -eq 512 ]
+    then
+      sparse_sweeps=64
+    else
+      sparse_sweeps=32
+    fi
     ./target/release/quip-metal-bench run \
       --kernel msa --msa-path sparse --precision "$prec" --nodes 4000 --degree "$deg" \
       --reads 128 --nonces 1 --sweeps "$sparse_sweeps" --sweeps-per-beta 4 --repeats 3 --warmup 1 \
@@ -216,15 +220,15 @@ QUIP_QBLOCKS_ROOT="$DST" QUIP_QBLOCKS_OUT="$DST/results/msa-aglais119-14336.json
 
 ### Task 1.1 — lockstep unit kernel regression and revert
 
-CUDA `v0.3.8-rc5` runs unit Bernoulli bit walks in warp lockstep. On Apple M4 Max, adding `simd_any(open != 0u)` to both `bernoulli_lanes` and `metropolis_lanes` in `kernels/msa.metal` (`d981ddf`, 2-bit `simd_any`) and testing a temporary 1-bit `simd_any` variant in `bernoulli_lanes` alone slowed both unit MSA and `msa_screen`. Settled threads drew and discarded extra random words while sibling lanes stayed open. Commit `15ea232` reverted `d981ddf` and kept per-thread exit loops.
+CUDA `v0.3.8-rc5` runs unit Bernoulli bit walks in warp lockstep. On Apple M4 Max, adding `simd_any(open != 0u)` to both `bernoulli_lanes` and `metropolis_lanes` in `kernels/msa.metal` (`d981ddf`, 1-bit `simd_any`) and testing a temporary 2-bit `simd_any` build variant slowed both unit MSA and `msa_screen`. Settled threads drew and discarded extra random words while sibling lanes stayed open. Commit `15ea232` reverted `d981ddf` and kept per-thread exit loops.
 
 Unit MSA ran at 4,577 nodes, degree 20, 64 reads, 4,096 sweeps, 1 sweep per rung, 80 concurrent models, and 5 measured repeats after 1 warmup on pipeline `msa`:
 
 | Variant | GPU ms/sweep | Delta vs baseline | GPU ms | Wall ms | Lowest energy |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Baseline (kept via `15ea232`) | 0.333297 | 0.00% | 1,365.183 | 1,375.188 | –10,410 |
-| 1-bit `simd_any` (temporary variant) | 0.342311 | +2.70% | 1,402.105 | 1,413.183 | –10,418 |
-| 2-bit `simd_any` (`d981ddf`) | 0.356412 | +6.94% | 1,459.862 | 1,476.038 | –10,414 |
+| 1-bit `simd_any` (`d981ddf`) | 0.342311 | +2.70% | 1,402.105 | 1,413.183 | –10,418 |
+| 2-bit `simd_any` (temporary variant) | 0.356412 | +6.94% | 1,459.862 | 1,476.038 | –10,414 |
 
 `msa_screen` ran `screen::tests::screen_bench` with 160 words for 5 seconds:
 
