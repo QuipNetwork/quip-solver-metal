@@ -255,28 +255,13 @@ inline uint le_constant(thread const uint* planes, int limit) {
 // probability exactly cut / 2^32.
 #define MSA_BERNOULLI_BITS 32
 
-// One bit of the comparison of each open lane's uniform with `cut`. Bit `b`
-// of `cut` and one random word `r`: a lane whose bit is below the cutoff's
-// bit succeeds, one above it fails, and an equal lane stays open. `open == 0`
-// leaves both words unchanged, so a settled thread can draw and discard.
-inline void compare_bit(uint cut, int b, uint r, thread uint &below, thread uint &open) {
-    if ((cut >> uint(b)) & 1u) {
-        below |= open & ~r;
-        open &= r;
-    } else {
-        open &= ~r;
-    }
-}
-
 // Lanes of `care` whose own uniform falls below p. Each lane compares a
 // 32-bit uniform of its own with cut = floor(p 2^32) bit by bit from the top,
-// one fresh random plane per bit (bit r of the plane is lane r's bit). Each
-// plane settles about half of the open lanes. The walk stops when no thread
-// in the SIMD group has an open lane, or no set bit of the cutoff is left,
-// since an open lane then fails. A thread whose lanes are already settled
-// still draws, and discards, while a sibling is open, so the group stays in
-// lockstep and each lane decides on its own draws. p >= 1 and p <= 0 decide
-// without a draw.
+// one fresh random plane per bit (bit r of the plane is lane r's bit): a lane
+// whose bit is below the cutoff's bit succeeds, one above it fails, and an
+// equal lane stays open. Each plane settles about half of the open lanes.
+// The walk stops when no lane is open or no set bit of the cutoff is left,
+// since an open lane then fails. p >= 1 and p <= 0 decide without a draw.
 inline uint bernoulli_lanes(float p, uint care, thread RngState& rng) {
     if (p >= 1.0f) {
         return care;
@@ -289,13 +274,14 @@ inline uint bernoulli_lanes(float p, uint care, thread RngState& rng) {
     int last = int(ctz(cut));
     uint below = 0u;
     uint open = care;
-    // One bit per iteration. `b >= last` stays outside simd_any so a uniform
-    // cutoff (every unit and screen rung) does not take an inner branch.
-    // A thread with a larger `last` leaves first. The vote then runs on the
-    // threads that still have bits to test.
-    for (int b = MSA_BERNOULLI_BITS - 1; b >= last && simd_any(open != 0u); --b) {
+    for (int b = MSA_BERNOULLI_BITS - 1; b >= last && open != 0u; --b) {
         uint r = xoshiro128starstar(rng);
-        compare_bit(cut, b, r, below, open);
+        if ((cut >> uint(b)) & 1u) {
+            below |= open & ~r;
+            open &= r;
+        } else {
+            open &= ~r;
+        }
     }
     return below;
 }
@@ -310,18 +296,13 @@ inline uint bernoulli_lanes(float p, uint care, thread RngState& rng) {
 // probability exp(-2 beta c), that is after a run of Bernoulli successes:
 // q1 = exp(-2 beta) for the first step of an odd d, q2 = exp(-4 beta) for
 // the first step of an even d and for every later step, since the costs of
-// one spin step by two. The walk stops when no lane of the SIMD group is
-// left. A settled thread stays in the loop and draws words it discards.
+// one spin step by two. The walk stops when no lane is left.
 inline uint metropolis_lanes(thread const uint* planes, int d, float q1, float q2,
                              thread RngState& rng) {
     int flat = d >> 1;  // the largest L of cost c <= 0
     uint accept = le_constant(planes, flat);
-    uint alive = ~accept;
-    if (!simd_any(alive != 0u)) {
-        return accept;
-    }
-    alive = bernoulli_lanes((d & 1) ? q1 : q2, alive, rng);
-    for (int j = 1; simd_any(alive != 0u); ++j) {
+    uint alive = bernoulli_lanes((d & 1) ? q1 : q2, ~accept, rng);
+    for (int j = 1; alive != 0u; ++j) {
         // le_constant admits every lane once flat + j reaches d.
         uint upto = le_constant(planes, flat + j);
         accept |= upto & alive;
