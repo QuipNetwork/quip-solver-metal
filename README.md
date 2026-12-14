@@ -191,14 +191,19 @@ chip across every sweep in a command-buffer chunk. Larger models fall back to
 `--max-nodes` to lower the memory-derived node limit.
 
 The solver ignores `beta_range`, `sweeps_per_beta`, and `schedule` because this
-dynamics has no inverse temperature. Set `QUIP_TORUS_WIDTH` to a 32-thread SIMD
-step that divides the threadgroup limit to override the automatic
-threads-per-trial width. On the threadgroup path, the sampler clamps the
-effective width between `128.min(smem_cap)` and the pipeline's
-`max_total_threads_per_threadgroup` (`128` through `512` on typical Apple Silicon
-hardware, so smaller valid `QUIP_TORUS_WIDTH` overrides clamp upward to `128`).
-On the global path, valid widths from `1` through the device pipeline ceiling
-(powers of two below `32`, or 32-thread steps) run unclamped, packing trials
+dynamics has no inverse temperature. Set `QUIP_TORUS_WIDTH` to a positive
+integer divisible by `32` that also divides the path cap to override the
+automatic threads-per-trial width. The path cap is `min(512, aligned_cap)` on
+the threadgroup path or `aligned_cap` on the global path. Here `aligned_cap` is
+the pipeline's `max_total_threads_per_threadgroup` rounded down to a `32`-thread
+boundary. Out-of-range, non-numeric, or non-dividing values fall back to
+automatic sizing.
+
+On the threadgroup path (`n <= 8,128`), the sampler clamps the effective width
+upward to `128.min(smem_cap)` and caps it at `min(512, aligned_cap)`. Valid
+overrides of `32` or `64` become `128`, giving effective widths `128..=512` on
+typical Apple Silicon hardware. On the global path (`n > 8,128`), valid
+`QUIP_TORUS_WIDTH` values up to `aligned_cap` run unclamped, packing trials
 into each threadgroup. Run
 `quip-metal-bench run --kernel torus --out bench-results` to time Torus
 alongside the other kernels.
