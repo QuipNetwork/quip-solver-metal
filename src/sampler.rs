@@ -254,17 +254,17 @@ const FLOAT_MSA_COST_FACTOR: f64 = 5.3;
 /// `weighted_msa_high_degree_chunks_stay_under_the_ceiling`.
 const WEIGHTED_MSA_DENSE_COST_FACTOR: f64 = 6.8;
 
-/// Matrix columns one threadgroup of the dense-matrix multi-spin kernel
-/// walks per second: a word update of an `n`-node model walks `n` columns.
-/// The slowest single chunk measured on a quiet GPU in
-/// `docs/perf/2026-11-12-msa-dense.md` (M4 Max, 1 to 8 threadgroups) ran at
-/// 68.2 million columns per second, one sweep of an Int32 model of 6,016
-/// nodes. This value keeps a margin under it for contention from other GPU
-/// work, which slowed a 5,099-node sweep to 408 and 467 ms. The planner and
-/// the one-sweep admission limit both use it. Each threadgroup is one SIMD
-/// group whose column walk is bound by latency, so the rate scales with the
-/// threadgroups and not with the GPU cores, unlike
-/// [`MSA_OCCUPANCY_CURVE`].
+/// Matrix columns one cooperative 256-thread threadgroup of the dense-matrix
+/// multi-spin kernel walks per second per replica pass: a spin update of an
+/// `n`-node model walks `n` columns across `passes = ceil(replicas / 256)`
+/// passes (1 to 4 for 32 to 1,024 reads). The slowest single chunk measured on
+/// a quiet GPU in `docs/perf/2026-11-12-msa-dense.md` (M4 Max, 1 to 8
+/// threadgroups) ran at 68.2 million columns per second, one sweep of an Int32
+/// model of 6,016 nodes. This value keeps a margin under it for contention from
+/// other GPU work, which slowed a 5,099-node sweep to 408 and 467 ms. The
+/// planner and the one-sweep admission limit both use it. Each problem runs as
+/// one 256-thread cooperative threadgroup, so [`msa_matrix_rate`] scales with
+/// problem count up to [`host_gpu_cores`].
 const MSA_MATRIX_COLUMNS_PER_SEC: f64 = 6.0e7;
 /// Margin on [`MSA_MATRIX_COLUMNS_PER_SEC`], so a chunk planned at the
 /// 500 ms ceiling runs about 200 ms on the slowest measured shape.
@@ -517,8 +517,11 @@ fn mean_degree(graph: &IsingGraph) -> f64 {
 /// milliseconds. [`check_one_sweep`] compares one part of that sweep with
 /// [`ONE_PART_MAX_MS`].
 ///
-/// A dense-matrix batch walks `n * n` columns per sweep at the kernel's
-/// column rate, whatever its read count; the dense path runs one problem.
+/// A dense-matrix batch runs one problem at the kernel's column rate: dense
+/// SA and Gibbs walk `n * n` columns per sweep at every read count, while
+/// cooperative 256-thread dense MSA scales by
+/// `passes = ceil(simd_rounded_reads(reads) / 256)` (1 to 4 passes for 32 to
+/// 1,024 reads).
 /// A CSR batch costs one problem of [`MAX_READS`] reads at the worst
 /// measured time per spin update of its build and mean degree, times
 /// [`SPARSE_SWEEP_MARGIN`]. A batch whose reads pass
@@ -1391,14 +1394,65 @@ pub struct Tuning {
     /// instead of the integer lane. Applies only when [`Self::msa_weighted_lane`]
     /// is `None`. That path stores real coefficients.
     pub msa_float_lane: bool,
-    /// Forces the sparse weighted acceptance lane. `Some` promotes a unit
-    /// model to wide integer coefficients and selects that lane. `None`
-    /// selects the lane from the colouring and the read count.
+    /// Forces the weighted acceptance lane on both CSR and dense-matrix
+    /// storage. `Some` promotes a unit model to wide integer coefficients and
+    /// selects that lane. `None` selects the lane from the largest local field
+    /// in coefficient steps.
     pub msa_weighted_lane: Option<MsaLane>,
-    /// Gives the sparse weighted I32 lane no rung threshold table, so every
-    /// lane takes the exact `-ln(u)` comparison and tests can compare the
-    /// two on the same draws.
+    /// Gives the weighted I32 lane (on both CSR and dense-matrix storage) no
+    /// rung threshold table, so every lane takes the exact `-ln(u)` comparison
+    /// and tests can compare the two on the same draws.
     pub msa_exact_neglog: bool,
+}
+
+/// Threadgroup `kt` table entry count for a dense weighted `I32` dispatch
+/// with `field_max` and `tg_limit` bytes of threadgroup memory.
+fn dense_i32_kt_entries(field_max: i32, tg_limit: usize) -> usize {
+    let base_bytes = 2 * MSA_MATRIX_THREADS * 4;
+    let spare = tg_limit.saturating_sub(base_bytes) / 16 * 8;
+    (usize::try_from(field_max).unwrap_or(0) + 2)
+        .min(MSA_KT_LEN)
+        .min(spare)
+}
+
+/// Host mirror of `kernels/msa_dense.metal`'s per-rung `kt` eligibility check
+/// for dense weighted `I32` builds: returns `(kt_len, kt_last)` for `graph`
+/// at `beta` under `device`'s threadgroup memory limit.
+///
+/// `kt_last > 0` means the kernel populates `kt[0..=kt_last]` with
+/// `kt[kt_last] == 0` as the sentinel cutoff; `kt_last == 0` means the rung
+/// falls back to exact `-ln(u)` (`wide_accept`).
+#[must_use]
+pub fn dense_i32_kt_plan(
+    device: &crate::metal_device::MetalDevice,
+    graph: &IsingGraph,
+    beta: f32,
+) -> (usize, u32) {
+    let tg_limit = device.device.max_threadgroup_memory_length() as usize;
+    let wide_unit = crate::representation::batch_wide_unit(&[graph]).unwrap_or(1_000);
+    let field_max = crate::representation::max_field_milli(graph)
+        .and_then(|milli| i32::try_from(milli / i64::from(wide_unit)).ok())
+        .unwrap_or(0);
+    let kt_len = dense_i32_kt_entries(field_max, tg_limit);
+    let table = crate::wide_tables::wide_accept_buffer(
+        &[beta],
+        wide_unit,
+        crate::wide_tables::AcceptRule::Metropolis,
+    );
+    let neglog_len = crate::wide_tables::NEGLOG_LEN;
+    let beta_fixed = table[neglog_len];
+    let cut = i32::try_from(table[neglog_len + 1]).unwrap_or(i32::MAX);
+    let kt_min_beta = (table[neglog_len - 1] + 1) / 2;
+    let g_lim = field_max.min(cut >> 1).max(0);
+    let kt_last = if kt_len > 0
+        && usize::try_from(g_lim).unwrap_or(usize::MAX) + 2 <= kt_len
+        && beta_fixed >= kt_min_beta
+    {
+        u32::try_from(g_lim + 1).unwrap_or(0)
+    } else {
+        0
+    };
+    (kt_len, kt_last)
 }
 
 /// Compact chunk schedule: O(1) host memory for rung and sweep-window plans
@@ -3125,8 +3179,9 @@ struct ValidBatch<'a> {
     /// A binary MSA batch whose CSR degree passes [`MSA_SPARSE_MAX_DEG`].
     /// It takes `msa_unit_wide`, or the spill build when the model is past `K`.
     unit_wide: bool,
-    /// The acceptance arithmetic of a sparse weighted multi-spin batch,
-    /// which the admission priced. [`MsaLane::I32`] on every other batch.
+    /// The acceptance arithmetic of a weighted multi-spin batch (CSR or
+    /// dense-matrix), which admission priced. [`MsaLane::I32`] on every other
+    /// batch.
     weighted_lane: MsaLane,
     /// Executed schedule dimensions derived once from `params`.
     schedule: ScheduleDims,
@@ -3380,8 +3435,8 @@ fn validate_batch_inner<'a>(
 /// batches on the GPU. `dense_candidate` says whether the model may take
 /// dense-matrix storage under [`DenseMode::Auto`]; it runs only when the
 /// capacity model picks that tier. `msa_lane` prices a weighted multi-spin
-/// batch on CSR storage; a stated shape takes [`MsaLane::I32`], the
-/// conservative price. Returns the tier.
+/// batch on both CSR and dense-matrix storage; a stated shape takes
+/// [`MsaLane::I32`], the conservative price. Returns the tier.
 ///
 /// [`validate_batch_within`] applies it to a batch, and the advertised limits
 /// ([`session_admits_shape`]) to the shapes they state, so both apply one
@@ -3422,7 +3477,7 @@ fn admit_shape(
             dense_candidate,
         ),
         DenseMode::Forced => {
-            crate::capacity::footprint_in(kernel, shape, limits, &[Storage::Dense])
+            crate::capacity::lane_footprint_in(kernel, shape, msa_lane, limits, &[Storage::Dense])
         }
     }
     .map_err(too_large)?;
@@ -4682,10 +4737,7 @@ fn encode_batch_storage_with_beta(
             2 * MSA_MATRIX_THREADS * 4
         };
         let entries = if dense_i32 && !tuning.msa_exact_neglog {
-            let spare = tg_limit.saturating_sub(base_bytes) / 16 * 8;
-            (usize::try_from(field_max).unwrap_or(0) + 2)
-                .min(MSA_KT_LEN)
-                .min(spare)
+            dense_i32_kt_entries(field_max, tg_limit)
         } else {
             0
         };
@@ -7916,6 +7968,187 @@ mod tests {
                     "{kernel:?} {n}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn forced_dense_admission_charges_f32_without_accept_table() {
+        // Wide graph (J = 3.0, h0 = 0.001 => gcd = 1, Int32) with 128 reads
+        // and 64 rungs so I32's acceptance buffer (524,288 B + 64 * 16 B)
+        // dominates the difference between F32 and I32 dense footprints.
+        let n = 64_usize;
+        let mut h = vec![0.0; n];
+        h[0] = 0.001;
+        let edges: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
+        let graph = IsingGraph::new(h, vec![3.0; edges.len()], edges);
+        let params = SampleParams {
+            num_reads: 128,
+            num_sweeps: 64,
+            sweeps_per_beta: 1,
+            seed: 7,
+            ..SampleParams::default()
+        };
+        let big = DeviceLimits {
+            memory_bytes: 1 << 34,
+            max_buffer_bytes: 1 << 32,
+        };
+        let f32_valid = validate_batch_inner(
+            &[&graph],
+            &params,
+            Kernel::Msa,
+            &big,
+            I8Storage::batch_path(Kernel::Msa, n),
+            None,
+            DenseMode::Forced,
+            1,
+            false,
+            Some(MsaLane::F32),
+        )
+        .expect("F32 forced dense should fit big limits");
+        let i32_valid = validate_batch_inner(
+            &[&graph],
+            &params,
+            Kernel::Msa,
+            &big,
+            I8Storage::batch_path(Kernel::Msa, n),
+            None,
+            DenseMode::Forced,
+            1,
+            false,
+            Some(MsaLane::I32),
+        )
+        .expect("I32 forced dense should fit big limits");
+        let in_flight = crate::capacity::instances(Kernel::Msa, params.num_reads);
+        let batches = crate::capacity::batches_in_flight(Kernel::Msa);
+        let f32_bytes = f32_valid.footprint.total(in_flight, batches);
+        let i32_bytes = i32_valid.footprint.total(in_flight, batches);
+        assert!(
+            i32_bytes >= f32_bytes + 524_288 * batches + in_flight * 64 * 16,
+            "I32 ({i32_bytes} B) should exceed F32 ({f32_bytes} B) by accept table + rungs"
+        );
+        // Set usable_bytes() = 4/5 * memory_bytes strictly between f32_bytes
+        // and i32_bytes.
+        let tight = DeviceLimits {
+            memory_bytes: (f32_bytes + 4_096).div_ceil(4) * 5,
+            max_buffer_bytes: i32_bytes,
+        };
+        assert!(tight.usable_bytes() >= f32_bytes);
+        assert!(tight.usable_bytes() < i32_bytes);
+
+        let admitted = validate_batch_inner(
+            &[&graph],
+            &params,
+            Kernel::Msa,
+            &tight,
+            I8Storage::batch_path(Kernel::Msa, n),
+            None,
+            DenseMode::Forced,
+            1,
+            false,
+            Some(MsaLane::F32),
+        )
+        .expect("forced dense F32 must be admitted when usable_bytes >= f32_bytes");
+        assert_eq!(admitted.storage, Storage::Dense);
+        assert_eq!(admitted.weighted_lane, MsaLane::F32);
+
+        let rejected = validate_batch_inner(
+            &[&graph],
+            &params,
+            Kernel::Msa,
+            &tight,
+            I8Storage::batch_path(Kernel::Msa, n),
+            None,
+            DenseMode::Forced,
+            1,
+            false,
+            Some(MsaLane::I32),
+        );
+        assert!(
+            matches!(rejected, Err(SampleError::TooLarge(_))),
+            "forced dense I32 must be rejected under F32-only budget, got {rejected:?}"
+        );
+    }
+
+    #[test]
+    fn dense_msa_production_plan_scales_passes_at_320_768_1024_reads() {
+        let groups = 1_usize;
+        let rate = msa_matrix_rate(groups, 1);
+        let budget = dispatch_budget(Kernel::Msa, groups, 1, Some(rate));
+        for (reads, expected_passes) in [(320_usize, 2_usize), (768, 3), (1_024, 4)] {
+            let words = simd_rounded_reads(reads) / MSA_LANES;
+            let passes = words.div_ceil(MSA_MATRIX_THREADS / MSA_LANES).max(1);
+            assert_eq!(passes, expected_passes, "reads={reads}");
+
+            // Moderate dense model (N = 1,000): whole sweeps fit the budget
+            // and span multiple chunks across a 64-sweep schedule.
+            let n_mod = 1_000_usize;
+            let dims_mod = BatchDims {
+                n: n_mod,
+                num_betas: 16,
+                sweeps_per: 4,
+                num_threads: groups,
+                num_problems: 1,
+                num_reads: reads,
+                packed_size: 0,
+            };
+            let cost_mod = n_mod as f64 * passes as f64;
+            let parts_mod = node_block_sizes(n_mod, n_mod);
+            let plan_mod = chunk_plan(
+                Kernel::Msa,
+                &dims_mod,
+                groups,
+                1,
+                cost_mod,
+                true,
+                Some(rate),
+                &parts_mod,
+            );
+            assert!(
+                plan_mod.len() > 1,
+                "reads={reads} N={n_mod}: expected multi-chunk plan, got {}",
+                plan_mod.len()
+            );
+            assert!(
+                plan_mod
+                    .iter()
+                    .all(|c| c.part_start == 0 && c.part_count == n_mod as i32),
+                "reads={reads} N={n_mod}: expected whole-sweep chunks"
+            );
+
+            // Large dense model (N = 3,000): one sweep exceeds the chunk
+            // budget at passes >= 2, so each sweep splits into colour-class
+            // parts within budget.
+            let n_big = 3_000_usize;
+            let dims_big = BatchDims {
+                n: n_big,
+                num_betas: 2,
+                sweeps_per: 2,
+                num_threads: groups,
+                num_problems: 1,
+                num_reads: reads,
+                packed_size: 0,
+            };
+            let cost_big = n_big as f64 * passes as f64;
+            let parts_big = node_block_sizes(n_big, n_big);
+            let plan_big = chunk_plan(
+                Kernel::Msa,
+                &dims_big,
+                groups,
+                1,
+                cost_big,
+                true,
+                Some(rate),
+                &parts_big,
+            );
+            let total_sweeps = usize::try_from(dims_big.num_betas).unwrap() * dims_big.sweeps_per;
+            assert!(
+                plan_big.len() >= 2 * total_sweeps,
+                "reads={reads} N={n_big}: expected split sweeps (>= {} chunks), got {}",
+                2 * total_sweeps,
+                plan_big.len()
+            );
+            let per_sweep = (groups * n_big) as f64 * cost_big;
+            assert_part_chunks(&plan_big, &dims_big, &parts_big, budget, per_sweep);
         }
     }
 

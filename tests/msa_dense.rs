@@ -23,7 +23,7 @@ use quip_solver_core::SampleParams;
 use quip_solver_metal::capacity::{MsaLane, Storage};
 use quip_solver_metal::metal_device::MetalDevice;
 use quip_solver_metal::sampler::{
-    sample_ising_tuned, Chunk, Kernel, ReplicaSplit, TunedRun, Tuning,
+    dense_i32_kt_plan, sample_ising_tuned, Chunk, Kernel, ReplicaSplit, TunedRun, Tuning,
 };
 use quip_solver_metal::{IsingGraph, SamplerResult};
 
@@ -119,24 +119,44 @@ fn max_accept_patterns_per_initial_state(seed: u64, reads: &[SamplerResult]) -> 
 fn dense_int_lanes_draw_independently() {
     let dev = MetalDevice::open(0).unwrap();
     // 2-node antiferromagnet with J = 3000 milli plus a 1 milli field so
-    // gcd = 1 and 3000 > 127, routing to `msa_matrix_int` rather than `i8`.
-    let graph = IsingGraph::new(vec![0.001, 0.0], vec![3.0], vec![(0, 1)]);
+    // gcd = 1 and 3000 > 127, routing to `msa_matrix_int` / `msa_matrix_int_f32`.
+    let wide_graph = IsingGraph::new(vec![0.001, 0.0], vec![3.0], vec![(0, 1)]);
+    // 2-node antiferromagnet with J = 2000 milli so scale = 1000 fits `int8_t`,
+    // routing to `msa_matrix_i8` / `msa_matrix_i8_f32`.
+    let i8_graph = IsingGraph::new(vec![0.0, 0.0], vec![2.0], vec![(0, 1)]);
     let seed = 42;
-    let p = SampleParams {
-        num_reads: 32,
-        num_sweeps: 1,
-        sweeps_per_beta: 1,
-        beta_range: Some((0.1, 0.1)),
-        seed,
-        ..SampleParams::default()
-    };
-    let out = run(&dev, &graph, &p, dense(Tuning::default()));
-    assert_eq!(out.storage, Storage::Dense);
-    let patterns = max_accept_patterns_per_initial_state(seed, &out.reads);
-    assert!(
-        patterns >= 2,
-        "msa_matrix_int lanes shared one acceptance draw (distinct patterns = {patterns})"
-    );
+    let cases = [
+        ("msa_matrix_int", &wide_graph, MsaLane::I32, 0.1_f64),
+        ("msa_matrix_int_f32", &wide_graph, MsaLane::F32, 0.1_f64),
+        ("msa_matrix_i8", &i8_graph, MsaLane::I32, 0.2_f64),
+        ("msa_matrix_i8_f32", &i8_graph, MsaLane::F32, 0.2_f64),
+    ];
+    for (expected_pipeline, graph, lane, beta) in cases {
+        let p = SampleParams {
+            num_reads: 32,
+            num_sweeps: 1,
+            sweeps_per_beta: 1,
+            beta_range: Some((beta, beta)),
+            seed,
+            ..SampleParams::default()
+        };
+        let out = run(
+            &dev,
+            graph,
+            &p,
+            dense(Tuning {
+                msa_weighted_lane: Some(lane),
+                ..Tuning::default()
+            }),
+        );
+        assert_eq!(out.storage, Storage::Dense, "{expected_pipeline}");
+        assert_eq!(out.pipeline, expected_pipeline);
+        let patterns = max_accept_patterns_per_initial_state(seed, &out.reads);
+        assert!(
+            patterns >= 2,
+            "{expected_pipeline} lanes shared one acceptance draw (distinct patterns = {patterns})"
+        );
+    }
 }
 
 /// Every unit lane draws its own acceptance, on the matrix and on CSR. A
@@ -1763,18 +1783,254 @@ fn dense_unit_1024_reads_k65_matches_boltzmann() {
     );
 }
 
+/// Fixed-beta, same-initial-state independence, and parted-sweep bit-identity
+/// coverage for `dense_binary_striped_step` on both staged `tg_spins`
+/// (`N = 1,024`, 32 node words -> 16,384 B) and device-backed `by_replica`
+/// (`N = 1,025`, 33 node words -> 16,896 B > 16,384 B) at `reads = 128`.
+#[test]
+fn dense_binary_striped_staged_and_device_match_boltzmann() {
+    let dev = MetalDevice::open(0).unwrap();
+    const BETA: f64 = 0.5;
+    const P_GROUND: f64 = 0.399_414_117_5;
+    const SEEDS: u64 = 8;
+    const READS: usize = 128;
+    let base_ring = boltzmann_ring();
+    for (label, n) in [("staged-1024", 1_024_usize), ("device-1025", 1_025_usize)] {
+        let mut h = base_ring.h.to_vec();
+        h.resize(n, 0.0);
+        let graph = IsingGraph::new(h, base_ring.j.to_vec(), base_ring.edges.to_vec());
+
+        // 1. Fixed-beta 4-spin ring marginal across 8 seeds.
+        let mut total_ground = 0_usize;
+        for seed in 0..SEEDS {
+            let p = SampleParams {
+                num_reads: READS,
+                num_sweeps: 128,
+                sweeps_per_beta: 4,
+                beta_range: Some((BETA, BETA)),
+                seed,
+                ..SampleParams::default()
+            };
+            let out = run(&dev, &graph, &p, dense(Tuning::default()));
+            assert_eq!(out.storage, Storage::Dense, "{label} seed={seed}");
+            assert_eq!(out.pipeline, "msa_matrix_bits_unit", "{label} seed={seed}");
+            assert_eq!(out.reads.len(), READS, "{label} seed={seed}");
+            let ground = out
+                .reads
+                .iter()
+                .filter(|read| {
+                    let host = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
+                    assert_eq!(read.energy_milli, host, "{label} seed={seed}");
+                    host == -5_000
+                })
+                .count();
+            total_ground += ground;
+        }
+        let total_samples = SEEDS as usize * READS;
+        let mean = total_samples as f64 * P_GROUND;
+        let sd = (total_samples as f64 * P_GROUND * (1.0 - P_GROUND)).sqrt();
+        assert!(
+            (total_ground as f64 - mean).abs() <= 4.0 * sd,
+            "{label}: pooled ground {total_ground}/{total_samples} outside 4 SD of {mean:.1} (sd {sd:.1})"
+        );
+
+        // 2. Same-initial-state distinct acceptance patterns on ring nodes (0, 1).
+        let indep_seed = 42_u64;
+        let p_indep = SampleParams {
+            num_reads: READS,
+            num_sweeps: 1,
+            sweeps_per_beta: 1,
+            beta_range: Some((BETA, BETA)),
+            seed: indep_seed,
+            ..SampleParams::default()
+        };
+        let indep = run(&dev, &graph, &p_indep, dense(Tuning::default()));
+        assert_eq!(indep.storage, Storage::Dense, "{label} indep");
+        assert_eq!(indep.pipeline, "msa_matrix_bits_unit", "{label} indep");
+        let patterns = max_accept_patterns_per_initial_state(indep_seed, &indep.reads[..32]);
+        assert!(
+            patterns >= 2,
+            "{label}: dense_binary_striped_step shared draws on ring nodes (distinct patterns = {patterns})"
+        );
+
+        // 3. Parted-sweep bit-identity at reads = 128.
+        let p_parted = SampleParams {
+            num_reads: READS,
+            num_sweeps: 4,
+            sweeps_per_beta: 2,
+            beta_range: Some((BETA, BETA)),
+            seed: 7,
+            ..SampleParams::default()
+        };
+        let whole = run(
+            &dev,
+            &graph,
+            &p_parted,
+            dense(Tuning {
+                planning_rate: Some(1.0e18),
+                ..Tuning::default()
+            }),
+        );
+        let parted = run(
+            &dev,
+            &graph,
+            &p_parted,
+            dense(Tuning {
+                planning_rate: Some(1.0),
+                ..Tuning::default()
+            }),
+        );
+        assert_eq!(whole.storage, Storage::Dense, "{label} whole");
+        assert_eq!(parted.storage, Storage::Dense, "{label} parted");
+        assert_eq!(whole.pipeline, "msa_matrix_bits_unit", "{label} whole");
+        assert_eq!(parted.pipeline, "msa_matrix_bits_unit", "{label} parted");
+        assert!(
+            parted.plan.len() > whole.plan.len(),
+            "{label}: expected parted plan ({}) > whole plan ({})",
+            parted.plan.len(),
+            whole.plan.len()
+        );
+        assert_eq!(
+            spins(&parted.reads),
+            spins(&whole.reads),
+            "{label}: parted dense_binary_striped_step diverged from whole sweeps"
+        );
+    }
+}
+
 /// Dense I32 weighted MSA's per-rung `kt` threshold table produces bit-identical
-/// spins to the exact `-ln(u)` comparison (`msa_exact_neglog: true`).
+/// spins to the exact `-ln(u)` comparison (`msa_exact_neglog: true`) across:
+/// 1. eligible `kt` rungs (including right above `kt_min_beta`),
+/// 2. sentinel cutoff rungs (`0 < g_lim < field_max`, hitting `kt[g_lim + 1] == 0`),
+/// 3. low-beta and oversized-table fallback rungs (`kt_last == 0`).
 #[test]
 fn dense_i32_kt_table_matches_exact_neglog() {
     let dev = MetalDevice::open(0).unwrap();
-    for (label, precision) in [("i8", Precision::Int8), ("int32", Precision::Int32)] {
-        let (graph, _) = planted_complete(64, precision);
+
+    // 16-node complete graph with i8 couplings (+-2, scale = 1000, field_max = 30).
+    let n = 16_usize;
+    let mut edges = Vec::with_capacity(n * (n - 1) / 2);
+    let mut j_i8 = Vec::with_capacity(n * (n - 1) / 2);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            edges.push((i, j));
+            j_i8.push(if (i + j) % 2 == 0 { 2.0 } else { -2.0 });
+        }
+    }
+    let i8_graph = IsingGraph::new(vec![0.0; n], j_i8, edges.clone());
+
+    // 16-node complete graph with int32 couplings (scale = 1, field_max = 3001).
+    let mut h_i32 = vec![0.0; n];
+    h_i32[0] = 0.001;
+    let j_i32: Vec<f64> = (0..edges.len())
+        .map(|k| if k % 2 == 0 { 0.2 } else { -0.2 })
+        .collect();
+    let i32_graph = IsingGraph::new(h_i32, j_i32, edges.clone());
+
+    // 16-node complete graph with oversized field_max (> MSA_KT_LEN - 2 = 4350):
+    // scale = 1, |J| = 1.0 -> field_max = 15 * 1000 + 1 = 15,001.
+    let mut h_big = vec![0.0; n];
+    h_big[0] = 0.001;
+    let j_big: Vec<f64> = (0..edges.len())
+        .map(|k| if k % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    let oversized_i32 = IsingGraph::new(h_big, j_big, edges);
+
+    // (label, graph, expected_pipeline, beta, expect_kt_active, expect_sentinel)
+    let cases = [
+        // Eligible kt rung right above kt_min_beta (~3.8e-6 for scale=1000) and moderate beta.
+        (
+            "i8-near-kt-min-beta",
+            &i8_graph,
+            "msa_matrix_i8",
+            1.0e-5_f64,
+            true,
+            false,
+        ),
+        (
+            "i8-eligible",
+            &i8_graph,
+            "msa_matrix_i8",
+            0.05_f64,
+            true,
+            false,
+        ),
+        (
+            "i32-eligible",
+            &i32_graph,
+            "msa_matrix_int",
+            0.05_f64,
+            true,
+            false,
+        ),
+        // Sentinel cutoff: g_lim < field_max so large local fields hit kt[kt_last] == 0.
+        (
+            "i8-sentinel",
+            &i8_graph,
+            "msa_matrix_i8",
+            0.8_f64,
+            true,
+            true,
+        ),
+        (
+            "i32-sentinel",
+            &i32_graph,
+            "msa_matrix_int",
+            2.5_f64,
+            true,
+            true,
+        ),
+        // Fallbacks: beta < kt_min_beta (low-beta) and g_lim + 2 > kt_len (oversized).
+        (
+            "i8-low-beta-fallback",
+            &i8_graph,
+            "msa_matrix_i8",
+            1.0e-6_f64,
+            false,
+            false,
+        ),
+        (
+            "i32-oversized-fallback",
+            &oversized_i32,
+            "msa_matrix_int",
+            0.05_f64,
+            false,
+            false,
+        ),
+    ];
+
+    for (label, graph, expected_pipeline, beta, expect_kt_active, expect_sentinel) in cases {
+        let (kt_len, kt_last) = dense_i32_kt_plan(&dev, graph, beta as f32);
+        if expect_kt_active {
+            assert!(
+                kt_last > 0,
+                "{label}: expected kt_last > 0 (kt_len={kt_len}, kt_last={kt_last})"
+            );
+            if expect_sentinel {
+                assert!(
+                    (kt_last as usize) < kt_len,
+                    "{label}: expected sentinel cutoff (kt_last={kt_last} < kt_len={kt_len})"
+                );
+            }
+        } else {
+            assert_eq!(
+                kt_last, 0,
+                "{label}: expected fallback kt_last == 0 (kt_len={kt_len}, kt_last={kt_last})"
+            );
+        }
+
         for reads in [64_usize, 128, 320, 1_024] {
-            let p = params(reads, 64, 4, 17);
+            let p = SampleParams {
+                num_reads: reads,
+                num_sweeps: 4,
+                sweeps_per_beta: 4,
+                beta_range: Some((beta, beta)),
+                seed: 17,
+                ..SampleParams::default()
+            };
             let with_kt = run(
                 &dev,
-                &graph,
+                graph,
                 &p,
                 dense(Tuning {
                     msa_weighted_lane: Some(MsaLane::I32),
@@ -1784,7 +2040,7 @@ fn dense_i32_kt_table_matches_exact_neglog() {
             );
             let exact = run(
                 &dev,
-                &graph,
+                graph,
                 &p,
                 dense(Tuning {
                     msa_weighted_lane: Some(MsaLane::I32),
@@ -1793,17 +2049,116 @@ fn dense_i32_kt_table_matches_exact_neglog() {
                 }),
             );
             assert_eq!(with_kt.storage, Storage::Dense, "{label} reads={reads}");
-            assert_eq!(with_kt.pipeline, exact.pipeline, "{label} reads={reads}");
+            assert_eq!(with_kt.pipeline, expected_pipeline, "{label} reads={reads}");
+            assert_eq!(exact.pipeline, expected_pipeline, "{label} reads={reads}");
+            let kt_spins = spins(&with_kt.reads);
+            let exact_spins = spins(&exact.reads);
             assert_eq!(
-                spins(&with_kt.reads),
-                spins(&exact.reads),
+                kt_spins, exact_spins,
                 "{label} reads={reads}: kt table diverged from exact -ln(u)"
+            );
+            // Confirm non-trivial intermediate trajectories (reads did not
+            // collapse to a single state).
+            let distinct: BTreeSet<&Vec<i8>> = kt_spins.iter().collect();
+            assert!(
+                distinct.len() >= 2,
+                "{label} reads={reads}: expected distinct trajectories, got {}",
+                distinct.len()
             );
         }
     }
 }
 
-/// Reads one dispatch runs at most: the batch path's read cap.
+/// Real-GPU watchdog check: `max_chunk_us < 400_000` (400 ms) on large dense
+/// weighted models at 320, 768, and 1,024 reads, including a `K_2000` case
+/// whose sweep splits into colour-class parts.
+#[test]
+fn dense_msa_watchdog_max_chunk_under_400ms_at_large_reads() {
+    let dev = MetalDevice::open(0).unwrap();
+    let cases = [
+        (
+            "k1000-i8-f32",
+            1_000_usize,
+            Precision::Int8,
+            Tuning::default(),
+        ),
+        (
+            "k1000-i32-f32",
+            1_000_usize,
+            Precision::Int32,
+            Tuning::default(),
+        ),
+        (
+            "k1000-i32-lane",
+            1_000_usize,
+            Precision::Int32,
+            Tuning {
+                msa_weighted_lane: Some(MsaLane::I32),
+                ..Tuning::default()
+            },
+        ),
+        (
+            "k1000-float",
+            1_000_usize,
+            Precision::Float32,
+            Tuning::default(),
+        ),
+    ];
+    for (label, nodes, precision, base_tuning) in cases {
+        let (graph, _) = planted_complete(nodes, precision);
+        for reads in [320_usize, 768, 1_024] {
+            let p = params(reads, 16, 4, 13);
+            let out = run(&dev, &graph, &p, dense(base_tuning));
+            assert_eq!(out.storage, Storage::Dense, "{label} reads={reads}");
+            assert_eq!(out.reads.len(), reads, "{label} reads={reads}");
+            assert!(
+                out.max_chunk_us < 400_000,
+                "{label} reads={reads} ({}): max_chunk_us={} >= 400_000 (chunks={})",
+                out.pipeline,
+                out.max_chunk_us,
+                out.plan.len()
+            );
+            writeln!(
+                io::stdout().lock(),
+                "watchdog {label} reads={reads} pipeline={} chunks={} max_chunk_us={}",
+                out.pipeline,
+                out.plan.len(),
+                out.max_chunk_us
+            )
+            .unwrap();
+        }
+    }
+
+    // K_2000 at 1,024 reads splits each sweep into colour-class parts.
+    let (k2000, _) = planted_complete(2_000, Precision::Int32);
+    let p = params(1_024, 2, 1, 13);
+    let out = run(&dev, &k2000, &p, dense(Tuning::default()));
+    assert_eq!(out.storage, Storage::Dense);
+    assert_eq!(out.reads.len(), 1_024);
+    assert!(
+        out.plan.len() > 2,
+        "expected K_2000 at 1,024 reads to split sweeps, got {} chunks",
+        out.plan.len()
+    );
+    assert!(
+        out.max_chunk_us < 400_000,
+        "k2000-i32-f32 reads=1024 ({}): max_chunk_us={} >= 400_000 (chunks={})",
+        out.pipeline,
+        out.max_chunk_us,
+        out.plan.len()
+    );
+    writeln!(
+        io::stdout().lock(),
+        "watchdog k2000-i32-f32 reads=1024 pipeline={} chunks={} max_chunk_us={}",
+        out.pipeline,
+        out.plan.len(),
+        out.max_chunk_us
+    )
+    .unwrap();
+}
+
+/// Historical 256-read count used by the dense rate measurement and
+/// whole-sweep regression below (dense MSA's read cap is 1,024).
 const MAX_READS: usize = 256;
 
 /// GPU time of the dense kernel on complete models, for the planning rate in

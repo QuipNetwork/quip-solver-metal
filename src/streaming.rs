@@ -306,9 +306,9 @@ fn drain_if_closed<B: Pending>(
 ///
 /// # Examples
 ///
-/// A multi-spin job gets up to 1,024 reads on CSR storage and 256 on
-/// dense-matrix storage. The capacity model refuses a job whose storage
-/// serves fewer reads than it asks for, or whose footprint does not fit.
+/// A multi-spin job gets up to 1,024 reads on both CSR and dense-matrix
+/// storage. The capacity model refuses a job whose storage serves fewer reads
+/// than it asks for, or whose footprint does not fit.
 ///
 /// ```
 /// use quip_solver_metal::{streaming, Kernel};
