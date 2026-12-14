@@ -3598,14 +3598,14 @@ fn admit_shape(
         return Ok(footprint);
     }
     if let Err(err) = check_one_sweep(&sweep) {
-        // Under automatic routing, if sparse exceeds the per-chunk sweep
-        // estimate, retry an eligible dense candidate before rejecting.
-        let dense_node_ok = shape.nodes >= 2
-            && (kernel != Kernel::Msa || shape.nodes <= crate::capacity::MSA_DENSE_MAX_NODES);
-        if dense == DenseMode::Auto
-            && dense_node_ok
+        // Under automatic MSA routing, if sparse exceeds the per-chunk sweep
+        // estimate, verify dense node, memory, and index eligibility before
+        // calling `dense_candidate` (which allocates a quadratic pair bitset).
+        if kernel == Kernel::Msa
+            && dense == DenseMode::Auto
+            && shape.nodes >= 2
+            && shape.nodes <= crate::capacity::MSA_DENSE_MAX_NODES
             && crate::capacity::runnable_storages(kernel).contains(&Storage::Dense)
-            && dense_candidate.take().is_some_and(|f| f())
         {
             if let Ok(dense_fp) = crate::capacity::lane_footprint_in(
                 kernel,
@@ -3614,7 +3614,9 @@ fn admit_shape(
                 limits,
                 &[Storage::Dense],
             ) {
-                if crate::capacity::check_indices(kernel, Storage::Dense, shape, problems).is_ok() {
+                if crate::capacity::check_indices(kernel, Storage::Dense, shape, problems).is_ok()
+                    && dense_candidate.take().is_some_and(|f| f())
+                {
                     let dense_sweep = SweepShape {
                         storage: Storage::Dense,
                         ..sweep
@@ -8269,8 +8271,14 @@ mod tests {
             memory_bytes: 32 << 30,
             max_buffer_bytes: 16 << 30,
         };
-        for (label, j_val) in [("int32", 300.0), ("float32", 0.37)] {
-            let graph = IsingGraph::new(h.clone(), vec![j_val; edges.len()], edges.clone());
+        let mut j_int32 = vec![0.300; edges.len()];
+        j_int32[0] = 0.001;
+        let j_float32 = vec![std::f64::consts::FRAC_1_SQRT_2; edges.len()];
+        for (label, couplings, expected_precision) in [
+            ("int32", j_int32, crate::capacity::Precision::Int32),
+            ("float32", j_float32, crate::capacity::Precision::Float32),
+        ] {
+            let graph = IsingGraph::new(h.clone(), couplings, edges.clone());
             let auto = validate_batch_within(
                 &[&graph],
                 &params,
@@ -8282,6 +8290,14 @@ mod tests {
                 1,
             )
             .unwrap_or_else(|e| panic!("{label} DenseMode::Auto should retry Dense, got {e:?}"));
+            assert_eq!(
+                auto.shape.precision, expected_precision,
+                "{label} fixture must resolve to {expected_precision:?} on sparse storage"
+            );
+            assert_eq!(
+                auto.shape.dense_precision, expected_precision,
+                "{label} fixture must resolve to {expected_precision:?} on dense storage"
+            );
             assert_eq!(
                 auto.storage,
                 Storage::Dense,
@@ -8303,6 +8319,133 @@ mod tests {
                 "{label} DenseMode::Off (force_sparse) must reject oversized sparse sweep, got {sparse_only:?}"
             );
         }
+    }
+
+    #[test]
+    fn ineligible_dense_retry_skips_dense_candidate_scan() {
+        use std::cell::Cell;
+
+        let big = DeviceLimits {
+            memory_bytes: 128 << 30,
+            max_buffer_bytes: 64 << 30,
+        };
+
+        // 1. 1,000,000-node Gibbs model whose sparse spill sweep exceeds 400 ms:
+        //    must return TooLarge without invoking `dense_candidate` (which would
+        //    allocate a ~125 GB pair bitset).
+        let gibbs_shape = ModelShape {
+            nodes: 1_000_000,
+            edges: 10_000_000,
+            max_degree: 20,
+            precision: crate::capacity::Precision::Binary,
+            dense_precision: crate::capacity::Precision::Binary,
+            betas: 128,
+            reads: 256,
+        };
+        let calls = Cell::new(0usize);
+        let res = admit_shape(
+            Kernel::Gibbs,
+            &gibbs_shape,
+            MsaLane::I32,
+            &big,
+            DenseMode::Auto,
+            || {
+                calls.set(calls.get() + 1);
+                true
+            },
+            None,
+            1,
+            1,
+            None,
+        );
+        assert!(
+            matches!(res, Err(SampleError::TooLarge(_))),
+            "1M-node Gibbs model should be rejected as TooLarge, got {res:?}"
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "Gibbs dense retry must never invoke dense_candidate"
+        );
+
+        // 2. MSA model past MSA_DENSE_MAX_NODES whose sparse sweep exceeds 400 ms:
+        //    must return TooLarge without invoking `dense_candidate`.
+        let msa_too_many_nodes = ModelShape {
+            nodes: crate::capacity::MSA_DENSE_MAX_NODES + 1_000,
+            edges: (crate::capacity::MSA_DENSE_MAX_NODES + 1_000) * 1_000,
+            max_degree: 2_000,
+            precision: crate::capacity::Precision::Int32,
+            dense_precision: crate::capacity::Precision::Int32,
+            betas: 128,
+            reads: 1_024,
+        };
+        let calls = Cell::new(0usize);
+        let res = admit_shape(
+            Kernel::Msa,
+            &msa_too_many_nodes,
+            MsaLane::I32,
+            &big,
+            DenseMode::Auto,
+            || {
+                calls.set(calls.get() + 1);
+                true
+            },
+            None,
+            1,
+            1,
+            None,
+        );
+        assert!(
+            matches!(res, Err(SampleError::TooLarge(_))),
+            "oversized-node MSA model should be rejected as TooLarge, got {res:?}"
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "MSA retry past MSA_DENSE_MAX_NODES must never invoke dense_candidate"
+        );
+
+        // 3. MSA model within MSA_DENSE_MAX_NODES whose sparse sweep exceeds 400 ms
+        //    but whose dense matrix exceeds max_buffer_bytes: must reject before
+        //    calling `dense_candidate`.
+        let tight_for_dense = DeviceLimits {
+            memory_bytes: 32 << 30,
+            max_buffer_bytes: 64 << 20,
+        };
+        let msa_dense_over_limit = ModelShape {
+            nodes: 4_800,
+            edges: 4_800 * 840,
+            max_degree: 1_680,
+            precision: crate::capacity::Precision::Int32,
+            dense_precision: crate::capacity::Precision::Int32,
+            betas: 8,
+            reads: 128,
+        };
+        let calls = Cell::new(0usize);
+        let res = admit_shape(
+            Kernel::Msa,
+            &msa_dense_over_limit,
+            MsaLane::I32,
+            &tight_for_dense,
+            DenseMode::Auto,
+            || {
+                calls.set(calls.get() + 1);
+                true
+            },
+            None,
+            1,
+            1,
+            None,
+        );
+        assert!(
+            matches!(res, Err(SampleError::TooLarge(_))),
+            "MSA model over dense buffer limit should be rejected as TooLarge, got {res:?}"
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "MSA retry over dense footprint limit must never invoke dense_candidate"
+        );
     }
 
     #[test]
