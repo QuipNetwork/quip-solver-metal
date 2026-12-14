@@ -10,10 +10,11 @@
 //! # Tiers
 //!
 //! - [`Storage::Threadgroup`]: spin state lives in threadgroup memory. Only
-//!   models up to the kernel node cap fit, and multi-spin also needs degree
-//!   at most [`MSA_SPARSE_MAX_DEG`] on the weighted lanes. A binary model
-//!   admits up to [`MSA_UNIT_MAX_DEGREE`]. `Int8` keeps the one-chunk cap,
-//!   `MSA_UNIT_MAX_DEG`. The sizes come from the
+//!   models up to the kernel node cap fit. Multi-spin `Int32`, `Int8Scaled`,
+//!   and `Float32` have no CSR degree cap. A binary model admits up to
+//!   [`MSA_UNIT_MAX_DEGREE`]. `Int8` keeps the one-chunk cap,
+//!   `MSA_UNIT_MAX_DEG`. The default route still sends a degree past
+//!   [`MSA_SPARSE_MAX_DEG`] to dense storage. The sizes come from the
 //!   buffers that `sampler::encode_batch` allocates.
 //! - [`Storage::Spill`]: spin state past the threadgroup cap lives in device
 //!   memory. The weighted multi-spin kernel keeps it in the carry-over
@@ -512,13 +513,13 @@ impl Sizes {
 fn admits(kernel: Kernel, storage: Storage, shape: &ModelShape) -> bool {
     match storage {
         Storage::Threadgroup => {
-            // `sampler::msa_max_degree`: weighted lanes stop at the sparse
-            // cap, a binary row may run to `MSA_UNIT_MAX_DEGREE`, and Int8
-            // keeps the one-chunk cap.
+            // `sampler::msa_max_degree`: Wide, Int32, Int8Scaled, and Float32
+            // have no CSR degree cap. A binary row may run to
+            // `MSA_UNIT_MAX_DEGREE`, and Int8 keeps the one-chunk cap.
             let msa_degree = match shape.precision {
                 Precision::Int8 => MSA_UNIT_MAX_DEG,
                 Precision::Binary => MSA_UNIT_MAX_DEGREE,
-                Precision::Int32 | Precision::Int8Scaled | Precision::Float32 => MSA_SPARSE_MAX_DEG,
+                Precision::Int32 | Precision::Int8Scaled | Precision::Float32 => usize::MAX,
             };
             shape.nodes <= crate::sampler::kernel_max_nodes(kernel)
                 && (kernel != Kernel::Msa || shape.max_degree <= msa_degree)
@@ -526,7 +527,8 @@ fn admits(kernel: Kernel, storage: Storage, shape: &ModelShape) -> bool {
         Storage::Spill => {
             let msa_degree = match shape.precision {
                 Precision::Binary => MSA_UNIT_MAX_DEGREE,
-                _ => MSA_SPARSE_MAX_DEG,
+                Precision::Int32 | Precision::Int8Scaled | Precision::Float32 => usize::MAX,
+                Precision::Int8 => MSA_SPARSE_MAX_DEG,
             };
             kernel != Kernel::Msa || shape.max_degree <= msa_degree
         }
@@ -777,7 +779,10 @@ fn persistent_buffers(kernel: Kernel, shape: &ModelShape, csr: bool) -> Vec<usiz
     match kernel {
         Kernel::Sa => sa_persistent(shape).to_vec(),
         Kernel::Gibbs => gibbs_persistent(shape).to_vec(),
-        Kernel::Msa => msa_persistent(shape, csr && shape.precision.wide()),
+        Kernel::Msa => msa_persistent(
+            shape,
+            csr && (shape.precision.wide() || shape.precision == Precision::Float32),
+        ),
     }
 }
 
@@ -811,8 +816,8 @@ fn gibbs_persistent(shape: &ModelShape) -> [usize; 2] {
 
 /// MSA carry-over buffers of one model (`new_msa_persistent`): one `uint`
 /// per word and spin, and one RNG stream per word and thread unless the
-/// acceptance draws are `keyed` hashes (the sparse wide entry), which keep
-/// no stream past the initial spins.
+/// acceptance draws are `keyed` hashes (the sparse wide entry and the sparse
+/// Float32 entry), which keep no stream past the initial spins.
 fn msa_persistent(shape: &ModelShape, keyed: bool) -> Vec<usize> {
     let words = simd_rounded_reads(shape.reads) / MSA_LANES;
     let mut buffers = vec![words.saturating_mul(shape.nodes.max(1)).saturating_mul(4)];

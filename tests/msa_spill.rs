@@ -415,3 +415,50 @@ fn wide_unit_spill_matches_threadgroup() {
     assert_eq!(spilled.pipeline, "msa_unit_wide_spill");
     assert_eq!(spins(&spilled.reads), spins(&plain.reads));
 }
+
+/// `K_1050` needs 1,050 colour classes. That is past the old 4,096-byte
+/// `set_bytes` layout (1,020 classes). Couplings of 1 and 2 keep the weighted
+/// `int8` lane, and `force_sparse` keeps the rows on CSR.
+#[test]
+fn weighted_sparse_admits_over_1020_colour_classes() {
+    let dev = MetalDevice::open(0).unwrap();
+    let n = 1_050;
+    let mut edges = Vec::with_capacity(n * (n - 1) / 2);
+    let mut j = Vec::with_capacity(n * (n - 1) / 2);
+    for u in 0..n {
+        for v in (u + 1)..n {
+            edges.push((u, v));
+            j.push(if (u + v).is_multiple_of(2) { 1.0 } else { 2.0 });
+        }
+    }
+    let graph = IsingGraph::new(vec![0.0; n], j, edges);
+    let p = params(32, 4, 1, 3);
+    let out = sample_ising_tuned(
+        &dev,
+        &graph,
+        &p,
+        Kernel::Msa,
+        Tuning {
+            force_sparse: true,
+            ..Tuning::default()
+        },
+    )
+    .expect("1,050 colour classes");
+    assert_eq!(out.storage, Storage::Threadgroup);
+    let classes = out
+        .weighted_layout
+        .as_ref()
+        .expect("weighted layout")
+        .splits
+        .len();
+    assert!(
+        classes > 1_020,
+        "{classes} colour classes still fit the old 4 KB layout"
+    );
+    for read in &out.reads {
+        assert_eq!(
+            read.energy_milli,
+            energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
+        );
+    }
+}

@@ -124,14 +124,6 @@ impl MsaPath {
                          this model uses Float32"
                     )));
                 }
-                let deg = crate::sampler::max_csr_degree(&crate::sampler::physical_graph(graph));
-                if deg > crate::sampler::MSA_SPARSE_MAX_DEG {
-                    return Err(BenchError::Args(format!(
-                        "--msa-path {name} requires CSR degree at most {}; \
-                         this model has max degree {deg}",
-                        crate::sampler::MSA_SPARSE_MAX_DEG
-                    )));
-                }
                 Ok(())
             }
         }

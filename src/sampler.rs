@@ -983,8 +983,9 @@ pub enum ReplicaSplit {
     Bytes(u8),
 }
 
-/// The work layout of a sparse weighted integer-coefficient dispatch,
-/// bound at buffer 29 of `msa_anneal_weighted`.
+/// The work layout of a sparse weighted dispatch, bound at buffer 29 of
+/// `msa_anneal_weighted`. The float lane uses the same splits and stores
+/// `sum_bits` 32 with no rung table.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WeightedLayout {
@@ -1082,10 +1083,10 @@ impl WeightedLayout {
 /// Zephyr (Advantage2) is degree 20. A nonzero field is a 21st input, which
 /// the kernel's `popcount21` covers.
 pub(crate) const MSA_UNIT_MAX_DEG: usize = 20;
-/// Largest CSR degree the weighted multi-spin lanes (integer and Float32) walk,
-/// in row chunks of `MSA_UNIT_MAX_DEG`: CUDA's sparse `MSA_MAX_DEG`. The
-/// default route keeps every multi-spin model at this degree. A binary model
-/// may pass it under `force_sparse` up to [`MSA_UNIT_MAX_DEGREE`].
+/// CSR degree at which the default multi-spin route switches to dense
+/// storage: CUDA's sparse `MSA_MAX_DEG`. `Wide` and `Float32` still walk a
+/// longer row when sparse storage is forced. A binary model may pass this
+/// degree under `force_sparse` up to [`MSA_UNIT_MAX_DEGREE`].
 pub const MSA_SPARSE_MAX_DEG: usize = 62;
 
 /// Largest CSR degree a binary multi-spin row may have on the wide unit
@@ -1121,16 +1122,16 @@ fn msa_row_chunks(degree: usize) -> usize {
     degree.div_ceil(MSA_UNIT_MAX_DEG).max(1)
 }
 
-/// Largest CSR degree the multi-spin kernel admits for a model of `rep`.
-/// The weighted lanes walk a row in chunks of [`MSA_UNIT_MAX_DEG`] up to
-/// [`MSA_SPARSE_MAX_DEG`]. A binary row may run to [`MSA_UNIT_MAX_DEGREE`]
-/// on the wide unit pipelines. `Int8` is not an MSA layout; it keeps the
-/// one-chunk cap.
+/// Largest CSR degree a forced-sparse multi-spin batch admits for `rep`.
+/// `Wide` and `Float32` walk a row of any length. The default route still
+/// sends a degree past [`MSA_SPARSE_MAX_DEG`] to dense storage. A binary row
+/// may run to [`MSA_UNIT_MAX_DEGREE`] on the wide unit pipelines. `Int8` is
+/// not an MSA layout; it keeps the one-chunk cap.
 pub(crate) const fn msa_max_degree(rep: Representation) -> usize {
     match rep {
         Representation::Int8 => MSA_UNIT_MAX_DEG,
         Representation::Binary => MSA_UNIT_MAX_DEGREE,
-        Representation::Wide | Representation::Float32 => MSA_SPARSE_MAX_DEG,
+        Representation::Wide | Representation::Float32 => usize::MAX,
     }
 }
 
@@ -2622,9 +2623,8 @@ impl EncodedBatch {
                         29,
                         &[*width, part_start, part_count, self.num_parts],
                     );
-                }
-                if let Some(words) = weighted {
-                    set_bytes_i32s(encoder, 29, words);
+                } else if let Some(layout) = weighted {
+                    encoder.set_buffer(29, Some(layout), 0);
                 }
             }
         }
@@ -3265,12 +3265,12 @@ fn validate_batch_inner<'a>(
     let mut over_budget = None;
     let mut max_deg = 0;
     if kernel == Kernel::Msa {
-        // The unit kernel and the weighted lanes walk at most `msa_max_degree`
-        // neighbours. A denser node is capacity, not a driver fault: the
-        // batch path runs it on dense-matrix storage when the capacity model
-        // routes it there, and otherwise the coordinator routes the job to a
-        // backend that walks CSR rows of any length. A unit model stays
-        // `Binary` at every size the budget admits.
+        // The unit kernel walks at most `msa_max_degree` neighbours. `Wide`
+        // and `Float32` have no CSR cap. A denser unit node is capacity, not
+        // a driver fault: the batch path runs it on dense-matrix storage when
+        // the capacity model routes it there, and otherwise the coordinator
+        // routes the job to a backend that walks CSR rows of any length. A
+        // unit model stays `Binary` at every size the budget admits.
         max_deg = max_csr_degree(first);
         let budget = msa_max_degree(rep);
         if max_deg > budget {
@@ -3292,11 +3292,12 @@ fn validate_batch_inner<'a>(
     let dense_i8_scale = scale.filter(|_| i8.dense && !unit);
     // A wide multi-spin model that can stay on CSR storage takes the lane its
     // largest local field in coefficient steps selects, or the override.
-    // Past `MSA_SPARSE_MAX_DEG` it runs dense, which keeps the integer table.
+    // The default route still sends a degree past `MSA_SPARSE_MAX_DEG` to
+    // dense storage, which keeps the integer table. `force_sparse` keeps
+    // this lane at any degree.
     let csr_lane = if kernel == Kernel::Msa
         && rep == Representation::Wide
         && dense != DenseMode::Forced
-        && max_deg <= MSA_SPARSE_MAX_DEG
     {
         match msa_weighted_lane {
             Some(lane) => lane,
@@ -4035,8 +4036,8 @@ fn new_gibbs_persistent(
 /// when `rng_streams` is `Some(threads)`, one xoshiro128** stream (four
 /// `uint`) per (threadgroup, thread). Only spin words and RNG streams persist
 /// across a chunk boundary, so the sizes do not depend on the coefficient
-/// width: the int8, milli, and float lanes share them. The keyed integer
-/// weighted entry draws from hashes and takes no streams.
+/// width: the int8, milli, and float lanes share them. The keyed weighted
+/// entries, integer and float, draw from hashes and take no streams.
 fn new_msa_persistent(
     pool: &BufferPool,
     device: &metal::DeviceRef,
@@ -4072,7 +4073,7 @@ enum KernelEncode {
     },
     Msa {
         /// Spin words, bound at slot 23, and the RNG streams, bound at slot
-        /// 24 on every entry but the keyed integer weighted one.
+        /// 24 on every entry but the keyed weighted ones (integer and float).
         persist: (metal::Buffer, Option<metal::Buffer>),
         /// Words per problem, bound at slot 19.
         words: i32,
@@ -4088,9 +4089,11 @@ enum KernelEncode {
         /// `V`, the sparse dispatch width the dense-matrix kernel emulates,
         /// bound at slot 29; `None` on CSR storage.
         virtual_threads: Option<i32>,
-        /// The sparse weighted integer-coefficient layout bound at slot 29
-        /// ([`WeightedLayout::words`]). `None` on every other entry.
-        weighted: Option<Vec<i32>>,
+        /// The sparse weighted layout bound at slot 29
+        /// ([`WeightedLayout::words`]), including the float lane. `None` on
+        /// every other entry. Mutually exclusive with `virtual_threads`,
+        /// which uses the same slot on the dense-matrix kernel.
+        weighted: Option<metal::Buffer>,
     },
 }
 
@@ -4625,6 +4628,7 @@ fn encode_batch_storage_with_beta(
     // threadgroup memory the spin words leave, and a rung whose table does
     // not fit keeps the exact -ln(u) comparison.
     let packed_msa = kernel == Kernel::Msa && wide && !matrix;
+    let float_sparse = kernel == Kernel::Msa && float && !matrix;
     let field_max = if packed_msa {
         let milli = graphs
             .iter()
@@ -4695,26 +4699,32 @@ fn encode_batch_storage_with_beta(
         (cached, inputs)
     };
 
-    let weighted_layout = packed_msa.then(|| {
-        WeightedLayout::new(
+    let simd_width = pipeline.thread_execution_width() as usize;
+    let weighted_layout = if packed_msa {
+        Some(WeightedLayout::new(
             field_max,
             rung_table_entries,
             &first_rungs,
             &cached.topo.colors.counts,
             threads_per_group,
-            pipeline.thread_execution_width() as usize,
-        )
-    });
-    if let Some(layout) = &weighted_layout {
-        // `set_bytes` takes at most 4 KB; a sparse multi-spin colouring has
-        // at most MSA_SPARSE_MAX_DEG + 1 classes.
-        if layout.words(0).len() * 4 > 4096 {
-            return Err(SampleError::TooLarge(format!(
-                "{} colour classes pass the weighted multi-spin layout",
-                layout.splits.len()
-            )));
-        }
-    }
+            simd_width,
+        ))
+    } else if float_sparse {
+        // The float kernel sums in `float` and reads no rung table.
+        // `sum_bits` is unused there; 32 records a full-width field.
+        let mut layout = WeightedLayout::new(
+            0,
+            0,
+            &[],
+            &cached.topo.colors.counts,
+            threads_per_group,
+            simd_width,
+        );
+        layout.sum_bits = 32;
+        Some(layout)
+    } else {
+        None
+    };
     let cost = match (rep, kernel) {
         // Every word update of the dense-matrix kernel walks all `n`
         // columns, planned at `msa_matrix_rate` column updates per second.
@@ -4911,14 +4921,15 @@ fn encode_batch_storage_with_beta(
                 .buffer_pool
                 .take(&device.device, (num_samples * 4) as u64)?;
             // The dense-matrix kernel holds the sparse width of streams. The
-            // keyed integer weighted entry holds none.
+            // keyed weighted entries, integer and float, hold none.
             let streams_per_group = if matrix { msa_width } else { threads_per_group };
+            let keyed_sparse = packed_msa || float_sparse;
             let persist = new_msa_persistent(
                 &device.buffer_pool,
                 &device.device,
                 groups,
                 n,
-                (!packed_msa).then_some(streams_per_group),
+                (!keyed_sparse).then_some(streams_per_group),
             )?;
             pooled.extend([
                 inputs.j.clone(),
@@ -4942,9 +4953,14 @@ fn encode_batch_storage_with_beta(
                     state_bytes: (state_bytes + rung_table_bytes) as u64,
                     shared_spins: shared_spins.map(|k| i32::try_from(k).unwrap_or(i32::MAX)),
                     virtual_threads: matrix.then(|| i32::try_from(msa_width).unwrap_or(i32::MAX)),
-                    weighted: weighted_layout.as_ref().map(|layout| {
-                        layout.words(i32::try_from(state_bytes / 4).unwrap_or(i32::MAX))
-                    }),
+                    weighted: match &weighted_layout {
+                        Some(layout) => {
+                            let words =
+                                layout.words(i32::try_from(state_bytes / 4).unwrap_or(i32::MAX));
+                            Some(checked_buffer(device.try_buffer_from_slice(&words))?)
+                        }
+                        None => None,
+                    },
                 },
             )
         }
@@ -6902,8 +6918,8 @@ mod tests {
     fn msa_max_degree_sends_binary_to_the_wide_unit_budget() {
         assert_eq!(msa_max_degree(Representation::Binary), MSA_UNIT_MAX_DEGREE);
         assert_eq!(msa_max_degree(Representation::Int8), MSA_UNIT_MAX_DEG);
-        assert_eq!(msa_max_degree(Representation::Wide), MSA_SPARSE_MAX_DEG);
-        assert_eq!(msa_max_degree(Representation::Float32), MSA_SPARSE_MAX_DEG);
+        assert_eq!(msa_max_degree(Representation::Wide), usize::MAX);
+        assert_eq!(msa_max_degree(Representation::Float32), usize::MAX);
     }
 
     #[test]

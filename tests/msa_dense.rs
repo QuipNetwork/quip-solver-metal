@@ -909,6 +909,332 @@ fn sparse_unit_wide_matches_boltzmann_past_degree_62() {
     );
 }
 
+/// Four-spin ring, `h = [1, 0, 0, 0]` and every bond `+1`. Its ground
+/// energy is -5,000 milli.
+fn boltzmann_ring() -> IsingGraph {
+    IsingGraph::new(
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![1.0; 4],
+        vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+    )
+}
+
+/// The ring plus `extra` zero-weight neighbours of nodes 0 and 2. Those
+/// nodes are not adjacent, so they share a colour, and each has degree
+/// `2 + extra`.
+fn ring_plus_zero_neighbours(extra: usize) -> IsingGraph {
+    let ring = boltzmann_ring();
+    let mut edges = ring.edges.to_vec();
+    let leaves = 4..4 + extra;
+    edges.extend(leaves.clone().map(|v| (0, v)));
+    edges.extend(leaves.map(|v| (2, v)));
+    let mut h = ring.h.to_vec();
+    h.resize(4 + extra, 0.0);
+    let mut j = ring.j.to_vec();
+    j.resize(edges.len(), 0.0);
+    IsingGraph::new(h, j, edges)
+}
+
+/// The ring plus `k` uncoupled spins. Spin 4 has field 0.5; the rest have
+/// none. Nodes 0 and 2 and the free spins share a colour class.
+fn ring_plus_free_spins(k: usize) -> IsingGraph {
+    let ring = boltzmann_ring();
+    let mut h = ring.h.to_vec();
+    h.resize(4 + k, 0.0);
+    h[4] = 0.5;
+    IsingGraph::new(h, ring.j.to_vec(), ring.edges.to_vec())
+}
+
+/// One disconnected spin of field 200. Its coefficient is 200 at the milli
+/// scale, past `i8`, so the weighted batch keeps full-width `int` storage.
+/// At beta 0.5 the spin sits at -1 and adds -200,000 milli to the ground.
+fn with_wide_pin(graph: &IsingGraph) -> IsingGraph {
+    let mut h = graph.h.to_vec();
+    h.push(200.0);
+    IsingGraph::new(h, graph.j.to_vec(), graph.edges.to_vec())
+}
+
+struct SparseBoltzmannCase<'a> {
+    label: &'a str,
+    graph: IsingGraph,
+    tuning: Tuning,
+    ground_milli: i64,
+    storage: Storage,
+    pipeline: &'a str,
+    split: Option<ReplicaSplit>,
+    free: bool,
+}
+
+/// Fixed-beta ground counts of `case.graph`, plus the replica-split and
+/// independence checks. `ground_milli` is the ring ground plus any pinned
+/// spin. A free spin at index 4 contributes its own ±500 milli and must
+/// not move in step with the other lanes of its byte.
+fn assert_sparse_boltzmann(dev: &MetalDevice, case: &SparseBoltzmannCase<'_>) {
+    const BETA: f64 = 0.5;
+    const READS: usize = 256;
+    const FREE: usize = 4;
+    const FREE_FIELD: f64 = 0.5;
+    const FREE_FIELD_MILLI: i64 = 500;
+    let label = case.label;
+    let graph = &case.graph;
+    let per_seed = 56..=149;
+    let pooled_range = 730..=906;
+    let mut total = 0;
+    let mut counts = Vec::new();
+    let mut free_ups = Vec::new();
+    for seed in 0..8 {
+        let p = SampleParams {
+            num_reads: READS,
+            num_sweeps: 256,
+            sweeps_per_beta: 4,
+            beta_range: Some((BETA, BETA)),
+            seed,
+            ..SampleParams::default()
+        };
+        let out = sample_ising_tuned(dev, graph, &p, Kernel::Msa, case.tuning).expect(label);
+        assert_eq!(out.storage, case.storage, "{label}");
+        assert_eq!(out.pipeline, case.pipeline, "{label}");
+        if let Some(expect) = case.split {
+            let layout = out
+                .weighted_layout
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: sparse layout missing"));
+            assert!(
+                layout.splits.contains(&expect),
+                "{label}: splits {:?} missing {expect:?}",
+                layout.splits
+            );
+        }
+        let init = initial_words(seed, 4);
+        let mut groups: BTreeMap<Vec<i8>, BTreeSet<Vec<i8>>> = BTreeMap::new();
+        for (lane, read) in out.reads.iter().take(32).enumerate() {
+            let start = init.iter().map(|&w| lane_spin(w, lane)).collect();
+            groups
+                .entry(start)
+                .or_default()
+                .insert(read.spins[..4].to_vec());
+        }
+        assert!(
+            groups.values().any(|ends| ends.len() > 1),
+            "{label} seed {seed}: replicas that start together stay together"
+        );
+        if case.free {
+            let start = initial_words(seed, u32::try_from(FREE + 1).unwrap())[FREE];
+            let diverged = out
+                .reads
+                .chunks(8)
+                .take(4)
+                .enumerate()
+                .any(|(byte, lanes)| {
+                    let mut ends: BTreeMap<i8, BTreeSet<i8>> = BTreeMap::new();
+                    for (i, read) in lanes.iter().enumerate() {
+                        let lane = byte * 8 + i;
+                        ends.entry(lane_spin(start, lane))
+                            .or_default()
+                            .insert(read.spins[FREE]);
+                    }
+                    ends.values().any(|end| end.len() > 1)
+                });
+            assert!(
+                diverged,
+                "{label} seed {seed}: replicas of one byte that start with the same free spin never part"
+            );
+            free_ups.push(
+                out.reads
+                    .iter()
+                    .filter(|read| read.spins[FREE] == 1)
+                    .count(),
+            );
+        }
+        let ground = out
+            .reads
+            .iter()
+            .filter(|read| {
+                let host = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
+                assert_eq!(read.energy_milli, host, "{label} seed {seed}");
+                let free_milli = if case.free {
+                    FREE_FIELD_MILLI * i64::from(read.spins[FREE])
+                } else {
+                    0
+                };
+                host - free_milli == case.ground_milli
+            })
+            .count();
+        counts.push(ground);
+        total += ground;
+    }
+    assert!(
+        counts.iter().all(|count| per_seed.contains(count)),
+        "{label}: ground reads per seed {counts:?} outside {per_seed:?}"
+    );
+    assert!(
+        pooled_range.contains(&total),
+        "{label}: {total} pooled ground reads outside {pooled_range:?}"
+    );
+    if case.free {
+        let up = 1.0 / (1.0 + (2.0 * BETA * FREE_FIELD).exp());
+        let within = |count: usize, n: usize, sds: f64| {
+            let n = n as f64;
+            (count as f64 - n * up).abs() <= sds * (n * up * (1.0 - up)).sqrt()
+        };
+        let pooled_ups: usize = free_ups.iter().sum();
+        assert!(
+            free_ups.iter().all(|&count| within(count, READS, 6.0))
+                && within(pooled_ups, 8 * READS, 4.0),
+            "{label}: uncoupled spin at +1 in {free_ups:?} of {READS} reads per seed, \
+             expected probability {up:.6}"
+        );
+    }
+}
+
+/// Float32 sparse MSA uses the weighted layout at every degree the CSR
+/// holds, and a weighted row past 62 neighbours keeps the ring's Boltzmann
+/// ground counts. Replicas of one word draw on their own.
+#[test]
+fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
+    let dev = MetalDevice::open(0).unwrap();
+    let float = Tuning {
+        msa_float_lane: true,
+        force_sparse: true,
+        ..Tuning::default()
+    };
+    let float_spill = Tuning {
+        msa_float_lane: true,
+        force_sparse: true,
+        shared_spins_cap: Some(2),
+        ..Tuning::default()
+    };
+    let weighted = |lane| Tuning {
+        msa_weighted_lane: Some(lane),
+        force_sparse: true,
+        ..Tuning::default()
+    };
+    let hub = ring_plus_zero_neighbours(20);
+    let wide = ring_plus_zero_neighbours(70);
+    // Node 0's degree is the two ring bonds plus the 70 zero bonds.
+    let degree0 = wide
+        .edges
+        .iter()
+        .filter(|&&(u, v)| u == 0 || v == 0)
+        .count();
+    assert!(degree0 > 62, "degree {degree0}");
+    let cases = [
+        SparseBoltzmannCase {
+            label: "Int8Scaled I32 degree 72",
+            tuning: weighted(MsaLane::I32),
+            graph: wide.clone(),
+            ground_milli: -5_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_weighted_i8_dense",
+            split: Some(ReplicaSplit::Lanes),
+            free: false,
+        },
+        SparseBoltzmannCase {
+            label: "Int8Scaled F32 degree 72",
+            tuning: weighted(MsaLane::F32),
+            graph: wide.clone(),
+            ground_milli: -5_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_weighted_i8_dense_f32",
+            split: Some(ReplicaSplit::Lanes),
+            free: false,
+        },
+        SparseBoltzmannCase {
+            label: "Int32 I32 degree 72",
+            tuning: weighted(MsaLane::I32),
+            graph: with_wide_pin(&wide),
+            ground_milli: -205_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_weighted_dense",
+            split: Some(ReplicaSplit::Lanes),
+            free: false,
+        },
+        SparseBoltzmannCase {
+            label: "Int32 F32 degree 72",
+            tuning: weighted(MsaLane::F32),
+            graph: with_wide_pin(&wide),
+            ground_milli: -205_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_weighted_dense_f32",
+            split: Some(ReplicaSplit::Lanes),
+            free: false,
+        },
+        SparseBoltzmannCase {
+            label: "Float32 degree 72",
+            tuning: float,
+            graph: wide,
+            ground_milli: -5_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_float",
+            split: Some(ReplicaSplit::Lanes),
+            free: false,
+        },
+        SparseBoltzmannCase {
+            label: "Float32 ring",
+            tuning: float,
+            graph: boltzmann_ring(),
+            ground_milli: -5_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_float",
+            split: Some(ReplicaSplit::Lanes),
+            free: false,
+        },
+        SparseBoltzmannCase {
+            label: "Float32 one byte",
+            tuning: float,
+            graph: ring_plus_free_spins(60),
+            ground_milli: -5_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_float",
+            split: Some(ReplicaSplit::Bytes(1)),
+            free: true,
+        },
+        SparseBoltzmannCase {
+            label: "Float32 two bytes",
+            tuning: float,
+            graph: ring_plus_free_spins(300),
+            ground_milli: -5_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_float",
+            split: Some(ReplicaSplit::Bytes(2)),
+            free: true,
+        },
+        SparseBoltzmannCase {
+            label: "Float32 four bytes",
+            tuning: float,
+            graph: ring_plus_free_spins(600),
+            ground_milli: -5_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_float",
+            split: Some(ReplicaSplit::Bytes(4)),
+            free: true,
+        },
+        SparseBoltzmannCase {
+            label: "Float32 degree 22",
+            tuning: float,
+            graph: hub,
+            ground_milli: -5_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_float",
+            split: Some(ReplicaSplit::Lanes),
+            free: false,
+        },
+        SparseBoltzmannCase {
+            label: "Float32 spill",
+            tuning: float_spill,
+            graph: ring_plus_free_spins(60),
+            ground_milli: -5_000,
+            storage: Storage::Spill,
+            pipeline: "msa_float_spill",
+            split: Some(ReplicaSplit::Bytes(1)),
+            free: true,
+        },
+    ];
+    for case in &cases {
+        assert_sparse_boltzmann(&dev, case);
+    }
+}
+
 /// A complete Int32 model at the old whole-sweep cap runs dense at 256
 /// reads, with every chunk below the 500 ms ceiling. One more node is
 /// admitted as one colour class per part.
