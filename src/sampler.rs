@@ -1092,10 +1092,10 @@ impl WeightedLayout {
 /// Zephyr (Advantage2) is degree 20. A nonzero field is a 21st input, which
 /// the kernel's `popcount21` covers.
 pub(crate) const MSA_UNIT_MAX_DEG: usize = 20;
-/// CSR degree at which the default multi-spin route switches to dense
-/// storage: CUDA's sparse `MSA_MAX_DEG`. `Wide` and `Float32` still walk a
-/// longer row when sparse storage is forced. A binary model may pass this
-/// degree under `force_sparse` up to [`MSA_UNIT_MAX_DEGREE`].
+/// CSR degree above which the binary sparse multi-spin kernel switches from the
+/// chunked `msa_unit_dense` pipeline to the 25-plane wide `msa_unit_wide`
+/// pipeline (`MSA_UNIT_MAX_DEGREE` ceiling). SA and Gibbs still advertise this
+/// degree cap.
 pub const MSA_SPARSE_MAX_DEG: usize = 62;
 
 /// Largest CSR degree a binary multi-spin row may have on the wide unit
@@ -1131,11 +1131,10 @@ fn msa_row_chunks(degree: usize) -> usize {
     degree.div_ceil(MSA_UNIT_MAX_DEG).max(1)
 }
 
-/// Largest CSR degree a forced-sparse multi-spin batch admits for `rep`.
-/// `Wide` and `Float32` walk a row of any length. The default route still
-/// sends a degree past [`MSA_SPARSE_MAX_DEG`] to dense storage. A binary row
-/// may run to [`MSA_UNIT_MAX_DEGREE`] on the wide unit pipelines. `Int8` is
-/// not an MSA layout; it keeps the one-chunk cap.
+/// Largest CSR degree a sparse multi-spin batch admits for `rep`. `Wide` and
+/// `Float32` walk a row of any length. A binary row may run to
+/// [`MSA_UNIT_MAX_DEGREE`] on the wide unit pipelines. `Int8` is not an MSA
+/// layout; it keeps the one-chunk cap.
 pub(crate) const fn msa_max_degree(rep: Representation) -> usize {
     match rep {
         Representation::Int8 => MSA_UNIT_MAX_DEG,
@@ -5372,8 +5371,8 @@ pub(crate) fn audit_device_energies(
 ///
 /// Returns [`SampleError::TooLarge`] (harness `SampleError::Capacity`) when:
 /// - the model does not fit the device's memory
-///   (`capacity::routed_runnable_footprint`, which runs dense-matrix storage
-///   for a multi-spin model past the sparse degree),
+///   (`capacity::routed_runnable_footprint`, which routes multi-spin by
+///   calibrated density and per-instance footprint),
 ///   which bounds every kernel's model;
 /// - `params.num_sweeps` exceeds `MAX_SWEEPS`, the sampler's guard against an
 ///   unbounded coordinator-supplied beta schedule.
@@ -8118,6 +8117,55 @@ mod tests {
         assert!(
             matches!(rejected, Err(SampleError::TooLarge(_))),
             "forced dense I32 must be rejected under F32-only budget, got {rejected:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_coupler_k64_falls_back_auto_and_fails_forced_dense() {
+        let n = 64;
+        let mut edges: Vec<(usize, usize)> = (0..n)
+            .flat_map(|u| ((u + 1)..n).map(move |v| (u, v)))
+            .collect();
+        edges.push((0, 1));
+        let graph = IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges);
+        let params = SampleParams {
+            num_reads: 128,
+            num_sweeps: 64,
+            sweeps_per_beta: 4,
+            seed: 7,
+            ..SampleParams::default()
+        };
+        let big = DeviceLimits {
+            memory_bytes: 1 << 34,
+            max_buffer_bytes: 1 << 32,
+        };
+        let auto = validate_batch_within(
+            &[&graph],
+            &params,
+            Kernel::Msa,
+            &big,
+            I8Storage::batch_path(Kernel::Msa, n),
+            None,
+            DenseMode::Auto,
+            1,
+        )
+        .expect("automatic routing should fall back to sparse CSR for K_64 + duplicate edge");
+        assert_eq!(auto.storage, Storage::Threadgroup);
+        assert!(auto.unit_wide);
+
+        let forced = validate_batch_within(
+            &[&graph],
+            &params,
+            Kernel::Msa,
+            &big,
+            I8Storage::batch_path(Kernel::Msa, n),
+            None,
+            DenseMode::Forced,
+            1,
+        );
+        assert!(
+            matches!(forced, Err(SampleError::TooLarge(_))),
+            "DenseMode::Forced must reject repeated-coupler K_64 with TooLarge, got {forced:?}"
         );
     }
 

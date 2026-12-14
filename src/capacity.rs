@@ -13,9 +13,8 @@
 //!   models up to the kernel node cap fit. Multi-spin `Int32`, `Int8Scaled`,
 //!   and `Float32` have no CSR degree cap. A binary model admits up to
 //!   [`MSA_UNIT_MAX_DEGREE`]. `Int8` keeps the one-chunk cap,
-//!   `MSA_UNIT_MAX_DEG`. The default route still sends a degree past
-//!   [`MSA_SPARSE_MAX_DEG`] to dense storage. The sizes come from the
-//!   buffers that `sampler::encode_batch` allocates.
+//!   `MSA_UNIT_MAX_DEG`. The sizes come from the buffers that
+//!   `sampler::encode_batch` allocates.
 //! - [`Storage::Spill`]: spin state past the threadgroup cap lives in device
 //!   memory. The weighted multi-spin kernel keeps it in the carry-over
 //!   buffer the threadgroup tier already counts, so the tier allocates the
@@ -23,11 +22,10 @@
 //!   `delta_energy` in its carry-over buffers in the same way. The Gibbs
 //!   spill build keeps the spins past its threadgroup prefix in each read's
 //!   slice of its carry-over spin buffer, which holds one byte per spin.
-//! - [`Storage::Dense`]: an `N * N` coupling matrix instead of CSR. It
-//!   admits any degree, so a multi-spin model past the sparse degree routes
-//!   here. [`routed_runnable_footprint`] keeps a graph with a repeated
-//!   coupler off this tier, and keeps a multi-spin model of degree
-//!   [`MSA_SPARSE_MAX_DEG`] or less on CSR. Every kernel runs it (see
+//! - [`Storage::Dense`]: an `N * N` coupling matrix instead of CSR. Multi-spin
+//!   routes to it by calibrated density and per-instance footprint
+//!   ([`route_msa_storage`]). [`routed_runnable_footprint`] keeps a graph with
+//!   a repeated coupler off this tier. Every kernel runs it (see
 //!   [`runnable_storages`]).
 //!
 //! Every formula sits in one small function per kernel, so a later task can
@@ -35,13 +33,46 @@
 
 use crate::sampler::{
     max_storage_reads, sa_rng_buffer_bytes, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES,
-    MSA_SPARSE_MAX_DEG, MSA_THREADS, MSA_UNIT_MAX_DEG, MSA_UNIT_MAX_DEGREE, SIMD_WIDTH,
+    MSA_THREADS, MSA_UNIT_MAX_DEG, MSA_UNIT_MAX_DEGREE, SIMD_WIDTH,
 };
 use crate::streaming::{batch_size_for_reads, STREAM_IN_FLIGHT};
 use quip_solver_core::IsingGraph;
 
 /// Largest node count the 32-bit kernel indexing can address.
 pub const MAX_NODES: usize = i32::MAX as usize;
+
+/// Minimum node count for MSA dense speed-crossover routing. Measured on an
+/// idle Apple M4 Max (`quip-metal-bench`, 64 and 128 reads, `nonces = 1`): at
+/// `N = 32`, dense beats sparse across all four precisions (`1.06x`–`9.61x`),
+/// while at `N <= 20` weighted sparse beats dense (`0.68x`–`0.86x`).
+pub const MSA_DENSE_MIN_NODES: usize = 32;
+
+/// Largest node count whose dense `N * N` matrix index fits `i32::MAX`.
+pub const MSA_DENSE_MAX_NODES: usize = 46_340;
+
+/// Minimum graph density before MSA switches to dense storage on a memory
+/// footprint comparison alone.
+const MIN_DENSE_FOOTPRINT_DENSITY: f64 = 0.05;
+
+/// Graph density (`2 * edges / (N * (N - 1))`) above which dense MSA beats
+/// sparse MSA on an idle Apple M4 Max (`reads = 128`, `nonces = 1`, with
+/// per-model sweep time verified within ~1% at full load `nonces = 80`):
+/// - `Binary`: `0.14` (`N = 4,000`: `d = 512` `0.88x`, `d = 1024` `3.76x`,
+///   log-linear `0.136`).
+/// - `Int8` / `Int8Scaled`: `0.41` (`N = 2,000`: `d = 800` `0.961x`,
+///   `d = 1000` `1.493x`, log-linear `0.408`).
+/// - `Float32`: `0.42` (`N = 2,000`: `d = 800` `0.931x`, `d = 1000` `1.444x`,
+///   log-linear `0.415`).
+/// - `Int32`: `0.42` (`N = 2,000`: `d = 800` `0.906x`, `d = 1000` `1.412x`,
+///   log-linear `0.421`).
+#[must_use]
+pub const fn msa_dense_speed_crossover(precision: Precision) -> f64 {
+    match precision {
+        Precision::Binary => 0.14,
+        Precision::Int8 | Precision::Int8Scaled => 0.41,
+        Precision::Float32 | Precision::Int32 => 0.42,
+    }
+}
 
 /// Largest CSR entry count (`2 * edges`) the 32-bit kernel indexing can
 /// address.
@@ -511,27 +542,17 @@ impl Sizes {
 
 /// Whether `storage` admits `shape` on `kernel`.
 fn admits(kernel: Kernel, storage: Storage, shape: &ModelShape) -> bool {
+    let msa_sparse_degree = || match shape.precision {
+        Precision::Binary => MSA_UNIT_MAX_DEGREE,
+        Precision::Int8 => MSA_UNIT_MAX_DEG,
+        Precision::Int8Scaled | Precision::Int32 | Precision::Float32 => usize::MAX,
+    };
     match storage {
         Storage::Threadgroup => {
-            // `sampler::msa_max_degree`: Wide, Int32, Int8Scaled, and Float32
-            // have no CSR degree cap. A binary row may run to
-            // `MSA_UNIT_MAX_DEGREE`, and Int8 keeps the one-chunk cap.
-            let msa_degree = match shape.precision {
-                Precision::Int8 => MSA_UNIT_MAX_DEG,
-                Precision::Binary => MSA_UNIT_MAX_DEGREE,
-                Precision::Int32 | Precision::Int8Scaled | Precision::Float32 => usize::MAX,
-            };
             shape.nodes <= crate::sampler::kernel_max_nodes(kernel)
-                && (kernel != Kernel::Msa || shape.max_degree <= msa_degree)
+                && (kernel != Kernel::Msa || shape.max_degree <= msa_sparse_degree())
         }
-        Storage::Spill => {
-            let msa_degree = match shape.precision {
-                Precision::Binary => MSA_UNIT_MAX_DEGREE,
-                Precision::Int32 | Precision::Int8Scaled | Precision::Float32 => usize::MAX,
-                Precision::Int8 => MSA_SPARSE_MAX_DEG,
-            };
-            kernel != Kernel::Msa || shape.max_degree <= msa_degree
-        }
+        Storage::Spill => kernel != Kernel::Msa || shape.max_degree <= msa_sparse_degree(),
         // A dense matrix has no row-length limit, so it admits any degree.
         Storage::Dense => true,
     }
@@ -1004,10 +1025,11 @@ pub fn footprint(
 /// [`footprint`] for a graph: the tier choice of [`footprint`], except that a
 /// graph that is not a dense candidate (a repeated coupler, see
 /// `topology::dense_candidate`) never takes [`Storage::Dense`], and a
-/// multi-spin model takes it only past [`MSA_SPARSE_MAX_DEG`] neighbours.
+/// multi-spin model routes by calibrated density and per-instance footprint
+/// ([`route_msa_storage`]).
 ///
-/// The pair scan runs only when [`footprint`] picks dense storage, so a
-/// sparse model pays nothing for it. `shape` must describe `graph`.
+/// The pair scan runs only when routing picks dense storage, so a sparse model
+/// pays nothing for it. `shape` must describe `graph`.
 ///
 /// # Errors
 ///
@@ -1034,8 +1056,8 @@ pub fn routed_footprint(
 /// the tier and bytes the sampler's batch path allocates, which its admission
 /// checks before any buffer exists. A graph that is not a dense candidate
 /// (a repeated coupler, see `topology::dense_candidate`) never takes
-/// [`Storage::Dense`], and a multi-spin model takes it only past
-/// [`MSA_SPARSE_MAX_DEG`] neighbours.
+/// [`Storage::Dense`], and a multi-spin model routes by calibrated density and
+/// per-instance footprint ([`route_msa_storage`]).
 ///
 /// # Errors
 ///
@@ -1066,15 +1088,99 @@ fn routed_on(
     })
 }
 
-/// The cheapest tier of `tiers` that fits, except that a model for which
-/// `dense_candidate` is false takes the cheapest of the other tiers. The
-/// check runs only when the cheapest tier is [`Storage::Dense`].
+/// Preferred sparse MSA tier for `shape` among `sparse_tiers` (`Threadgroup`
+/// then `Spill`).
+fn fallback_sparse_tier(shape: &ModelShape, sparse_tiers: &[Storage]) -> Storage {
+    for tier in [Storage::Threadgroup, Storage::Spill] {
+        if sparse_tiers.contains(&tier) && admits(Kernel::Msa, tier, shape) {
+            return tier;
+        }
+    }
+    sparse_tiers
+        .first()
+        .copied()
+        .unwrap_or(Storage::Threadgroup)
+}
+
+/// Storage tier selected for an MSA model by calibrated density and memory
+/// footprint (`2 <= nodes <= MSA_DENSE_MAX_NODES`).
 ///
-/// A multi-spin model keeps CSR rows up to [`MSA_SPARSE_MAX_DEG`] neighbours
-/// and takes dense storage only past it, as CUDA's `MSA_MAX_DEGREE` rules.
-/// SA and Gibbs take the smallest footprint.
-/// `msa_lane` prices the weighted multi-spin CSR tiers
-/// ([`lane_footprint_in`]).
+/// 1. Excludes [`Storage::Dense`] when `nodes < 2`, `nodes > MSA_DENSE_MAX_NODES`,
+///    or `Storage::Dense` is absent from `tiers`.
+/// 2. Computes `density = edges / (nodes * (nodes - 1) / 2)`.
+/// 3. Prefers [`Storage::Dense`] when `nodes >= MSA_DENSE_MIN_NODES` and
+///    `density >= msa_dense_speed_crossover(shape.dense_precision)` and dense
+///    fits memory, buffer, and index limits (falling back to sparse when dense
+///    does not fit).
+/// 4. Otherwise, when `density >= MIN_DENSE_FOOTPRINT_DENSITY`, compares dense
+///    against the cheapest admitted sparse tier and picks [`Storage::Dense`]
+///    when `dense.per_instance_bytes <= sparse.per_instance_bytes` (or when
+///    dense fits and sparse does not).
+/// 5. Otherwise keeps sparse (`Threadgroup` then `Spill`).
+#[must_use]
+pub fn route_msa_storage(
+    shape: &ModelShape,
+    msa_lane: MsaLane,
+    limits: &DeviceLimits,
+    tiers: &[Storage],
+) -> Storage {
+    let has_dense = tiers.contains(&Storage::Dense);
+    let sparse_tiers: Vec<Storage> = tiers
+        .iter()
+        .copied()
+        .filter(|&tier| tier != Storage::Dense)
+        .collect();
+    if sparse_tiers.is_empty() {
+        return Storage::Dense;
+    }
+    let sparse_fp = lane_footprint_in(Kernel::Msa, shape, msa_lane, limits, &sparse_tiers);
+    let sparse_choice = || {
+        sparse_fp.as_ref().map_or_else(
+            |_| fallback_sparse_tier(shape, &sparse_tiers),
+            |fp| fp.storage,
+        )
+    };
+    if !has_dense || shape.nodes < 2 || shape.nodes > MSA_DENSE_MAX_NODES {
+        return sparse_choice();
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "nodes <= MSA_DENSE_MAX_NODES (46_340), so nodes * (nodes - 1) <= 2^31 < 2^53"
+    )]
+    let max_pairs = (shape.nodes as f64) * ((shape.nodes - 1) as f64) * 0.5;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "density ratio only guides storage routing"
+    )]
+    let density = (shape.edges as f64) / max_pairs;
+    let dense_fp = lane_footprint_in(Kernel::Msa, shape, msa_lane, limits, &[Storage::Dense]);
+    if shape.nodes >= MSA_DENSE_MIN_NODES
+        && density >= msa_dense_speed_crossover(shape.dense_precision)
+    {
+        if dense_fp.is_ok() {
+            return Storage::Dense;
+        }
+        return sparse_choice();
+    }
+    if density >= MIN_DENSE_FOOTPRINT_DENSITY {
+        match (&dense_fp, &sparse_fp) {
+            (Ok(dense), Ok(sparse)) if dense.per_instance_bytes <= sparse.per_instance_bytes => {
+                return Storage::Dense;
+            }
+            (Ok(_), Err(_)) => return Storage::Dense,
+            _ => {}
+        }
+    }
+    sparse_choice()
+}
+
+/// The tier of `tiers` that `kernel` routes `shape` to, except that a model for
+/// which `dense_candidate` is false takes the cheapest of the sparse tiers. The
+/// pair scan runs only when routing chooses [`Storage::Dense`].
+///
+/// Multi-spin routes by calibrated density and memory footprint
+/// ([`route_msa_storage`]). SA and Gibbs take the smallest footprint.
+/// `msa_lane` prices the weighted multi-spin tiers ([`lane_footprint_in`]).
 ///
 /// # Errors
 ///
@@ -1087,29 +1193,26 @@ pub(crate) fn route(
     tiers: &[Storage],
     dense_candidate: impl FnOnce() -> bool,
 ) -> Result<Footprint, CapacityError> {
-    let sparse_only: Vec<Storage>;
-    let dense_only: Vec<Storage>;
-    let tiers = if kernel == Kernel::Msa && shape.max_degree <= MSA_SPARSE_MAX_DEG {
-        sparse_only = tiers
+    if kernel == Kernel::Msa {
+        let preferred = route_msa_storage(shape, msa_lane, limits, tiers);
+        if preferred == Storage::Dense {
+            if dense_candidate() {
+                return lane_footprint_in(kernel, shape, msa_lane, limits, &[Storage::Dense]);
+            }
+            let sparse: Vec<Storage> = tiers
+                .iter()
+                .copied()
+                .filter(|&tier| tier != Storage::Dense)
+                .collect();
+            return lane_footprint_in(kernel, shape, msa_lane, limits, &sparse);
+        }
+        let sparse: Vec<Storage> = tiers
             .iter()
             .copied()
             .filter(|&tier| tier != Storage::Dense)
             .collect();
-        &sparse_only[..]
-    } else if kernel == Kernel::Msa {
-        // Past the sparse CSR cap the default route stays on dense storage.
-        // `DenseMode::Off` (`force_sparse`) calls `lane_footprint_in` on the
-        // CSR tiers and can still take a binary row up to `MSA_UNIT_MAX_DEGREE`.
-        // Task 2.2 replaces this default rule.
-        dense_only = tiers
-            .iter()
-            .copied()
-            .filter(|&tier| tier == Storage::Dense)
-            .collect();
-        &dense_only[..]
-    } else {
-        tiers
-    };
+        return lane_footprint_in(kernel, shape, msa_lane, limits, &sparse);
+    }
     let chosen = lane_footprint_in(kernel, shape, msa_lane, limits, tiers)?;
     if chosen.storage == Storage::Dense && !dense_candidate() {
         let sparse: Vec<Storage> = tiers
@@ -1256,9 +1359,12 @@ pub(crate) fn lane_footprint_in(
         };
         first_error.get_or_insert(error);
     }
-    Err(first_error.unwrap_or(CapacityError::Degree {
-        max: MSA_SPARSE_MAX_DEG,
-    }))
+    let max_degree = match shape.precision {
+        Precision::Int8 => MSA_UNIT_MAX_DEG,
+        Precision::Binary => MSA_UNIT_MAX_DEGREE,
+        Precision::Int8Scaled | Precision::Int32 | Precision::Float32 => usize::MAX,
+    };
+    Err(first_error.unwrap_or(CapacityError::Degree { max: max_degree }))
 }
 
 /// How many couplings a model has for a given node count.
@@ -1331,14 +1437,49 @@ pub fn max_model_in(
             betas: ADVERTISED_BETAS,
             reads,
         };
-        footprint_in(kernel, &shape, limits, tiers)
-            .ok()
-            .map(|footprint| (shape, footprint))
+        let result = if kernel == Kernel::Msa {
+            route(kernel, &shape, MsaLane::I32, limits, tiers, || true)
+        } else {
+            footprint_in(kernel, &shape, limits, tiers)
+        };
+        result.ok().map(|footprint| (shape, footprint))
     };
     let mut best = None;
+    let dense_only = tiers.len() == 1 && tiers[0] == Storage::Dense;
+    let mut high = if kernel == Kernel::Msa && dense_only {
+        MSA_DENSE_MAX_NODES
+    } else {
+        MAX_NODES
+    };
+    let mut low = 0;
+    // For fixed degree d > 0 on MSA, footprint drops when N crosses out of the
+    // dense density band into sparse storage. Probe the sparse suffix first so
+    // the binary search does not stop inside an oversized dense prefix.
+    if kernel == Kernel::Msa && tiers.iter().any(|&tier| tier != Storage::Dense) {
+        if let Connectivity::Degree(d) = connectivity {
+            if d > 0 {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "d and crossover are positive finite values"
+                )]
+                let first_sparse =
+                    ((d as f64 / msa_dense_speed_crossover(precision)).ceil() as usize + 2)
+                        .max(d + 1);
+                if first_sparse <= high {
+                    if let Some(found) = probe(first_sparse) {
+                        best = Some(found);
+                        low = first_sparse;
+                    } else {
+                        high = high.min(first_sparse - 1);
+                    }
+                }
+            }
+        }
+    }
     // Invariant: `low` fits or is 0; `high + 1` does not fit or exceeds the
     // node bound.
-    let (mut low, mut high) = (0, MAX_NODES);
     while low < high {
         let mid = low + (high - low).div_ceil(2);
         if let Some(found) = probe(mid) {
@@ -2084,7 +2225,7 @@ mod tests {
     }
 
     #[test]
-    fn msa_stays_sparse_to_degree_62() {
+    fn msa_routes_dense_complete_k61_and_keeps_low_density_sparse() {
         let graph = complete_graph(61);
         let shape = ModelShape {
             precision: Precision::Binary,
@@ -2092,14 +2233,10 @@ mod tests {
             ..shape_of(&graph)
         };
         assert_eq!(shape.max_degree, 60);
-        // The bit matrix is the smallest multi-spin footprint.
-        let smallest = footprint(Kernel::Msa, &shape, &ROOMY).unwrap();
-        assert_eq!(smallest.storage, Storage::Dense);
+        // Complete K_61 has density 1.0 >= msa_dense_speed_crossover(Binary)
+        // and N = 61 >= MSA_DENSE_MIN_NODES, so MSA routes it to Dense.
         let fp = routed_runnable_footprint(Kernel::Msa, &graph, &shape, &ROOMY).unwrap();
-        assert!(
-            matches!(fp.storage, Storage::Threadgroup | Storage::Spill),
-            "{fp:?}"
-        );
+        assert_eq!(fp.storage, Storage::Dense, "{fp:?}");
         // SA and Gibbs keep the smallest footprint.
         for kernel in [Kernel::Sa, Kernel::Gibbs] {
             assert_eq!(
@@ -2108,24 +2245,57 @@ mod tests {
                 "{kernel:?}"
             );
         }
+        // A low-density degree-60 graph stays sparse on MSA.
+        let (edges, max_degree) = Connectivity::Degree(60).size(4_000);
+        let sparse = ModelShape {
+            nodes: 4_000,
+            edges,
+            max_degree,
+            precision: Precision::Binary,
+            dense_precision: Precision::Binary,
+            betas: 64,
+            reads: 64,
+        };
+        assert_eq!(
+            route_msa_storage(
+                &sparse,
+                MsaLane::I32,
+                &ROOMY,
+                runnable_storages(Kernel::Msa)
+            ),
+            Storage::Threadgroup
+        );
     }
 
     #[test]
-    fn msa_above_degree_62_routes_dense() {
+    fn msa_dense_candidate_refuses_non_msa_int8_repeats_and_falls_back_for_msa_layouts() {
         let graph = complete_graph(80);
         let shape = shape_of(&graph);
-        assert!(shape.max_degree > MSA_SPARSE_MAX_DEG);
         let fp = footprint(Kernel::Msa, &shape, &ROOMY).unwrap();
         assert_eq!(fp.storage, Storage::Dense);
         let fp = routed_footprint(Kernel::Msa, &graph, &shape, &ROOMY).unwrap();
         assert_eq!(fp.storage, Storage::Dense);
-        // A repeated coupler keeps the model off dense, so no tier admits it.
+        // Non-MSA `Precision::Int8` caps CSR at `MSA_UNIT_MAX_DEG`, so a
+        // repeated coupler past degree 20 is refused on sparse fallback.
         let repeated = with_edge(&graph, (1, 0));
         assert_eq!(
             routed_footprint(Kernel::Msa, &repeated, &shape_of(&repeated), &ROOMY),
             Err(CapacityError::Degree {
-                max: MSA_SPARSE_MAX_DEG
+                max: MSA_UNIT_MAX_DEG
             })
+        );
+        // Real MSA layouts (`Binary`, `Int8Scaled`, `Int32`, `Float32`) fall
+        // back to `Storage::Threadgroup` on a repeated coupler.
+        let bin_rep = ModelShape {
+            precision: Precision::Binary,
+            dense_precision: Precision::Binary,
+            ..shape_of(&repeated)
+        };
+        assert_eq!(
+            routed_footprint(Kernel::Msa, &repeated, &bin_rep, &ROOMY)
+                .unwrap()
+                .storage,
+            Storage::Threadgroup
         );
     }
 
@@ -2149,7 +2319,7 @@ mod tests {
         assert_eq!(
             routed_runnable_footprint(Kernel::Msa, &repeated, &shape_of(&repeated), &ROOMY),
             Err(CapacityError::Degree {
-                max: MSA_SPARSE_MAX_DEG
+                max: MSA_UNIT_MAX_DEG
             })
         );
         // SA and Gibbs run dense too, and a repeated coupler keeps them on
@@ -2640,6 +2810,209 @@ mod tests {
             ),
         ] {
             assert_eq!(msa_weighted_lane(field_max), lane, "field {field_max}");
+        }
+    }
+
+    #[test]
+    fn msa_routes_by_density_and_footprint() {
+        let tiers = runnable_storages(Kernel::Msa);
+        let at_shape = |shape: &ModelShape| {
+            let direct = route_msa_storage(shape, MsaLane::I32, &ROOMY, tiers);
+            let routed = route(Kernel::Msa, shape, MsaLane::I32, &ROOMY, tiers, || true)
+                .unwrap()
+                .storage;
+            assert_eq!(direct, routed);
+            routed
+        };
+        let shape_for_prec = |conn: Connectivity, nodes: usize, prec: Precision| {
+            let (edges, max_degree) = conn.size(nodes);
+            ModelShape {
+                nodes,
+                edges,
+                max_degree,
+                precision: prec,
+                dense_precision: prec,
+                betas: 64,
+                reads: 128,
+            }
+        };
+
+        // Low-density sparse graphs past degree 62 route to Spill.
+        for d in [62, 63, 128, 256] {
+            for prec in [
+                Precision::Binary,
+                Precision::Int8Scaled,
+                Precision::Int32,
+                Precision::Float32,
+            ] {
+                let shape = shape_for_prec(Connectivity::Degree(d), 10_000, prec);
+                assert_eq!(
+                    at_shape(&shape),
+                    Storage::Spill,
+                    "N=10,000 deg={d} {prec:?} should route to Spill"
+                );
+            }
+        }
+
+        // Hub-heavy sparse graph (N=20,000, E=20,000, max_degree=200, density ~0.0001).
+        for prec in [
+            Precision::Binary,
+            Precision::Int8Scaled,
+            Precision::Int32,
+            Precision::Float32,
+        ] {
+            let hub = ModelShape {
+                nodes: 20_000,
+                edges: 20_000,
+                max_degree: 200,
+                precision: prec,
+                dense_precision: prec,
+                betas: 64,
+                reads: 128,
+            };
+            assert_eq!(
+                at_shape(&hub),
+                Storage::Spill,
+                "hub graph {prec:?} should route to Spill"
+            );
+        }
+
+        // High-density graph past speed crossover (N=5,000, deg=2,500, density=0.50).
+        for prec in [
+            Precision::Binary,
+            Precision::Int8Scaled,
+            Precision::Int32,
+            Precision::Float32,
+        ] {
+            let dense_shape = shape_for_prec(Connectivity::Degree(2_500), 5_000, prec);
+            assert_eq!(
+                at_shape(&dense_shape),
+                Storage::Dense,
+                "N=5,000 deg=2,500 {prec:?} should route to Dense"
+            );
+        }
+
+        // Intermediate density (N=4,000, deg=600, density=0.15): above Binary
+        // speed crossover (0.14), below weighted speed crossover (0.41-0.42).
+        assert_eq!(
+            at_shape(&shape_for_prec(
+                Connectivity::Degree(600),
+                4_000,
+                Precision::Binary
+            )),
+            Storage::Dense
+        );
+        for prec in [Precision::Int8Scaled, Precision::Int32, Precision::Float32] {
+            assert_eq!(
+                at_shape(&shape_for_prec(Connectivity::Degree(600), 4_000, prec)),
+                Storage::Threadgroup,
+                "N=4,000 deg=600 {prec:?} should stay sparse (Threadgroup)"
+            );
+        }
+
+        // Footprint-only band (0.05 <= density < speed_crossover): mixed
+        // (Int32 CSR, Int8Scaled dense) at N=2,000 deg=600 (density=0.30) has
+        // dense per_instance_bytes <= sparse per_instance_bytes, so it takes Dense.
+        let mixed_i8 = ModelShape {
+            precision: Precision::Int32,
+            dense_precision: Precision::Int8Scaled,
+            ..shape_for_prec(Connectivity::Degree(600), 2_000, Precision::Int32)
+        };
+        assert_eq!(at_shape(&mixed_i8), Storage::Dense);
+
+        // Complete graph at N = MSA_DENSE_MIN_NODES routes to Dense for all precisions;
+        // N = 20 weighted stays Threadgroup; N = 50,000 (> MSA_DENSE_MAX_NODES) routes to Spill.
+        for prec in [
+            Precision::Binary,
+            Precision::Int8Scaled,
+            Precision::Int32,
+            Precision::Float32,
+        ] {
+            assert_eq!(
+                at_shape(&shape_for_prec(
+                    Connectivity::Complete,
+                    MSA_DENSE_MIN_NODES,
+                    prec
+                )),
+                Storage::Dense,
+                "K_{MSA_DENSE_MIN_NODES} {prec:?}"
+            );
+            assert_eq!(
+                route_msa_storage(
+                    &shape_for_prec(Connectivity::Complete, 50_000, prec),
+                    MsaLane::I32,
+                    &ROOMY,
+                    tiers
+                ),
+                Storage::Spill,
+                "K_50000 {prec:?} exceeds MSA_DENSE_MAX_NODES"
+            );
+            assert_eq!(
+                at_shape(&shape_for_prec(Connectivity::Degree(30_000), 50_000, prec)),
+                Storage::Spill,
+                "N=50,000 deg=30,000 (density 0.60) {prec:?} exceeds MSA_DENSE_MAX_NODES"
+            );
+        }
+        for prec in [Precision::Int8Scaled, Precision::Int32, Precision::Float32] {
+            assert_eq!(
+                at_shape(&shape_for_prec(Connectivity::Complete, 20, prec)),
+                Storage::Threadgroup,
+                "K_20 {prec:?} below MSA_DENSE_MIN_NODES should stay sparse"
+            );
+        }
+
+        // Repeated-coupler graph past the density crossover (K_64 + (0, 1))
+        // falls back to Threadgroup under routed_runnable_footprint.
+        let k64 = complete_graph(64);
+        let k64_dup = with_edge(&k64, (0, 1));
+        for prec in [
+            Precision::Binary,
+            Precision::Int8Scaled,
+            Precision::Int32,
+            Precision::Float32,
+        ] {
+            let clean_shape = ModelShape {
+                precision: prec,
+                dense_precision: prec,
+                ..shape_of(&k64)
+            };
+            let dup_shape = ModelShape {
+                precision: prec,
+                dense_precision: prec,
+                ..shape_of(&k64_dup)
+            };
+            assert_eq!(
+                routed_runnable_footprint(Kernel::Msa, &k64, &clean_shape, &ROOMY)
+                    .unwrap()
+                    .storage,
+                Storage::Dense,
+                "clean K_64 {prec:?}"
+            );
+            assert_eq!(
+                routed_runnable_footprint(Kernel::Msa, &k64_dup, &dup_shape, &ROOMY)
+                    .unwrap()
+                    .storage,
+                Storage::Threadgroup,
+                "duplicate-edge K_64 {prec:?}"
+            );
+        }
+
+        // max_model with Connectivity::Degree(64) finds sparse models far larger
+        // than MSA_DENSE_MAX_NODES (46,340).
+        for prec in [
+            Precision::Binary,
+            Precision::Int8Scaled,
+            Precision::Int32,
+            Precision::Float32,
+        ] {
+            let (shape, fp) = max_model(Kernel::Msa, Connectivity::Degree(64), prec, &ROOMY, 128)
+                .unwrap_or_else(|| panic!("max_model deg 64 {prec:?} returned None"));
+            assert!(
+                shape.nodes > MSA_DENSE_MAX_NODES,
+                "deg 64 {prec:?}: expected nodes > {MSA_DENSE_MAX_NODES}, got {}",
+                shape.nodes
+            );
+            assert_eq!(fp.storage, Storage::Spill, "deg 64 {prec:?}");
         }
     }
 

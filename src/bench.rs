@@ -66,6 +66,8 @@ impl BenchKernel {
 pub enum MsaPath {
     /// Plan normally, using the default lane for weighted jobs.
     Auto,
+    /// Force sparse CSR storage (`Threadgroup` or `Spill`).
+    Sparse,
     /// Force the weighted integer lane, including for unit models.
     WeightedI32,
     /// Force the weighted floating-point lane, including for unit models.
@@ -80,6 +82,7 @@ impl MsaPath {
     const fn cli_name(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Sparse => "sparse",
             Self::WeightedI32 => "weighted-i32",
             Self::WeightedF32 => "weighted-f32",
             Self::F32 => "f32",
@@ -94,6 +97,7 @@ impl MsaPath {
         };
         match self {
             Self::Auto => {}
+            Self::Sparse => tuning.force_sparse = true,
             Self::WeightedI32 => {
                 tuning.msa_weighted_lane = Some(MsaLane::I32);
                 tuning.force_sparse = true;
@@ -113,7 +117,7 @@ impl MsaPath {
     /// runs later inside device preflight after sweep and memory admission.
     fn check_compatible(self, graph: &IsingGraph) -> Result<(), BenchError> {
         match self {
-            Self::Auto | Self::F32 | Self::Dense => Ok(()),
+            Self::Auto | Self::Sparse | Self::F32 | Self::Dense => Ok(()),
             Self::WeightedI32 | Self::WeightedF32 => {
                 let name = self.cli_name();
                 let rep = crate::sampler::kernel_representation(graph, Kernel::Msa)
@@ -136,6 +140,7 @@ impl MsaPath {
         }
         match self {
             Self::Auto => true,
+            Self::Sparse => storage != crate::capacity::Storage::Dense,
             Self::WeightedI32 => {
                 storage != crate::capacity::Storage::Dense
                     && pipeline.starts_with("msa_weighted")
@@ -805,4 +810,22 @@ fn run_cell(
     }
     file.persist(&path).map_err(|e| io(e.error))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capacity::Storage;
+
+    #[test]
+    fn msa_path_sparse_forces_sparse_and_matches_non_dense_pipelines() {
+        assert_eq!(MsaPath::Sparse.cli_name(), "sparse");
+        let tuning = MsaPath::Sparse.tuning(None);
+        assert!(tuning.force_sparse);
+        assert!(!tuning.force_dense);
+        assert!(MsaPath::Sparse.matches_resolved(Storage::Threadgroup, "msa_unit_wide"));
+        assert!(MsaPath::Sparse.matches_resolved(Storage::Spill, "msa_weighted_spill_f32"));
+        assert!(!MsaPath::Sparse.matches_resolved(Storage::Dense, "msa_matrix_bits_unit"));
+        assert!(!MsaPath::Sparse.matches_resolved(Storage::Threadgroup, ""));
+    }
 }

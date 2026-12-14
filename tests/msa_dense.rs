@@ -2356,6 +2356,62 @@ fn dense_msa_watchdog_max_chunk_under_400ms_at_large_reads() {
     .unwrap();
 }
 
+/// Automatic MSA routing keeps a sparse high-degree hub graph on `Spill`
+/// (`msa_unit_wide_spill`), sends dense `K_64` to `Dense`, falls back to
+/// `Threadgroup` on a repeated coupler in `K_64`, and rejects the repeated
+/// coupler under `force_dense`.
+#[test]
+fn msa_routes_sparse_hub_and_dense_complete_and_duplicate_fallback() {
+    let dev = MetalDevice::open(0).unwrap();
+    let p = SampleParams {
+        num_reads: 64,
+        num_sweeps: 8,
+        sweeps_per_beta: 4,
+        seed: 3,
+        ..SampleParams::default()
+    };
+
+    // 20,000-node hub graph (degree-200 hub + ring, density ~0.0001).
+    let mut hub_edges: Vec<(usize, usize)> = (1..=200).map(|i| (0, i)).collect();
+    for i in 1..20_000 {
+        let next = if i + 1 == 20_000 { 1 } else { i + 1 };
+        hub_edges.push((i, next));
+    }
+    let hub_graph = IsingGraph::new(vec![0.0; 20_000], vec![1.0; hub_edges.len()], hub_edges);
+    let hub_out = run(&dev, &hub_graph, &p, Tuning::default());
+    assert_eq!(hub_out.reads.len(), 64);
+    assert_eq!(hub_out.storage, Storage::Spill);
+    assert_eq!(hub_out.pipeline, "msa_unit_wide_spill");
+
+    // Clean K_64 routes automatically to Dense.
+    let k64_edges: Vec<(usize, usize)> = (0..64)
+        .flat_map(|u| ((u + 1)..64).map(move |v| (u, v)))
+        .collect();
+    let k64 = IsingGraph::new(vec![0.0; 64], vec![1.0; k64_edges.len()], k64_edges.clone());
+    let k64_out = run(&dev, &k64, &p, Tuning::default());
+    assert_eq!(k64_out.reads.len(), 64);
+    assert_eq!(k64_out.storage, Storage::Dense);
+
+    // K_64 with duplicate edge (0, 1) falls back to Threadgroup under auto
+    // routing and fails with TooLarge when dense is forced.
+    let mut dup_edges = k64_edges;
+    dup_edges.push((0, 1));
+    let k64_dup = IsingGraph::new(vec![0.0; 64], vec![1.0; dup_edges.len()], dup_edges);
+    let dup_out = run(&dev, &k64_dup, &p, Tuning::default());
+    assert_eq!(dup_out.reads.len(), 64);
+    assert_eq!(dup_out.storage, Storage::Threadgroup);
+    assert_eq!(dup_out.pipeline, "msa_unit_wide");
+
+    let forced_err = sample_ising_tuned(&dev, &k64_dup, &p, Kernel::Msa, dense(Tuning::default()));
+    assert!(
+        matches!(
+            forced_err,
+            Err(quip_solver_metal::sampler::SampleError::TooLarge(_))
+        ),
+        "forced dense on repeated-coupler K_64 must return TooLarge, got {forced_err:?}"
+    );
+}
+
 /// Historical 256-read count used by the dense rate measurement and
 /// whole-sweep regression below (dense MSA's read cap is 1,024).
 const MAX_READS: usize = 256;
