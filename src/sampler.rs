@@ -443,8 +443,9 @@ const GIBBS_SPILL_SWEEP_NS: [(f64, f64); 11] = [
 /// [`SA_LOCAL_SWEEP_NS`] for the multi-spin shared build, per replica (one
 /// read is one of the 32 replicas of a word). Source: the `shared` rows.
 /// Points: degree 4 (1,000 nodes `int8`), 20 (1,000 nodes `float`; held at
-/// the degree 4 value), and 62 (1,000 nodes `int8` sparse). The kernel walks
-/// at most [`MSA_SPARSE_MAX_DEG`] neighbours.
+/// the degree 4 value), and 62 (1,000 nodes `int8` sparse, the last measured
+/// point in this table; higher degrees extrapolate linearly, and binary
+/// sparse jobs switch from `Msa` to `MsaUnitWide` past [`MSA_SPARSE_MAX_DEG`]).
 const MSA_SHARED_SWEEP_NS: [(f64, f64); 3] = [(4.0, 0.399), (20.0, 0.399), (62.0, 7.859)];
 /// [`MSA_SHARED_SWEEP_NS`] for the multi-spin spill build. Source: the
 /// `spill` rows. Points: degree 4 (0.12 ns, the worst one-sweep chunk of
@@ -837,6 +838,20 @@ pub(crate) fn one_sweep_problem_cap(
     in_flight: usize,
     max: usize,
 ) -> Option<usize> {
+    one_sweep_problem_cap_with_mode(graph, params, kernel, in_flight, max, DenseMode::Auto)
+}
+
+/// [`one_sweep_problem_cap`] under an explicit [`DenseMode`] so forced-sparse
+/// benchmarks plan concurrent sparse batches rather than inheriting automatic
+/// dense routing's `(1, 1)` cap.
+fn one_sweep_problem_cap_with_mode(
+    graph: &IsingGraph,
+    params: &SampleParams,
+    kernel: Kernel,
+    in_flight: usize,
+    max: usize,
+    dense: DenseMode,
+) -> Option<usize> {
     let max = max.max(1);
     let Ok(batch) = validate_batch_within(
         &[graph],
@@ -845,7 +860,7 @@ pub(crate) fn one_sweep_problem_cap(
         host_device_limits(),
         I8Storage::batch_path(kernel, graph.num_nodes()),
         None,
-        DenseMode::Auto,
+        dense,
         in_flight,
     ) else {
         return None;
@@ -3506,6 +3521,7 @@ fn admit_shape(
     let too_large = |e: crate::capacity::CapacityError| {
         SampleError::TooLarge(format!("{kernel:?} model of {} nodes: {e}", shape.nodes))
     };
+    let mut dense_candidate = Some(dense_candidate);
     let footprint = match dense {
         DenseMode::Off => crate::capacity::lane_footprint_in(
             kernel,
@@ -3520,7 +3536,7 @@ fn admit_shape(
             msa_lane,
             limits,
             crate::capacity::runnable_storages(kernel),
-            dense_candidate,
+            || dense_candidate.take().is_some_and(|f| f()),
         ),
         DenseMode::Forced => {
             crate::capacity::lane_footprint_in(kernel, shape, msa_lane, limits, &[Storage::Dense])
@@ -3536,6 +3552,32 @@ fn admit_shape(
     // `problems`.
     crate::capacity::check_indices(kernel, footprint.storage, shape, problems)
         .map_err(too_large)?;
+    let admit_dense_sweep = |dense_sweep: &SweepShape| -> Result<(), SampleError> {
+        let Err(err) = check_one_sweep(dense_sweep) else {
+            return Ok(());
+        };
+        let can_split_classes = matches!(kernel, Kernel::Msa | Kernel::Gibbs)
+            && !(kernel == Kernel::Gibbs && shape.nodes > GIBBS_MAX_NODES);
+        if can_split_classes {
+            if let Some((graph, four_color)) = concrete_graph {
+                let sweep_ms = one_sweep_ms(dense_sweep);
+                let colors = SelfFeedingTopology::colors_only(graph, four_color).colors;
+                let max_class = usize::try_from(colors.counts.iter().copied().max().unwrap_or(0))
+                    .unwrap_or(shape.nodes);
+                let part_ms = sweep_ms * (max_class as f64) / (shape.nodes.max(1) as f64);
+                if part_ms <= ONE_PART_MAX_MS {
+                    return Ok(());
+                }
+                return Err(SampleError::TooLarge(format!(
+                    "{kernel:?} model of {} nodes: largest colour class ({max_class} nodes) of one \
+                     dense-matrix sweep is estimated at {part_ms:.3} ms for {problems} problems of \
+                     {} reads, past the {ONE_PART_MAX_MS:.0} ms limit of one chunk",
+                    shape.nodes, dense_sweep.reads
+                )));
+            }
+        }
+        Err(err)
+    };
     // One part must fit one chunk. Shape-only admission stays conservative on
     // incomplete dense colourings; for a concrete dense MSA/Gibbs job whose
     // whole-sweep estimate fails (within the dense Gibbs threadgroup cap),
@@ -3551,27 +3593,36 @@ fn admit_shape(
         in_flight,
         cores: host_gpu_cores(),
     };
+    if footprint.storage == Storage::Dense {
+        admit_dense_sweep(&sweep)?;
+        return Ok(footprint);
+    }
     if let Err(err) = check_one_sweep(&sweep) {
-        let can_split_classes = matches!(
-            (kernel, footprint.storage),
-            (Kernel::Msa | Kernel::Gibbs, Storage::Dense)
-        ) && !(kernel == Kernel::Gibbs && shape.nodes > GIBBS_MAX_NODES);
-        if can_split_classes {
-            if let Some((graph, four_color)) = concrete_graph {
-                let sweep_ms = one_sweep_ms(&sweep);
-                let colors = SelfFeedingTopology::colors_only(graph, four_color).colors;
-                let max_class = usize::try_from(colors.counts.iter().copied().max().unwrap_or(0))
-                    .unwrap_or(shape.nodes);
-                let part_ms = sweep_ms * (max_class as f64) / (shape.nodes.max(1) as f64);
-                if part_ms <= ONE_PART_MAX_MS {
-                    return Ok(footprint);
+        // Under automatic routing, if sparse exceeds the per-chunk sweep
+        // estimate, retry an eligible dense candidate before rejecting.
+        let dense_node_ok = shape.nodes >= 2
+            && (kernel != Kernel::Msa || shape.nodes <= crate::capacity::MSA_DENSE_MAX_NODES);
+        if dense == DenseMode::Auto
+            && dense_node_ok
+            && crate::capacity::runnable_storages(kernel).contains(&Storage::Dense)
+            && dense_candidate.take().is_some_and(|f| f())
+        {
+            if let Ok(dense_fp) = crate::capacity::lane_footprint_in(
+                kernel,
+                shape,
+                msa_lane,
+                limits,
+                &[Storage::Dense],
+            ) {
+                if crate::capacity::check_indices(kernel, Storage::Dense, shape, problems).is_ok() {
+                    let dense_sweep = SweepShape {
+                        storage: Storage::Dense,
+                        ..sweep
+                    };
+                    if admit_dense_sweep(&dense_sweep).is_ok() {
+                        return Ok(dense_fp);
+                    }
                 }
-                return Err(SampleError::TooLarge(format!(
-                    "{kernel:?} model of {} nodes: largest colour class ({max_class} nodes) of one \
-                     dense-matrix sweep is estimated at {part_ms:.3} ms for {problems} problems of \
-                     {} reads, past the {ONE_PART_MAX_MS:.0} ms limit of one chunk",
-                    shape.nodes, sweep.reads
-                )));
             }
         }
         return Err(err);
@@ -5559,6 +5610,10 @@ pub struct LoadRun {
     /// How the sparse weighted integer-coefficient kernel split model zero's
     /// batch. `None` on every other pipeline.
     pub weighted_layout: Option<WeightedLayout>,
+    /// Problems batched per command buffer (`cap`).
+    pub batch_cap: usize,
+    /// Concurrent batches kept in flight (`in_flight`).
+    pub in_flight: usize,
 }
 
 /// `models` copies of `graph` under load, as the stream runs a full queue:
@@ -5593,16 +5648,26 @@ pub fn sample_load_tuned(
             storage: run.storage,
             pipeline: run.pipeline,
             weighted_layout: None,
+            batch_cap: 1,
+            in_flight: 1,
         });
     }
     let nominal = crate::streaming::batch_size_for_reads(kernel, params.num_reads);
     let in_flight = crate::streaming::STREAM_IN_FLIGHT;
+    let dense = if tuning.force_dense {
+        DenseMode::Forced
+    } else if tuning.force_sparse {
+        DenseMode::Off
+    } else {
+        DenseMode::Auto
+    };
     // One model runs alone, so its plan gets the whole dispatch budget, as
     // `sample_ising_tuned` plans it.
-    let (cap, in_flight) = match one_sweep_problem_cap(graph, params, kernel, in_flight, nominal) {
-        Some(cap) if models > 1 && !tuning.force_dense => (cap, in_flight),
-        _ => (1, 1),
-    };
+    let (cap, in_flight) =
+        match one_sweep_problem_cap_with_mode(graph, params, kernel, in_flight, nominal, dense) {
+            Some(cap) if models > 1 && !tuning.force_dense => (cap, in_flight),
+            _ => (1, 1),
+        };
     let jobs: Vec<SampleParams> = (0..models.max(1) as u64)
         .map(|i| SampleParams {
             seed: params.seed.wrapping_add(i),
@@ -5673,6 +5738,8 @@ pub fn sample_load_tuned(
         storage,
         pipeline,
         weighted_layout,
+        batch_cap: cap,
+        in_flight,
     })
 }
 
@@ -8166,6 +8233,115 @@ mod tests {
         assert!(
             matches!(forced, Err(SampleError::TooLarge(_))),
             "DenseMode::Forced must reject repeated-coupler K_64 with TooLarge, got {forced:?}"
+        );
+    }
+
+    #[test]
+    fn auto_routing_retries_dense_when_sparse_sweep_exceeds_chunk_limit() {
+        // Reviewer counterexample: simple weighted circulant with N = 4,800,
+        // degree = 1,680 (density = 0.3501 < weighted crossover), 128 reads.
+        // Sparse Threadgroup/Spill sweep estimate exceeds 400 ms, while Dense
+        // fits (~384 ms). DenseMode::Auto must retry and admit Storage::Dense;
+        // DenseMode::Off (force_sparse) must still reject with TooLarge.
+        let n = 4_800;
+        let degree = 1_680;
+        let half = degree / 2;
+        let mut edges = Vec::with_capacity(n * half);
+        for u in 0..n {
+            for step in 1..=half {
+                let v = (u + step) % n;
+                if u < v {
+                    edges.push((u, v));
+                } else {
+                    edges.push((v, u));
+                }
+            }
+        }
+        let h = vec![0.0; n];
+        let params = SampleParams {
+            num_reads: 128,
+            num_sweeps: 32,
+            sweeps_per_beta: 4,
+            seed: 11,
+            ..SampleParams::default()
+        };
+        let big = DeviceLimits {
+            memory_bytes: 32 << 30,
+            max_buffer_bytes: 16 << 30,
+        };
+        for (label, j_val) in [("int32", 300.0), ("float32", 0.37)] {
+            let graph = IsingGraph::new(h.clone(), vec![j_val; edges.len()], edges.clone());
+            let auto = validate_batch_within(
+                &[&graph],
+                &params,
+                Kernel::Msa,
+                &big,
+                I8Storage::batch_path(Kernel::Msa, n),
+                None,
+                DenseMode::Auto,
+                1,
+            )
+            .unwrap_or_else(|e| panic!("{label} DenseMode::Auto should retry Dense, got {e:?}"));
+            assert_eq!(
+                auto.storage,
+                Storage::Dense,
+                "{label} DenseMode::Auto should admit Storage::Dense"
+            );
+
+            let sparse_only = validate_batch_within(
+                &[&graph],
+                &params,
+                Kernel::Msa,
+                &big,
+                I8Storage::batch_path(Kernel::Msa, n),
+                None,
+                DenseMode::Off,
+                1,
+            );
+            assert!(
+                matches!(sparse_only, Err(SampleError::TooLarge(_))),
+                "{label} DenseMode::Off (force_sparse) must reject oversized sparse sweep, got {sparse_only:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_sweep_problem_cap_honors_forced_sparse_mode() {
+        // N = 4,000, degree = 600 binary (density = 0.15 > 0.14 binary crossover):
+        // DenseMode::Auto routes to Dense and returns None (solo (1, 1));
+        // DenseMode::Off (force_sparse) routes to Threadgroup and returns Some(cap >= 1).
+        let n = 4_000;
+        let degree = 600;
+        let half = degree / 2;
+        let mut edges = Vec::with_capacity(n * half);
+        for u in 0..n {
+            for step in 1..=half {
+                let v = (u + step) % n;
+                if u < v {
+                    edges.push((u, v));
+                } else {
+                    edges.push((v, u));
+                }
+            }
+        }
+        let graph = IsingGraph::new(vec![0.0; n], vec![1.0; edges.len()], edges);
+        let params = SampleParams {
+            num_reads: 128,
+            num_sweeps: 32,
+            sweeps_per_beta: 4,
+            seed: 5,
+            ..SampleParams::default()
+        };
+        assert_eq!(
+            one_sweep_problem_cap_with_mode(&graph, &params, Kernel::Msa, 2, 40, DenseMode::Auto),
+            None,
+            "Auto routes binary N=4,000 d=600 to Dense (no concurrent batch cap)"
+        );
+        let sparse_cap =
+            one_sweep_problem_cap_with_mode(&graph, &params, Kernel::Msa, 2, 40, DenseMode::Off);
+        assert!(
+            sparse_cap.is_some_and(|cap| cap >= 1),
+            "DenseMode::Off (force_sparse) must compute a sparse batch cap, got {sparse_cap:?}"
         );
     }
 

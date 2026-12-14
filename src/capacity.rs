@@ -55,22 +55,32 @@ pub const MSA_DENSE_MAX_NODES: usize = 46_340;
 const MIN_DENSE_FOOTPRINT_DENSITY: f64 = 0.05;
 
 /// Graph density (`2 * edges / (N * (N - 1))`) above which dense MSA beats
-/// sparse MSA on an idle Apple M4 Max (`reads = 128`, `nonces = 1`, with
-/// per-model sweep time verified within ~1% at full load `nonces = 80`):
-/// - `Binary`: `0.14` (`N = 4,000`: `d = 512` `0.88x`, `d = 1024` `3.76x`,
-///   log-linear `0.136`).
-/// - `Int8` / `Int8Scaled`: `0.41` (`N = 2,000`: `d = 800` `0.961x`,
-///   `d = 1000` `1.493x`, log-linear `0.408`).
-/// - `Float32`: `0.42` (`N = 2,000`: `d = 800` `0.931x`, `d = 1000` `1.444x`,
-///   log-linear `0.415`).
-/// - `Int32`: `0.42` (`N = 2,000`: `d = 800` `0.906x`, `d = 1000` `1.412x`,
-///   log-linear `0.421`).
+/// sparse MSA on an idle Apple M4 Max (`N = 4,000`, `reads = 128`,
+/// `nonces = 1`):
+/// - `Binary`: `0.14` (`d = 512` `0.88x`, `d = 1024` `3.76x`, log-linear
+///   `0.136`).
+/// - `Int8` / `Int8Scaled`: `0.54` (`d = 1024` `0.368x`, `d = 1900` `0.837x`,
+///   log-linear extrapolation `0.543`).
+/// - `Float32`: `0.56` (`d = 1024` `0.353x`, `d = 1900` `0.804x`, log-linear
+///   extrapolation `0.560`).
+/// - `Int32`: `0.58` (`d = 1024` `0.345x`, `d = 1900` `0.776x`, log-linear
+///   extrapolation `0.576`).
+///
+/// Weighted `N = 4,000` sparse sweeps cannot be directly bracketed past
+/// `d = 1,930` (`density = 0.4826`, where sparse still wins at `0.759x`–`0.817x`)
+/// because the conservative 400 ms per-chunk sparse sweep estimate rejects
+/// `d >= 1,932`. Smaller L2-resident graphs (`N = 2,000`) cross over earlier
+/// (`0.41`–`0.42`), while `N = 4,000` uses the extrapolated thresholds so
+/// automatic routing does not switch to slower dense storage on measured
+/// `N = 4,000, d = 1,900` (`Int32`/`Float32`; `Int8Scaled` still switches via
+/// the footprint rule when dense bytes <= CSR bytes).
 #[must_use]
 pub const fn msa_dense_speed_crossover(precision: Precision) -> f64 {
     match precision {
         Precision::Binary => 0.14,
-        Precision::Int8 | Precision::Int8Scaled => 0.41,
-        Precision::Float32 | Precision::Int32 => 0.42,
+        Precision::Int8 | Precision::Int8Scaled => 0.54,
+        Precision::Float32 => 0.56,
+        Precision::Int32 => 0.58,
     }
 }
 
@@ -1116,7 +1126,11 @@ fn fallback_sparse_tier(shape: &ModelShape, sparse_tiers: &[Storage]) -> Storage
 ///    against the cheapest admitted sparse tier and picks [`Storage::Dense`]
 ///    when `dense.per_instance_bytes <= sparse.per_instance_bytes` (or when
 ///    dense fits and sparse does not).
-/// 5. Otherwise keeps sparse (`Threadgroup` then `Spill`).
+/// 5. Otherwise keeps sparse (`Threadgroup` then `Spill`). If `tiers` contains
+///    no valid tier for `shape` (for example, `tiers` is empty or dense-only
+///    outside `2..=MSA_DENSE_MAX_NODES`), returns [`Storage::Threadgroup`] as
+///    a default sentinel; fallible callers use [`route`] to reject invalid
+///    tier sets.
 #[must_use]
 pub fn route_msa_storage(
     shape: &ModelShape,
@@ -1125,13 +1139,18 @@ pub fn route_msa_storage(
     tiers: &[Storage],
 ) -> Storage {
     let has_dense = tiers.contains(&Storage::Dense);
+    let dense_in_bounds = shape.nodes >= 2 && shape.nodes <= MSA_DENSE_MAX_NODES;
     let sparse_tiers: Vec<Storage> = tiers
         .iter()
         .copied()
         .filter(|&tier| tier != Storage::Dense)
         .collect();
     if sparse_tiers.is_empty() {
-        return Storage::Dense;
+        return if has_dense && dense_in_bounds {
+            Storage::Dense
+        } else {
+            Storage::Threadgroup
+        };
     }
     let sparse_fp = lane_footprint_in(Kernel::Msa, shape, msa_lane, limits, &sparse_tiers);
     let sparse_choice = || {
@@ -1140,7 +1159,7 @@ pub fn route_msa_storage(
             |fp| fp.storage,
         )
     };
-    if !has_dense || shape.nodes < 2 || shape.nodes > MSA_DENSE_MAX_NODES {
+    if !has_dense || !dense_in_bounds {
         return sparse_choice();
     }
     #[expect(
@@ -1194,23 +1213,26 @@ pub(crate) fn route(
     dense_candidate: impl FnOnce() -> bool,
 ) -> Result<Footprint, CapacityError> {
     if kernel == Kernel::Msa {
-        let preferred = route_msa_storage(shape, msa_lane, limits, tiers);
-        if preferred == Storage::Dense {
-            if dense_candidate() {
-                return lane_footprint_in(kernel, shape, msa_lane, limits, &[Storage::Dense]);
-            }
-            let sparse: Vec<Storage> = tiers
-                .iter()
-                .copied()
-                .filter(|&tier| tier != Storage::Dense)
-                .collect();
-            return lane_footprint_in(kernel, shape, msa_lane, limits, &sparse);
+        if tiers.is_empty() {
+            return lane_footprint_in(kernel, shape, msa_lane, limits, tiers);
         }
         let sparse: Vec<Storage> = tiers
             .iter()
             .copied()
             .filter(|&tier| tier != Storage::Dense)
             .collect();
+        let preferred = route_msa_storage(shape, msa_lane, limits, tiers);
+        if preferred == Storage::Dense {
+            if dense_candidate() {
+                return lane_footprint_in(kernel, shape, msa_lane, limits, &[Storage::Dense]);
+            }
+            return lane_footprint_in(kernel, shape, msa_lane, limits, &sparse);
+        }
+        if sparse.is_empty() && shape.nodes > MSA_DENSE_MAX_NODES {
+            return Err(CapacityError::Nodes {
+                max: MSA_DENSE_MAX_NODES,
+            });
+        }
         return lane_footprint_in(kernel, shape, msa_lane, limits, &sparse);
     }
     let chosen = lane_footprint_in(kernel, shape, msa_lane, limits, tiers)?;
@@ -1457,16 +1479,16 @@ pub fn max_model_in(
     // the binary search does not stop inside an oversized dense prefix.
     if kernel == Kernel::Msa && tiers.iter().any(|&tier| tier != Storage::Dense) {
         if let Connectivity::Degree(d) = connectivity {
-            if d > 0 {
+            if d > 0 && d < high {
                 #[expect(
                     clippy::cast_precision_loss,
                     clippy::cast_possible_truncation,
                     clippy::cast_sign_loss,
-                    reason = "d and crossover are positive finite values"
+                    reason = "d < high <= MAX_NODES and crossover is positive finite"
                 )]
-                let first_sparse =
-                    ((d as f64 / msa_dense_speed_crossover(precision)).ceil() as usize + 2)
-                        .max(d + 1);
+                let crossover_nodes =
+                    (d as f64 / msa_dense_speed_crossover(precision)).ceil() as usize;
+                let first_sparse = crossover_nodes.saturating_add(2).max(d.saturating_add(1));
                 if first_sparse <= high {
                     if let Some(found) = probe(first_sparse) {
                         best = Some(found);
@@ -2877,23 +2899,65 @@ mod tests {
             );
         }
 
-        // High-density graph past speed crossover (N=5,000, deg=2,500, density=0.50).
+        // High-density graph past speed crossover (N=5,000, deg=3,000, density=0.60 > 0.58).
         for prec in [
             Precision::Binary,
             Precision::Int8Scaled,
             Precision::Int32,
             Precision::Float32,
         ] {
-            let dense_shape = shape_for_prec(Connectivity::Degree(2_500), 5_000, prec);
+            let dense_shape = shape_for_prec(Connectivity::Degree(3_000), 5_000, prec);
             assert_eq!(
                 at_shape(&dense_shape),
                 Storage::Dense,
-                "N=5,000 deg=2,500 {prec:?} should route to Dense"
+                "N=5,000 deg=3,000 {prec:?} should route to Dense"
+            );
+        }
+
+        // Measured N=4,000 deg=1,900 (density=0.4751): below weighted speed
+        // crossovers (0.54/0.56/0.58) and dense per_instance_bytes exceeds CSR
+        // per_instance_bytes (`col_ind` is shared across the batch), so all
+        // three weighted precisions stay sparse (`Threadgroup`), matching the
+        // measured M4 Max data where sparse beats dense on all three. Binary
+        // takes Dense via the 0.14 speed crossover.
+        assert_eq!(
+            at_shape(&shape_for_prec(
+                Connectivity::Degree(1_900),
+                4_000,
+                Precision::Binary
+            )),
+            Storage::Dense
+        );
+        for prec in [Precision::Int8Scaled, Precision::Int32, Precision::Float32] {
+            assert_eq!(
+                at_shape(&shape_for_prec(Connectivity::Degree(1_900), 4_000, prec)),
+                Storage::Threadgroup,
+                "N=4,000 deg=1,900 {prec:?} stays sparse (density 0.4751 < crossover and CSR < dense per-instance bytes)"
+            );
+        }
+
+        // N=5,000 deg=2,500 (density=0.5001): Binary takes Dense via the 0.14
+        // speed crossover; Int8Scaled, Int32, and Float32 stay sparse
+        // (Threadgroup, since 5,000 <= MSA_MAX_NODES and density 0.5001 <
+        // 0.54/0.56/0.58 and dense > CSR per-instance bytes).
+        assert_eq!(
+            at_shape(&shape_for_prec(
+                Connectivity::Degree(2_500),
+                5_000,
+                Precision::Binary
+            )),
+            Storage::Dense
+        );
+        for prec in [Precision::Int8Scaled, Precision::Int32, Precision::Float32] {
+            assert_eq!(
+                at_shape(&shape_for_prec(Connectivity::Degree(2_500), 5_000, prec)),
+                Storage::Threadgroup,
+                "N=5,000 deg=2,500 {prec:?} stays sparse (Threadgroup)"
             );
         }
 
         // Intermediate density (N=4,000, deg=600, density=0.15): above Binary
-        // speed crossover (0.14), below weighted speed crossover (0.41-0.42).
+        // speed crossover (0.14), below weighted speed crossovers (0.54-0.58).
         assert_eq!(
             at_shape(&shape_for_prec(
                 Connectivity::Degree(600),
@@ -3065,5 +3129,85 @@ mod tests {
                 max: 1_024,
             })
         );
+    }
+
+    #[test]
+    fn route_msa_enforces_tier_and_node_bounds_and_saturates_huge_degree() {
+        let shape_at = |nodes: usize, edges: usize, max_degree: usize| ModelShape {
+            nodes,
+            edges,
+            max_degree,
+            precision: Precision::Int32,
+            dense_precision: Precision::Int32,
+            betas: 64,
+            reads: 128,
+        };
+
+        // Empty tiers must fail in `route` and must not select `Storage::Dense`.
+        let normal = shape_at(64, 64 * 63 / 2, 63);
+        assert_ne!(
+            route_msa_storage(&normal, MsaLane::I32, &ROOMY, &[]),
+            Storage::Dense
+        );
+        let _ = route(Kernel::Msa, &normal, MsaLane::I32, &ROOMY, &[], || true).unwrap_err();
+
+        // Dense-only tier slices must reject `nodes < 2` and `nodes > MSA_DENSE_MAX_NODES`.
+        for nodes in [0, 1] {
+            let small = shape_at(nodes, 0, 0);
+            assert_ne!(
+                route_msa_storage(&small, MsaLane::I32, &ROOMY, &[Storage::Dense]),
+                Storage::Dense,
+                "nodes={nodes} must not route to Dense"
+            );
+            let _ = route(
+                Kernel::Msa,
+                &small,
+                MsaLane::I32,
+                &ROOMY,
+                &[Storage::Dense],
+                || true,
+            )
+            .unwrap_err();
+        }
+        let oversized = shape_at(MSA_DENSE_MAX_NODES + 1, 100, 2);
+        assert_ne!(
+            route_msa_storage(&oversized, MsaLane::I32, &ROOMY, &[Storage::Dense]),
+            Storage::Dense
+        );
+        assert_eq!(
+            route(
+                Kernel::Msa,
+                &oversized,
+                MsaLane::I32,
+                &ROOMY,
+                &[Storage::Dense],
+                || true
+            ),
+            Err(CapacityError::Nodes {
+                max: MSA_DENSE_MAX_NODES,
+            })
+        );
+
+        // `Connectivity::Degree(usize::MAX)` must not overflow in `max_model_in`.
+        let found = max_model_in(
+            Kernel::Msa,
+            Connectivity::Degree(usize::MAX),
+            Precision::Int32,
+            &ROOMY,
+            128,
+            runnable_storages(Kernel::Msa),
+        )
+        .expect("max_model_in with Degree(usize::MAX) should find a model without overflow");
+        assert!(found.0.nodes >= 2);
+        let dense_found = max_model_in(
+            Kernel::Msa,
+            Connectivity::Degree(usize::MAX),
+            Precision::Int32,
+            &ROOMY,
+            128,
+            &[Storage::Dense],
+        )
+        .expect("dense-only max_model_in with Degree(usize::MAX) should fit");
+        assert!(dense_found.0.nodes <= MSA_DENSE_MAX_NODES);
     }
 }

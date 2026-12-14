@@ -764,6 +764,8 @@ fn run_cell(
             layout = ?run.weighted_layout,
             num_sweeps,
             nonces = load.nonces,
+            batch_cap = run.batch_cap,
+            in_flight = run.in_flight,
             gpu_us = run.gpu_busy_us,
             "bench repeat"
         );
@@ -798,6 +800,18 @@ fn run_cell(
             record.metrics.push(Metric::new(
                 "concurrent_models",
                 load.nonces as f64,
+                "count",
+                Source::Tracing,
+            ));
+            record.metrics.push(Metric::new(
+                "batch_cap",
+                run.batch_cap as f64,
+                "count",
+                Source::Tracing,
+            ));
+            record.metrics.push(Metric::new(
+                "in_flight",
+                run.in_flight as f64,
                 "count",
                 Source::Tracing,
             ));

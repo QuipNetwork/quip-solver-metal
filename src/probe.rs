@@ -221,12 +221,26 @@ fn largest_model(
         debug_assert_eq!(csr_reads, dense_reads);
         return max_model(kernel, connectivity, precision, limits, csr_reads);
     }
+    // Weighted MSA models with one-byte coefficients use `Int8Scaled`
+    // (unlimited sparse degree); `Precision::Int8` is the non-MSA layout.
+    // The caller preserves the external `int8` column label in `ProbeCell`.
+    let priced_precision = match precision {
+        Precision::Int8 => Precision::Int8Scaled,
+        other => other,
+    };
     let csr = [Storage::Threadgroup, Storage::Spill];
-    let sparse = max_model_in(kernel, connectivity, precision, limits, csr_reads, &csr);
+    let sparse = max_model_in(
+        kernel,
+        connectivity,
+        priced_precision,
+        limits,
+        csr_reads,
+        &csr,
+    );
     let dense = max_model_in(
         kernel,
         connectivity,
-        precision,
+        priced_precision,
         limits,
         dense_reads,
         &[Storage::Dense],
@@ -522,5 +536,47 @@ mod tests {
         assert_eq!(complete_shape.reads, 1_024);
         assert_eq!(complete_fp.storage, Storage::Dense);
         assert!(complete_shape.nodes <= crate::capacity::MSA_DENSE_MAX_NODES);
+    }
+
+    #[test]
+    fn msa_probe_degree_60_int8_uses_int8_scaled_spill_past_dense_cap() {
+        let limits = DeviceLimits {
+            memory_bytes: 32 << 30,
+            max_buffer_bytes: 16 << 30,
+        };
+        let cells = probe(Kernel::Msa, &limits);
+        let d60_int8 = cells
+            .iter()
+            .find(|c| c.connectivity == "degree-60" && c.precision == Precision::Int8)
+            .expect("degree-60 int8 cell");
+        let d60_binary = cells
+            .iter()
+            .find(|c| c.connectivity == "degree-60" && c.precision == Precision::Binary)
+            .expect("degree-60 binary cell");
+        let d60_int32 = cells
+            .iter()
+            .find(|c| c.connectivity == "degree-60" && c.precision == Precision::Int32)
+            .expect("degree-60 int32 cell");
+        assert_eq!(d60_int8.tier, "spill");
+        assert_eq!(d60_int8.reads, 1_024);
+        assert!(
+            d60_int8.nodes > crate::capacity::MSA_DENSE_MAX_NODES,
+            "MSA degree-60 int8 should exceed dense cap 46,340, got {}",
+            d60_int8.nodes
+        );
+        assert!(
+            d60_int8.nodes >= d60_int32.nodes,
+            "1-byte Int8Scaled CSR should fit at least as many nodes as 4-byte Int32 ({} vs {})",
+            d60_int8.nodes,
+            d60_int32.nodes
+        );
+        // Weighted Int8Scaled ladder charges accept_rungs beyond the binary beta ladder.
+        assert!(
+            d60_int8.rung_bytes > d60_binary.rung_bytes,
+            "Int8Scaled rung_bytes ({}) should exceed Binary rung_bytes ({})",
+            d60_int8.rung_bytes,
+            d60_binary.rung_bytes
+        );
+        assert_eq!(d60_int8.rung_bytes, d60_int32.rung_bytes);
     }
 }
