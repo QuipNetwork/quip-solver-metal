@@ -61,6 +61,7 @@ pub mod descent;
 pub mod families;
 pub mod probe;
 pub mod sampler;
+pub mod torus;
 
 mod cascade;
 mod combined;
@@ -441,7 +442,7 @@ pub fn host_msa_descent_identity(cap: Option<usize>) -> Result<BackendIdentity, 
 
 /// The identity, or the configuration exit code after
 /// [`config_message`] on standard error.
-fn config_exit(
+pub(crate) fn config_exit(
     identity: Result<BackendIdentity, CapacityError>,
     binary: &str,
     cap: Option<usize>,

@@ -152,6 +152,9 @@ const DIPOLAR_SRC: &str = include_str!("../kernels/dipolar.metal");
 /// The Otsuka cluster anneal kernel.
 const CLUSTER_SRC: &str = include_str!("../kernels/cluster.metal");
 
+/// The Torus continuous-angle solver kernels.
+const TORUS_SRC: &str = include_str!("../kernels/torus.metal");
+
 /// Every compute pipeline a [`MetalDevice`] builds, one per kernel build.
 /// [`MetalDevice::pipeline`] compiles each on first use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,6 +305,12 @@ pub(crate) enum PipelineId {
     /// The Otsuka cluster anneal with spins and parents in threadgroup
     /// memory, fast math off.
     ClusterTg,
+    /// Torus annealing with angles in threadgroup memory, fast math off.
+    TorusAnnealTg,
+    /// Torus annealing with angles in global device memory, fast math off.
+    TorusAnnealGlobal,
+    /// Torus circle-bisector readout scoring, fast math off.
+    TorusBisectGlobal,
 }
 
 /// The source, entry point, and fast-math setting of one pipeline.
@@ -315,7 +324,7 @@ struct Build {
 
 impl PipelineId {
     /// Every pipeline, in discriminant order.
-    pub(crate) const ALL: [Self; 62] = [
+    pub(crate) const ALL: [Self; 65] = [
         Self::Sa,
         Self::SaWide,
         Self::SaFloat,
@@ -378,6 +387,9 @@ impl PipelineId {
         Self::Dipolar,
         Self::Cluster,
         Self::ClusterTg,
+        Self::TorusAnnealTg,
+        Self::TorusAnnealGlobal,
+        Self::TorusBisectGlobal,
     ];
 
     /// Number of pipelines.
@@ -448,6 +460,9 @@ impl PipelineId {
             Self::Dipolar => "dipolar",
             Self::Cluster => "cluster",
             Self::ClusterTg => "cluster_tg",
+            Self::TorusAnnealTg => "torus_anneal_tg",
+            Self::TorusAnnealGlobal => "torus_anneal_global",
+            Self::TorusBisectGlobal => "torus_bisect_global",
         }
     }
 
@@ -531,11 +546,22 @@ impl PipelineId {
             Self::Dipolar => (DIPOLAR_SRC.to_owned(), "dipolar"),
             Self::Cluster => (CLUSTER_SRC.to_owned(), "cluster_anneal"),
             Self::ClusterTg => (CLUSTER_SRC.to_owned(), "cluster_anneal_tg"),
+            Self::TorusAnnealTg => (TORUS_SRC.to_owned(), "torus_anneal_tg"),
+            Self::TorusAnnealGlobal => (TORUS_SRC.to_owned(), "torus_anneal_global"),
+            Self::TorusBisectGlobal => (TORUS_SRC.to_owned(), "torus_bisect_global"),
         };
         Build {
             source,
             entry,
-            precise: matches!(self, Self::Dipolar | Self::Cluster | Self::ClusterTg),
+            precise: matches!(
+                self,
+                Self::Dipolar
+                    | Self::Cluster
+                    | Self::ClusterTg
+                    | Self::TorusAnnealTg
+                    | Self::TorusAnnealGlobal
+                    | Self::TorusBisectGlobal
+            ),
         }
     }
 }

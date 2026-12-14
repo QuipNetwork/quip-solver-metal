@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 QUIP Protocol Contributors
+
+//! Metal GPU integration tests for `TorusSampler` (`kernels/torus.metal`).
+
+use quip_solver_core::quip_protocol::scoring::energy_milli;
+use quip_solver_core::{IsingGraph, SampleError, SampleParams, Sampler};
+use quip_solver_metal::capacity::DeviceLimits;
+use quip_solver_metal::torus::{TorusSampler, TorusStorage};
+use std::collections::BTreeSet;
+use std::io::{self, Write};
+
+fn make_2d_torus(side: usize, field_mag: f64, seed: u64) -> IsingGraph {
+    let n = side * side;
+    let mut edges = Vec::with_capacity(2 * n);
+    let mut j = Vec::with_capacity(2 * n);
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let idx = |r: usize, c: usize| (r % side) * side + (c % side);
+    for r in 0..side {
+        for c in 0..side {
+            edges.push((idx(r, c), idx(r, c + 1)));
+            j.push(if next_u64() & 1 == 0 { 1.0 } else { -1.0 });
+            edges.push((idx(r, c), idx(r + 1, c)));
+            j.push(if next_u64() & 1 == 0 { 1.0 } else { -1.0 });
+        }
+    }
+    let h = if field_mag == 0.0 {
+        vec![0.0; n]
+    } else {
+        (0..n)
+            .map(|_| match next_u64() % 3 {
+                0 => -field_mag,
+                1 => 0.0,
+                _ => field_mag,
+            })
+            .collect()
+    };
+    IsingGraph::new(h, j, edges)
+}
+
+fn make_ring(n: usize) -> IsingGraph {
+    let edges: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
+    let j = vec![-1.0; n];
+    let h: Vec<f64> = (0..n)
+        .map(|i| if i % 2 == 0 { 0.25 } else { -0.25 })
+        .collect();
+    IsingGraph::new(h, j, edges)
+}
+
+fn make_advantage2_graph(seed: u64) -> IsingGraph {
+    let edges: Vec<(usize, usize)> = include_str!("fixtures/advantage2-system1.edges")
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let mut it = l.split_whitespace().map(|t| t.parse::<usize>().unwrap());
+            (it.next().unwrap(), it.next().unwrap())
+        })
+        .collect();
+    let n = 4_577usize;
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_sign = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        if (z ^ (z >> 31)) & 1 == 0 {
+            1.0
+        } else {
+            -1.0
+        }
+    };
+    let h: Vec<f64> = (0..n).map(|_| 0.25 * next_sign()).collect();
+    let j: Vec<f64> = (0..edges.len()).map(|_| next_sign()).collect();
+    IsingGraph::new(h, j, edges)
+}
+
+#[test]
+fn finds_ground_state_with_fields_and_is_deterministic() {
+    let edges = vec![
+        (0, 1),
+        (1, 2),
+        (2, 0),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 3),
+        (0, 5),
+        (1, 4),
+    ];
+    let j = vec![1.0, 1.0, 1.0, -0.5, 0.75, 1.0, -1.0, 0.25, 0.5];
+    let h = vec![0.3, -0.2, 0.0, 0.1, -0.4, 0.25];
+    let graph = IsingGraph::new(h.clone(), j.clone(), edges.clone());
+    let best = (0..1u32 << 6)
+        .map(|m| {
+            let s: Vec<i8> = (0..6)
+                .map(|i| if (m >> i) & 1 == 1 { 1 } else { -1 })
+                .collect();
+            energy_milli(&s, &h, &j, &edges)
+        })
+        .min()
+        .unwrap();
+
+    let sampler = TorusSampler::open(0).unwrap();
+    let params = SampleParams {
+        num_reads: 64,
+        num_sweeps: 2_000,
+        seed: 7,
+        ..SampleParams::default()
+    };
+    let a = sampler.sample(&graph, &params).unwrap();
+    assert_eq!(a.len(), 64);
+    assert_eq!(a.iter().map(|r| r.energy_milli).min(), Some(best));
+
+    let b = sampler.sample(&graph, &params).unwrap();
+    assert_eq!(
+        a.iter().map(|r| &r.spins).collect::<Vec<_>>(),
+        b.iter().map(|r| &r.spins).collect::<Vec<_>>(),
+        "same seed must produce identical reads"
+    );
+}
+
+#[test]
+fn shared_and_global_storage_match_on_2d_torus() {
+    let mut sampler = TorusSampler::open(0).unwrap();
+
+    // Without fields: Shared vs Global AND all widths (< 32, == 32, > 32)
+    // must match bit-identically because edge classes and DWT are width-invariant.
+    let graph_no_h = make_2d_torus(16, 0.0, 42);
+    assert_eq!(
+        sampler.storage_for(graph_no_h.num_nodes()),
+        TorusStorage::Shared
+    );
+    let params = SampleParams {
+        num_reads: 64,
+        num_sweeps: 1_000,
+        seed: 19,
+        ..SampleParams::default()
+    };
+
+    sampler.force_width = Some(256);
+    sampler.force_storage = Some(TorusStorage::Shared);
+    let reference = sampler.sample(&graph_no_h, &params).unwrap();
+
+    for width in [8usize, 16, 32, 256] {
+        sampler.force_width = Some(width);
+        for storage in [TorusStorage::Shared, TorusStorage::Global] {
+            sampler.force_storage = Some(storage);
+            let got = sampler.sample(&graph_no_h, &params).unwrap();
+            assert_eq!(reference.len(), got.len());
+            for (i, (a, b)) in reference.iter().zip(&got).enumerate() {
+                assert_eq!(
+                    a.energy_milli, b.energy_milli,
+                    "no-field energy mismatch on read {i} (width={width}, storage={storage:?})"
+                );
+                assert_eq!(
+                    a.spins, b.spins,
+                    "no-field spin mismatch on read {i} (width={width}, storage={storage:?})"
+                );
+            }
+        }
+    }
+
+    // With fields: exercises the per-trial torque reduction. For every width
+    // (< 32 sub-SIMD, == 32 single-SIMD, > 32 multi-SIMD), Shared (1 trial/TG)
+    // and Global (multiple trials/TG) must match bit-identically, proving no
+    // cross-trial reduction bleed when width < 32.
+    let graph_with_h = make_2d_torus(16, 0.25, 43);
+    for width in [8usize, 16, 32, 256] {
+        sampler.force_width = Some(width);
+        sampler.force_storage = Some(TorusStorage::Shared);
+        let smem = sampler.sample(&graph_with_h, &params).unwrap();
+
+        sampler.force_storage = Some(TorusStorage::Global);
+        let global = sampler.sample(&graph_with_h, &params).unwrap();
+
+        assert_eq!(smem.len(), global.len());
+        for (i, (a, b)) in smem.iter().zip(&global).enumerate() {
+            assert_eq!(
+                a.energy_milli, b.energy_milli,
+                "field energy mismatch on read {i} (width={width})"
+            );
+            assert_eq!(
+                a.spins, b.spins,
+                "field spin mismatch on read {i} (width={width})"
+            );
+        }
+    }
+}
+
+#[test]
+fn reads_stay_distinct_and_solve_2d_torus_with_and_without_fields() {
+    let sampler = TorusSampler::open(0).unwrap();
+    for field_mag in [0.0, 0.25] {
+        let graph = make_2d_torus(32, field_mag, 99);
+        let params = SampleParams {
+            num_reads: 64,
+            num_sweeps: 2_000,
+            seed: 11,
+            ..SampleParams::default()
+        };
+        let res = sampler.sample(&graph, &params).unwrap();
+        assert_eq!(res.len(), 64);
+        let unique: BTreeSet<&[i8]> = res.iter().map(|r| r.spins.as_slice()).collect();
+        assert!(
+            unique.len() >= 32,
+            "expected diverse reads on 32x32 torus (h={field_mag}), got {}",
+            unique.len()
+        );
+        // Ground energy per spin on a 2D +-J torus is near -1.40; 2,000 sweeps
+        // reliably reach below -1.25 per spin (-1,250 milli per spin).
+        let best = res.iter().map(|r| r.energy_milli).min().unwrap();
+        let threshold = -1_250 * i64::try_from(graph.num_nodes()).unwrap();
+        assert!(
+            best < threshold,
+            "unexpectedly weak energy {best} (threshold {threshold}) for h={field_mag}"
+        );
+        for r in &res {
+            assert_eq!(
+                r.energy_milli,
+                energy_milli(&r.spins, &graph.h, &graph.j, &graph.edges)
+            );
+        }
+    }
+}
+
+#[test]
+fn solves_complete_graph_past_degree_64_and_edgeless_graphs() {
+    let mut sampler = TorusSampler::open(0).unwrap();
+
+    // Ferromagnetic K_80 (degree 79 > 64): aligned spins achieve -3,160,000 milli.
+    let n = 80usize;
+    let mut edges = Vec::new();
+    let mut j = Vec::new();
+    for a in 0..n {
+        for b in (a + 1)..n {
+            edges.push((a, b));
+            j.push(-1.0);
+        }
+    }
+    let k80 = IsingGraph::new(vec![0.0; n], j, edges);
+    let params = SampleParams {
+        num_reads: 32,
+        num_sweeps: 500,
+        seed: 3,
+        ..SampleParams::default()
+    };
+    let res = sampler.sample(&k80, &params).unwrap();
+    let n_i64 = i64::try_from(n).unwrap();
+    let expected = -(n_i64 * (n_i64 - 1) / 2) * 1000;
+    assert_eq!(res.iter().map(|r| r.energy_milli).min(), Some(expected));
+
+    // Edgeless field-only graph: all spins align opposite to h.
+    let edgeless = IsingGraph::new(vec![1.0, -2.0, 0.5, -0.5], Vec::new(), Vec::new());
+    let res_e = sampler.sample(&edgeless, &params).unwrap();
+    assert_eq!(res_e.iter().map(|r| r.energy_milli).min(), Some(-4000));
+
+    // Boundary shapes: n == 0, n == 1, num_reads == 0, num_sweeps == 0.
+    let empty_graph = IsingGraph::new(Vec::new(), Vec::new(), Vec::new());
+    let res_empty = sampler.sample(&empty_graph, &params).unwrap();
+    assert_eq!(res_empty.len(), 32);
+    assert!(res_empty
+        .iter()
+        .all(|r| r.spins.is_empty() && r.energy_milli == 0));
+
+    let single = IsingGraph::new(vec![1.5], Vec::new(), Vec::new());
+    let res_one = sampler
+        .sample(
+            &single,
+            &SampleParams {
+                num_reads: 8,
+                num_sweeps: 0,
+                seed: 1,
+                ..SampleParams::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(res_one.len(), 8);
+    for r in &res_one {
+        assert_eq!(r.spins.len(), 1);
+        assert_eq!(
+            r.energy_milli,
+            energy_milli(&r.spins, &single.h, &single.j, &single.edges)
+        );
+    }
+    assert_eq!(res_one.iter().map(|r| r.energy_milli).min(), Some(-1500));
+
+    let zero_reads = sampler
+        .sample(
+            &single,
+            &SampleParams {
+                num_reads: 0,
+                num_sweeps: 10,
+                seed: 1,
+                ..SampleParams::default()
+            },
+        )
+        .unwrap();
+    assert!(zero_reads.is_empty());
+
+    // Capacity check refuses when device limits are too small before allocation.
+    sampler.limits = DeviceLimits {
+        memory_bytes: 64,
+        max_buffer_bytes: 64,
+    };
+    let err = sampler.sample(&k80, &params).unwrap_err();
+    assert!(matches!(err, SampleError::Capacity), "got {err:?}");
+}
+
+#[test]
+fn multi_chunk_launches_match_single_launch() {
+    let graph = make_2d_torus(16, 0.2, 77);
+    let mut sampler = TorusSampler::open(0).unwrap();
+    let params = SampleParams {
+        num_reads: 32,
+        num_sweeps: 1_000,
+        seed: 5,
+        ..SampleParams::default()
+    };
+    for storage in [TorusStorage::Shared, TorusStorage::Global] {
+        sampler.force_storage = Some(storage);
+        let single = sampler
+            .sample_with_chunk(&graph, &params, Some(1_000))
+            .unwrap();
+        let chunked = sampler
+            .sample_with_chunk(&graph, &params, Some(250))
+            .unwrap();
+        assert_eq!(single.len(), chunked.len());
+        for (i, (a, b)) in single.iter().zip(&chunked).enumerate() {
+            assert_eq!(
+                a.energy_milli, b.energy_milli,
+                "chunk mismatch on read {i} ({storage:?})"
+            );
+            assert_eq!(
+                a.spins, b.spins,
+                "chunk spin mismatch on read {i} ({storage:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn threadgroup_boundary_switches_cleanly_at_8128_nodes() {
+    let sampler = TorusSampler::open(0).unwrap();
+    assert_eq!(sampler.max_dyn_smem(), 32_512);
+    assert_eq!(sampler.storage_for(8_128), TorusStorage::Shared);
+    assert_eq!(sampler.storage_for(8_129), TorusStorage::Global);
+
+    let params = SampleParams {
+        num_reads: 8,
+        num_sweeps: 2,
+        seed: 123,
+        ..SampleParams::default()
+    };
+    for n in [8_128usize, 8_129] {
+        let graph = make_ring(n);
+        let res = sampler.sample(&graph, &params).unwrap();
+        assert_eq!(res.len(), 8);
+        for r in &res {
+            assert_eq!(r.spins.len(), n);
+            assert!(r.spins.iter().all(|&s| s == 1 || s == -1));
+            assert_eq!(
+                r.energy_milli,
+                energy_milli(&r.spins, &graph.h, &graph.j, &graph.edges),
+                "host energy mismatch at N={n}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "long-tests"),
+    ignore = "over 10 s in a debug build: run with --features long-tests"
+)]
+fn long_sweep_chunks_stay_under_watchdog_ceiling() {
+    let graph = make_advantage2_graph(42);
+    let sampler = TorusSampler::open(0).unwrap();
+    let params = SampleParams {
+        num_reads: 64,
+        num_sweeps: 20_000,
+        seed: 7,
+        ..SampleParams::default()
+    };
+
+    let (res, timings) = sampler
+        .sample_with_chunk_timings(&graph, &params, None)
+        .unwrap();
+    assert_eq!(res.len(), 64);
+    assert!(
+        !timings.anneal_gpu_ms.is_empty(),
+        "expected at least one anneal chunk"
+    );
+
+    let mut sorted = timings.anneal_gpu_ms.clone();
+    sorted.sort_by(f64::total_cmp);
+    let min_ms = sorted[0];
+    let median_ms = sorted[sorted.len() / 2];
+    let max_ms = *sorted.last().unwrap();
+    let _ = writeln!(
+        io::stdout(),
+        "torus 4577-node 20k-sweep 64-read chunks={}: anneal min={min_ms:.2}ms median={median_ms:.2}ms max={max_ms:.2}ms, bisect={:.2}ms",
+        timings.anneal_gpu_ms.len(),
+        timings.bisect_gpu_ms,
+    );
+
+    for (idx, &ms) in timings.anneal_gpu_ms.iter().enumerate() {
+        assert!(
+            ms < 400.0,
+            "anneal chunk {idx} took {ms:.2} ms (watchdog ceiling 400 ms)"
+        );
+    }
+    assert!(
+        timings.bisect_gpu_ms < 400.0,
+        "bisect pass took {:.2} ms (watchdog ceiling 400 ms)",
+        timings.bisect_gpu_ms
+    );
+    for r in &res {
+        assert_eq!(
+            r.energy_milli,
+            energy_milli(&r.spins, &graph.h, &graph.j, &graph.edges)
+        );
+    }
+}
