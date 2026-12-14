@@ -29,6 +29,7 @@ use quip_solver_core::{
     BackendIdentity, IsingGraph, ModelLimits, OpenError, SampleError, SampleParams, Sampler,
     SamplerResult, EXACT_COEFFICIENTS_FEATURE,
 };
+use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -45,6 +46,16 @@ pub const BISECTORS: u32 = 100;
 /// - `Global`, 64 reads: 39.29–42.87 ms/1k sweeps (~232 ms per chunk)
 /// - `Global`, 256 reads: 131.43–135.19 ms/1k sweeps (~183 ms per chunk)
 pub const WORK_PER_LAUNCH: usize = 16_000_000_000;
+/// Equivalent edge/node work units charged per edge-colour class barrier
+/// (`threadgroup_barrier` inside the colour loop) when sizing launch chunks.
+///
+/// Calibrated on Apple M4 Max on a 4,577-node star (4,576 colours) and the
+/// 4,577-node Advantage2 graph (26 colours) so both stay in the ~150–250 ms
+/// target band (strictly below the 400 ms macOS GPU watchdog ceiling) across
+/// `Shared` and `Global` storage.
+const COLOUR_BARRIER_WORK: usize = 384;
+/// Required Metal SIMD execution width for both annealing kernels.
+const TORUS_SIMD_WIDTH: usize = 32;
 /// Dual-window twist period in sweeps.
 pub const DWT_PERIOD: u32 = 3;
 /// Sweeps at or below which [`schedule`] holds the short-trial parameters.
@@ -83,12 +94,67 @@ pub const TORUS_LIMITS: ModelLimits = ModelLimits {
     exact_resolution_milli: Some(1),
 };
 
+/// Checked Metal buffer footprint for one Torus solve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TorusFootprint {
+    x_bytes: usize,
+    ghost_bytes: usize,
+    e_bytes: usize,
+}
+
+/// Compute the exact Metal buffer footprint for `(n, m, reads, padded_trials,
+/// colours)` and check every individual buffer against `limits.max_buffer_bytes`
+/// and the aggregate against `limits.usable_bytes()`.
+fn torus_footprint(
+    n: usize,
+    m: usize,
+    reads: usize,
+    padded_trials: usize,
+    colours: usize,
+    limits: &DeviceLimits,
+) -> Option<TorusFootprint> {
+    let src_bytes = m.max(1).checked_mul(4)?;
+    let dst_bytes = m.max(1).checked_mul(4)?;
+    let weight_bytes = m.max(1).checked_mul(4)?;
+    let cstart_bytes = colours.checked_add(1)?.checked_mul(4)?;
+    let h_bytes = n.checked_mul(4)?;
+    let x_bytes = padded_trials.checked_mul(n)?.checked_mul(4)?;
+    let ghost_bytes = padded_trials.checked_mul(4)?;
+    let e_bytes = reads.checked_mul(BISECTORS as usize)?.checked_mul(4)?;
+
+    let all = [
+        src_bytes,
+        dst_bytes,
+        weight_bytes,
+        cstart_bytes,
+        h_bytes,
+        x_bytes,
+        ghost_bytes,
+        e_bytes,
+    ];
+    if all.into_iter().any(|b| b > limits.max_buffer_bytes) {
+        return None;
+    }
+    let total_bytes = all.into_iter().try_fold(0usize, usize::checked_add)?;
+    if total_bytes > limits.usable_bytes() {
+        return None;
+    }
+    Some(TorusFootprint {
+        x_bytes,
+        ghost_bytes,
+        e_bytes,
+    })
+}
+
 /// Backend identity for `quip-metal-torus` on a device with `limits`,
 /// optionally capped by `--max-nodes`.
 ///
-/// The angle buffer holds `max_reads * n * 4` bytes; `max_nodes` and
-/// `max_edges` are bounded by usable device memory and the single-buffer limit
-/// so `--capabilities` and session admission agree.
+/// `max_nodes` and `max_edges` are derived from the same checked
+/// [`torus_footprint`] model used by runtime admission at
+/// `TORUS_ADAPT.max_reads` (256), accounting for every buffer (`angles`,
+/// `ghost`, `bisector_energies`, `colour_offsets`, `h`, and edge arrays) so
+/// every model within `(max_nodes, max_edges)` fits both `limits.usable_bytes()`
+/// and `limits.max_buffer_bytes`.
 ///
 /// # Errors
 ///
@@ -100,9 +166,44 @@ pub fn metal_torus_identity(
 ) -> Result<BackendIdentity, CapacityError> {
     let usable = limits.usable_bytes();
     let max_reads = TORUS_ADAPT.max_reads as usize;
-    let angle_per_node = max_reads.saturating_mul(4).max(1);
-    let per_node = angle_per_node.saturating_add(4);
-    let fit_nodes = (usable / per_node)
+    let angle_per_node = max_reads
+        .checked_mul(4)
+        .ok_or(CapacityError::Nodes { max: 0 })?;
+    let per_node = angle_per_node
+        .checked_add(4)
+        .ok_or(CapacityError::Nodes { max: 0 })?;
+    // Worst-case per-edge footprint: eu (4 B) + ev (4 B) + ej (4 B) + up to
+    // one cstart entry per edge (4 B) = 16 B/edge.
+    let per_edge = 16usize;
+
+    let ghost_bytes = max_reads
+        .checked_mul(4)
+        .ok_or(CapacityError::Nodes { max: 0 })?;
+    let e_bytes = max_reads
+        .checked_mul(BISECTORS as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(CapacityError::Nodes { max: 0 })?;
+    let fixed_bytes = ghost_bytes
+        .checked_add(e_bytes)
+        .and_then(|v| v.checked_add(4))
+        .ok_or(CapacityError::Nodes { max: 0 })?;
+
+    if ghost_bytes > limits.max_buffer_bytes
+        || e_bytes > limits.max_buffer_bytes
+        || 4 > limits.max_buffer_bytes
+        || usable < fixed_bytes
+    {
+        return Err(CapacityError::Nodes { max: 0 });
+    }
+    let rem = usable - fixed_bytes;
+    if rem < per_node.saturating_add(per_edge) {
+        return Err(CapacityError::Nodes { max: 0 });
+    }
+
+    // Split remaining memory between node buffers and edge/colour buffers so
+    // any combined (max_nodes, max_edges) model fits at max_reads.
+    let node_budget = (rem / 2).max(per_node).min(rem - per_edge);
+    let fit_nodes = (node_budget / per_node)
         .min(limits.max_buffer_bytes / angle_per_node)
         .min(u32::MAX as usize);
     if fit_nodes == 0 {
@@ -115,14 +216,23 @@ pub fn metal_torus_identity(
         Some(cap) => cap,
         None => fit_nodes,
     };
-    // Edge buffers hold eu (4 B), ev (4 B), ej (4 B) = 12 bytes per edge total,
-    // and 4 bytes per edge in each individual buffer.
-    let fit_edges = (usable / 12)
-        .min(limits.max_buffer_bytes / 4)
+
+    let edge_budget = rem.saturating_sub(nodes.saturating_mul(per_node));
+    // cstart has (colours + 1) entries <= (m + 1) entries, so (m + 1) * 4 <= max_buffer_bytes.
+    let fit_edges = (edge_budget / per_edge)
+        .min((limits.max_buffer_bytes / 4).saturating_sub(1))
         .min(u32::MAX as usize);
     if fit_edges == 0 {
         return Err(CapacityError::Nodes { max: 0 });
     }
+
+    // Verify both advertised corners against the exact runtime footprint check.
+    if torus_footprint(nodes, fit_edges, max_reads, max_reads, fit_edges, limits).is_none()
+        || torus_footprint(nodes, 0, max_reads, max_reads, 0, limits).is_none()
+    {
+        return Err(CapacityError::Nodes { max: 0 });
+    }
+
     Ok(BackendIdentity {
         backend: Backend::Metal,
         algorithm: Algorithm::External,
@@ -153,7 +263,18 @@ pub fn host_torus_identity(cap: Option<usize>) -> Result<BackendIdentity, ExitCo
 /// nodes and `m` edges: at least 1 and at most 10,000.
 #[must_use]
 pub fn chunk_sweeps(reads: usize, n: usize, m: usize) -> usize {
-    let per_sweep = reads.max(1).saturating_mul(n.saturating_add(m)).max(1);
+    chunk_sweeps_for_colours(reads, n, m, 0)
+}
+
+/// Sweeps per command-buffer launch accounting for `colours` sequential
+/// colour-class barriers per sweep.
+#[doc(hidden)]
+#[must_use]
+pub fn chunk_sweeps_for_colours(reads: usize, n: usize, m: usize, colours: usize) -> usize {
+    let work = n
+        .saturating_add(m)
+        .saturating_add(colours.saturating_mul(COLOUR_BARRIER_WORK));
+    let per_sweep = reads.max(1).saturating_mul(work).max(1);
     (WORK_PER_LAUNCH / per_sweep).clamp(1, 10_000)
 }
 
@@ -197,7 +318,49 @@ pub fn trial_width(n: usize, max_class: usize, max_threads: usize) -> usize {
         .min(cap)
 }
 
-/// Greedy proper edge colouring for arbitrary node degree.
+/// Degree-proportional per-node set of assigned edge colours (`O(deg[v])`
+/// memory, zero heap allocation for degree-1 leaves).
+enum UsedColours {
+    Empty,
+    One(usize),
+    Small(Vec<usize>),
+    Set(HashSet<usize>),
+}
+
+impl UsedColours {
+    fn contains(&self, c: usize) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(x) => *x == c,
+            Self::Small(v) => v.contains(&c),
+            Self::Set(s) => s.contains(&c),
+        }
+    }
+
+    fn insert(&mut self, c: usize) {
+        match self {
+            Self::Empty => *self = Self::One(c),
+            Self::One(x) => {
+                let first = *x;
+                *self = Self::Small(vec![first, c]);
+            }
+            Self::Small(v) => {
+                if v.len() >= 16 {
+                    let mut set: HashSet<usize> = v.iter().copied().collect();
+                    set.insert(c);
+                    *self = Self::Set(set);
+                } else {
+                    v.push(c);
+                }
+            }
+            Self::Set(s) => {
+                s.insert(c);
+            }
+        }
+    }
+}
+
+/// Greedy proper edge colouring for arbitrary node degree in `O(n + m)` space.
 ///
 /// Returns `(order, starts)` where `order[starts[c]..starts[c + 1]]` lists the
 /// original edge indices belonging to colour class `c` (a matching: no two
@@ -205,32 +368,32 @@ pub fn trial_width(n: usize, max_class: usize, max_threads: usize) -> usize {
 /// out of range `0..n` or is a self-loop.
 #[must_use]
 pub fn edge_colouring(n: usize, edges: &[(usize, usize)]) -> Option<(Vec<usize>, Vec<usize>)> {
-    let mut deg = vec![0usize; n];
     for &(a, b) in edges {
         if a >= n || b >= n || a == b {
             return None;
         }
-        deg[a] += 1;
-        deg[b] += 1;
     }
-    let max_deg = deg.iter().copied().max().unwrap_or(0);
-    // Greedy edge colouring uses at most 2 * max_deg - 1 colours.
-    let words = (2 * max_deg).max(1).div_ceil(64);
-    let mut used = vec![0u64; n.checked_mul(words)?];
+    let mut used: Vec<UsedColours> = (0..n).map(|_| UsedColours::Empty).collect();
+    let mut first_free = vec![0usize; n];
     let mut colour = Vec::with_capacity(edges.len());
     for &(a, b) in edges {
-        let mut chosen = None;
-        for w in 0..words {
-            let mask = used[a * words + w] | used[b * words + w];
-            if mask != u64::MAX {
-                let bit = mask.trailing_ones() as usize;
-                used[a * words + w] |= 1u64 << bit;
-                used[b * words + w] |= 1u64 << bit;
-                chosen = Some(w * 64 + bit);
-                break;
+        let mut c = first_free[a].max(first_free[b]);
+        while used[a].contains(c) || used[b].contains(c) {
+            c += 1;
+        }
+        used[a].insert(c);
+        used[b].insert(c);
+        if c == first_free[a] {
+            while used[a].contains(first_free[a]) {
+                first_free[a] += 1;
             }
         }
-        colour.push(chosen?);
+        if c == first_free[b] {
+            while used[b].contains(first_free[b]) {
+                first_free[b] += 1;
+            }
+        }
+        colour.push(c);
     }
     let classes = colour.iter().max().map_or(0, |c| c + 1);
     let mut order: Vec<usize> = (0..edges.len()).collect();
@@ -367,12 +530,21 @@ impl TorusSampler {
         let tg = device
             .pipeline(PipelineId::TorusAnnealTg)
             .map_err(|e| OpenError(e.to_string()))?;
-        let _ = device
+        let global = device
             .pipeline(PipelineId::TorusAnnealGlobal)
             .map_err(|e| OpenError(e.to_string()))?;
         let _ = device
             .pipeline(PipelineId::TorusBisectGlobal)
             .map_err(|e| OpenError(e.to_string()))?;
+
+        for (name, pipe) in [("torus_anneal_tg", tg), ("torus_anneal_global", global)] {
+            let simd_width = pipe.thread_execution_width() as usize;
+            if simd_width != TORUS_SIMD_WIDTH {
+                return Err(OpenError(format!(
+                    "{name} requires SIMD width {TORUS_SIMD_WIDTH}; device reported {simd_width}"
+                )));
+            }
+        }
 
         let static_tg =
             usize::try_from(tg.static_threadgroup_memory_length()).unwrap_or(SMEM_STATIC_RESERVE);
@@ -446,7 +618,69 @@ impl TorusSampler {
         chunk_override: Option<usize>,
     ) -> Result<(Vec<SamplerResult>, TorusChunkTimings), SampleError> {
         let n = graph.num_nodes();
+        let m = graph.edges.len();
         let reads = params.num_reads;
+
+        // Enforce declared read cap before any allocation or empty-graph shortcut.
+        if reads > TORUS_ADAPT.max_reads as usize {
+            return Err(SampleError::Capacity);
+        }
+
+        // Validate graph shape, coefficient finiteness, and edge endpoints
+        // before any empty-graph or zero-read shortcut (zero heap allocations).
+        if graph.j.len() != m {
+            return Err(SampleError::Declined(format!(
+                "coupling count {} does not match edge count {m}",
+                graph.j.len()
+            )));
+        }
+        for (i, &v) in graph.h.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(SampleError::Declined(format!(
+                    "non-finite local field at node {i}"
+                )));
+            }
+        }
+        for (i, &v) in graph.j.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(SampleError::Declined(format!(
+                    "non-finite coupling at edge {i}"
+                )));
+            }
+        }
+        for (i, &(u, v)) in graph.edges.iter().enumerate() {
+            if u >= n || v >= n {
+                return Err(SampleError::Declined(format!(
+                    "edge {i} ({u}, {v}) out of range for {n} nodes"
+                )));
+            }
+            if u == v {
+                return Err(SampleError::Declined(format!(
+                    "edge {i} ({u}, {v}) is a self-loop"
+                )));
+            }
+        }
+
+        // Preliminary admission before allocating duplicate-edge or colouring
+        // workspaces so oversized graphs are rejected in O(1) space.
+        if reads > 0 && n > 0 {
+            let min_colours = usize::from(m > 0);
+            let _ = torus_footprint(n, m, reads, reads, min_colours, &self.limits)
+                .ok_or(SampleError::Capacity)?;
+        }
+
+        if m > 1 {
+            let mut seen = HashSet::with_capacity(m);
+            for (i, &(u, v)) in graph.edges.iter().enumerate() {
+                let key = (u.min(v), u.max(v));
+                if !seen.insert(key) {
+                    return Err(SampleError::Declined(format!(
+                        "edge {i} ({u}, {v}) duplicates an earlier edge"
+                    )));
+                }
+            }
+        }
+
         if reads == 0 {
             return Ok((Vec::new(), TorusChunkTimings::default()));
         }
@@ -528,6 +762,9 @@ impl TorusSampler {
             .pipeline(PipelineId::TorusBisectGlobal)
             .map_err(|e| SampleError::DeviceFault(e.to_string()))?;
 
+        if anneal_pipeline.thread_execution_width() as usize != TORUS_SIMD_WIDTH {
+            return Err(SampleError::Capacity);
+        }
         let pipe_max =
             (anneal_pipeline.max_total_threads_per_threadgroup() as usize).min(GLOBAL_MAX_THREADS);
         let aligned_cap = (pipe_max / 32) * 32;
@@ -562,7 +799,7 @@ impl TorusSampler {
             (to_u32(groups)?, to_u32(tg_threads)?, to_u32(w)?, padded)
         };
 
-        let angles = padded_trials.checked_mul(n).ok_or(SampleError::Capacity)?;
+        let _ = padded_trials.checked_mul(n).ok_or(SampleError::Capacity)?;
         let pairs = reads
             .checked_mul(BISECTORS as usize)
             .ok_or(SampleError::Capacity)?;
@@ -573,52 +810,13 @@ impl TorusSampler {
         let trials_u32 = to_u32(reads)?;
         let _ = to_u32(pairs)?;
 
-        // Check every individual buffer size and total footprint before
-        // allocating any Metal buffer.
-        let src_bytes = eu
-            .len()
-            .max(1)
-            .checked_mul(4)
+        // Check every individual buffer size and total footprint via the
+        // shared admission helper before allocating any Metal buffer.
+        let footprint = torus_footprint(n, m, reads, padded_trials, colours, &self.limits)
             .ok_or(SampleError::Capacity)?;
-        let dst_bytes = ev
-            .len()
-            .max(1)
-            .checked_mul(4)
-            .ok_or(SampleError::Capacity)?;
-        let weight_bytes = ej
-            .len()
-            .max(1)
-            .checked_mul(4)
-            .ok_or(SampleError::Capacity)?;
-        let cstart_bytes = cstart.len().checked_mul(4).ok_or(SampleError::Capacity)?;
-        let h_bytes = h.len().checked_mul(4).ok_or(SampleError::Capacity)?;
-        let x_bytes = angles.checked_mul(4).ok_or(SampleError::Capacity)?;
-        let ghost_bytes = padded_trials.checked_mul(4).ok_or(SampleError::Capacity)?;
-        let e_bytes = pairs.checked_mul(4).ok_or(SampleError::Capacity)?;
-
-        let all_buffer_bytes = [
-            src_bytes,
-            dst_bytes,
-            weight_bytes,
-            cstart_bytes,
-            h_bytes,
-            x_bytes,
-            ghost_bytes,
-            e_bytes,
-        ];
-        if all_buffer_bytes
-            .into_iter()
-            .any(|b| b > self.limits.max_buffer_bytes)
-        {
-            return Err(SampleError::Capacity);
-        }
-        let required_bytes = all_buffer_bytes
-            .into_iter()
-            .try_fold(0usize, usize::checked_add)
-            .ok_or(SampleError::Capacity)?;
-        if required_bytes > self.limits.usable_bytes() {
-            return Err(SampleError::Capacity);
-        }
+        let x_bytes = footprint.x_bytes;
+        let ghost_bytes = footprint.ghost_bytes;
+        let e_bytes = footprint.e_bytes;
 
         let guard = self
             .launch_lock
@@ -670,7 +868,7 @@ impl TorusSampler {
         let seed_hi = (params.seed >> 32) as u32;
 
         let chunk = chunk_override
-            .unwrap_or_else(|| chunk_sweeps(padded_trials, n, graph.edges.len()))
+            .unwrap_or_else(|| chunk_sweeps_for_colours(padded_trials, n, m, colours))
             .max(1);
 
         let mut timings = TorusChunkTimings::default();
@@ -880,6 +1078,28 @@ mod tests {
     }
 
     #[test]
+    fn colouring_handles_high_degree_star_in_linear_space() {
+        let n = 50_000usize;
+        let edges: Vec<(usize, usize)> = (1..n).map(|v| (0, v)).collect();
+        let (order, starts) = edge_colouring(n, &edges).unwrap();
+        assert_eq!(order.len(), edges.len());
+        assert_eq!(starts.len(), n);
+        for c in 0..starts.len() - 1 {
+            assert_eq!(
+                starts[c + 1] - starts[c],
+                1,
+                "each star edge must occupy its own colour class"
+            );
+        }
+        let mut seen = vec![false; edges.len()];
+        for &k in &order {
+            assert!(!seen[k], "duplicate edge index {k}");
+            seen[k] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
     fn schedule_is_continuous_and_monotone_in_sweeps() {
         assert_eq!(schedule(1_000), (25.0, 1.0));
         assert_eq!(schedule(SCHEDULE_SHORT_SWEEPS), (25.0, 1.0));
@@ -920,6 +1140,38 @@ mod tests {
     fn chunk_sweeps_clamps_into_range() {
         assert_eq!(chunk_sweeps(1, 1, 0), 10_000);
         assert_eq!(chunk_sweeps(1_000_000, 1_000_000, 1_000_000), 1);
+        let star_without_barriers = chunk_sweeps(64, 4_577, 4_576);
+        let star_with_barriers = chunk_sweeps_for_colours(64, 4_577, 4_576, 4_576);
+        assert!(
+            star_with_barriers < star_without_barriers,
+            "high colour count must reduce chunk sweeps ({star_with_barriers} vs {star_without_barriers})"
+        );
+    }
+
+    #[test]
+    fn advertised_identity_corners_pass_runtime_footprint_admission() {
+        let max_reads = TORUS_ADAPT.max_reads as usize;
+        let tight = DeviceLimits {
+            memory_bytes: 1_310_720,
+            max_buffer_bytes: 1_310_720,
+        };
+        let buffer_capped = DeviceLimits {
+            memory_bytes: 8usize << 30,
+            max_buffer_bytes: 2usize << 20,
+        };
+        for limits in [tight, test_limits(), buffer_capped] {
+            let id = metal_torus_identity(&limits, None).unwrap();
+            let max_n = id.max_nodes as usize;
+            let max_m = id.max_edges as usize;
+            assert!(
+                torus_footprint(max_n, 0, max_reads, max_reads, 0, &limits).is_some(),
+                "edgeless corner (max_nodes={max_n}, 0) failed admission under {limits:?}"
+            );
+            assert!(
+                torus_footprint(max_n, max_m, max_reads, max_reads, max_m, &limits).is_some(),
+                "combined corner (max_nodes={max_n}, max_edges={max_m}) failed admission under {limits:?}"
+            );
+        }
     }
 
     #[test]
