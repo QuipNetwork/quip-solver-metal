@@ -298,6 +298,7 @@ enum SplitKind {
     Aglais120Checkpoint,
     ExcludedLegacy,
     SupersededAglais120,
+    ExcludedUnsupportedV1Aglais120,
 }
 
 #[derive(Clone, Debug)]
@@ -354,8 +355,12 @@ fn discover_splits(root: &Path) -> Result<Vec<DiscoveredSplit>, String> {
             SplitKind::ExcludedLegacy
         } else if has_qblocks && has_decoded {
             SplitKind::Aglais120Checkpoint
-        } else if has_aglais120_checkpoint && name.starts_with("aglais-120_") {
-            SplitKind::SupersededAglais120
+        } else if name.starts_with("aglais-120_") {
+            if has_aglais120_checkpoint {
+                SplitKind::SupersededAglais120
+            } else {
+                SplitKind::ExcludedUnsupportedV1Aglais120
+            }
         } else {
             SplitKind::StandardV1
         };
@@ -866,6 +871,8 @@ struct KeyRow {
     split: String,
     solver: String,
     qblock_id: u64,
+    reads: Option<usize>,
+    sweeps: Option<usize>,
 }
 
 #[cfg(feature = "measurements")]
@@ -894,9 +901,68 @@ struct ReplayRecord {
 
 type CompletedKey = (String, String, u64);
 
-/// Read existing JSONL output for resumability. If a crashed run left a truncated
-/// trailing line, warn and truncate back to the last complete valid newline.
-fn load_completed_keys(path: &Path) -> Result<HashSet<CompletedKey>, String> {
+fn canonicalize_or_parent(path: &Path) -> Result<PathBuf, String> {
+    match fs::canonicalize(path) {
+        Ok(canon) => Ok(canon),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            match path.file_name() {
+                Some(name) => Ok(canon_parent.join(name)),
+                None => Ok(canon_parent),
+            }
+        }
+        Err(err) => Err(format!("canonicalize {}: {err}", path.display())),
+    }
+}
+
+fn validate_output_path(out: &Path, splits: &[DiscoveredSplit]) -> Result<(), String> {
+    let canon_out = canonicalize_or_parent(out)?;
+    for split in splits {
+        if let Ok(canon_dir) = fs::canonicalize(&split.dir) {
+            if canon_out == canon_dir {
+                return Err(format!(
+                    "QUIP_QBLOCKS_OUT ({}) matches discovered split directory {}",
+                    out.display(),
+                    split.dir.display()
+                ));
+            }
+        }
+        let mut candidates = vec![
+            split.dir.join("qblocks.json"),
+            split.dir.join("decoded-storage.json"),
+            split.dir.join("blocks.jsonl"),
+        ];
+        if let Ok(entries) = fs::read_dir(&split.dir) {
+            for entry in entries.filter_map(Result::ok) {
+                candidates.push(entry.path());
+            }
+        }
+        for candidate in candidates {
+            if let Ok(canon_in) = fs::canonicalize(&candidate) {
+                if canon_out == canon_in {
+                    return Err(format!(
+                        "refusing to use discovered archive input path {} as QUIP_QBLOCKS_OUT",
+                        out.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read existing JSONL output for resumability. If a crashed run left a valid
+/// unterminated final record, restore its trailing newline. If a crashed run
+/// left a genuinely incomplete EOF partial line (`!ends_with('\n') && err.is_eof()`),
+/// warn and truncate back to the last complete valid newline.
+fn load_completed_keys(
+    path: &Path,
+    expected_params: &HashMap<String, (usize, usize)>,
+) -> Result<HashSet<CompletedKey>, String> {
     if !path.exists() {
         return Ok(HashSet::new());
     }
@@ -908,6 +974,7 @@ fn load_completed_keys(path: &Path) -> Result<HashSet<CompletedKey>, String> {
     let mut last_valid_offset = 0u64;
     let mut line_no = 0usize;
     let mut truncated_tail = false;
+    let mut needs_trailing_newline = false;
 
     loop {
         line_buf.clear();
@@ -927,16 +994,33 @@ fn load_completed_keys(path: &Path) -> Result<HashSet<CompletedKey>, String> {
         }
         match serde_json::from_str::<KeyRow>(trimmed) {
             Ok(row) => {
+                if let Some(&(exp_reads, exp_sweeps)) = expected_params.get(&row.solver) {
+                    if row.reads != Some(exp_reads) || row.sweeps != Some(exp_sweeps) {
+                        return Err(format!(
+                            "resume file {} line {line_no} has solver={} with reads={:?}, sweeps={:?}, \
+                             which conflicts with configured reads={exp_reads}, sweeps={exp_sweeps}; \
+                             use a separate QUIP_QBLOCKS_OUT",
+                            path.display(),
+                            row.solver,
+                            row.reads,
+                            row.sweeps
+                        ));
+                    }
+                }
                 keys.insert((row.split, row.solver, row.qblock_id));
                 last_valid_offset = byte_offset;
+                if !line_buf.ends_with('\n') {
+                    needs_trailing_newline = true;
+                }
             }
             Err(err) => {
-                // Peek whether any further bytes exist; only tolerate a corrupted trailing line.
+                // Only tolerate a genuinely incomplete EOF partial line:
+                // must be the final line, lack a trailing '\n', and fail with is_eof().
                 let mut probe = String::new();
                 let next_bytes = reader
                     .read_line(&mut probe)
                     .map_err(|e| format!("read {}: {e}", path.display()))?;
-                if next_bytes == 0 {
+                if next_bytes == 0 && !line_buf.ends_with('\n') && err.is_eof() {
                     let _ = writeln!(
                         io::stderr().lock(),
                         "WARN: ignoring truncated trailing JSONL line {line_no} at byte {line_start} in {}: {err}",
@@ -946,7 +1030,7 @@ fn load_completed_keys(path: &Path) -> Result<HashSet<CompletedKey>, String> {
                     break;
                 }
                 return Err(format!(
-                    "corrupt interior JSONL line {line_no} in {}: {err}",
+                    "corrupt JSONL line {line_no} in {}: {err}",
                     path.display()
                 ));
             }
@@ -960,6 +1044,15 @@ fn load_completed_keys(path: &Path) -> Result<HashSet<CompletedKey>, String> {
             .map_err(|e| format!("open {} for truncation: {e}", path.display()))?;
         file.set_len(last_valid_offset)
             .map_err(|e| format!("truncate {}: {e}", path.display()))?;
+    } else if needs_trailing_newline {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("open {} to restore trailing newline: {e}", path.display()))?;
+        file.write_all(b"\n")
+            .map_err(|e| format!("write trailing newline to {}: {e}", path.display()))?;
+        file.flush()
+            .map_err(|e| format!("flush {}: {e}", path.display()))?;
     }
 
     Ok(keys)
@@ -998,15 +1091,20 @@ fn append_records(path: &Path, records: &[ReplayRecord]) -> Result<(), String> {
 // GPU replay driver (`measurements` feature)
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "measurements")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SolverKind {
     Msa,
     Torus,
 }
 
-#[cfg(feature = "measurements")]
 impl SolverKind {
+    #[cfg_attr(
+        not(feature = "measurements"),
+        expect(
+            dead_code,
+            reason = "as_str is invoked by the measurements replay driver"
+        )
+    )]
     const fn as_str(self) -> &'static str {
         match self {
             Self::Msa => "msa",
@@ -1023,7 +1121,13 @@ impl SolverKind {
     }
 }
 
-#[cfg(feature = "measurements")]
+#[cfg_attr(
+    not(feature = "measurements"),
+    expect(
+        dead_code,
+        reason = "ReplayConfig fields are read by the measurements replay driver"
+    )
+)]
 #[derive(Debug)]
 struct ReplayConfig {
     root: PathBuf,
@@ -1040,18 +1144,33 @@ struct ReplayConfig {
     torus_reads: usize,
 }
 
-#[cfg(feature = "measurements")]
 impl ReplayConfig {
+    #[cfg_attr(
+        not(feature = "measurements"),
+        expect(
+            dead_code,
+            reason = "from_env is invoked by qblocks_database_replay under measurements"
+        )
+    )]
     fn from_env() -> Result<Self, String> {
-        let root = std::env::var("QUIP_QBLOCKS_ROOT")
-            .map(PathBuf::from)
-            .map_err(|_| "QUIP_QBLOCKS_ROOT is required".to_owned())?;
-        let out = std::env::var("QUIP_QBLOCKS_OUT")
-            .map(PathBuf::from)
-            .map_err(|_| "QUIP_QBLOCKS_OUT is required".to_owned())?;
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
 
-        let solvers = match std::env::var("QUIP_QBLOCKS_SOLVERS") {
-            Ok(raw) if !raw.trim().is_empty() => raw
+    fn from_lookup<F>(lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let root = lookup("QUIP_QBLOCKS_ROOT")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "QUIP_QBLOCKS_ROOT is required".to_owned())?;
+        let out = lookup("QUIP_QBLOCKS_OUT")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "QUIP_QBLOCKS_OUT is required".to_owned())?;
+
+        let solvers = match lookup("QUIP_QBLOCKS_SOLVERS") {
+            Some(raw) if !raw.trim().is_empty() => raw
                 .split(',')
                 .filter(|s| !s.trim().is_empty())
                 .map(SolverKind::parse)
@@ -1062,8 +1181,7 @@ impl ReplayConfig {
             return Err("QUIP_QBLOCKS_SOLVERS selected no solvers".to_owned());
         }
 
-        let splits_filter = std::env::var("QUIP_QBLOCKS_SPLITS")
-            .ok()
+        let splits_filter = lookup("QUIP_QBLOCKS_SPLITS")
             .filter(|s| !s.trim().is_empty())
             .map(|raw| {
                 raw.split(',')
@@ -1073,8 +1191,8 @@ impl ReplayConfig {
             });
 
         let parse_opt_usize = |name: &str| -> Result<Option<usize>, String> {
-            match std::env::var(name) {
-                Ok(raw) if !raw.trim().is_empty() => raw
+            match lookup(name) {
+                Some(raw) if !raw.trim().is_empty() => raw
                     .trim()
                     .parse::<usize>()
                     .map(Some)
@@ -1082,19 +1200,25 @@ impl ReplayConfig {
                 _ => Ok(None),
             }
         };
-        let parse_usize = |name: &str, default: usize| -> Result<usize, String> {
-            Ok(parse_opt_usize(name)?.unwrap_or(default))
+        let parse_opt_positive_usize = |name: &str| -> Result<Option<usize>, String> {
+            let val = parse_opt_usize(name)?;
+            if val == Some(0) {
+                return Err(format!("{name} must be >= 1"));
+            }
+            Ok(val)
+        };
+        let parse_positive_usize = |name: &str, default: usize| -> Result<usize, String> {
+            Ok(parse_opt_positive_usize(name)?.unwrap_or(default))
         };
 
-        let stride = parse_opt_usize("QUIP_QBLOCKS_STRIDE")?;
-        if stride == Some(0) {
-            return Err("QUIP_QBLOCKS_STRIDE must be >= 1".to_owned());
+        let stride = parse_opt_positive_usize("QUIP_QBLOCKS_STRIDE")?;
+        let sample_n = parse_opt_positive_usize("QUIP_QBLOCKS_SAMPLE_N")?;
+        if stride.is_some() && sample_n.is_some() {
+            return Err(
+                "QUIP_QBLOCKS_STRIDE and QUIP_QBLOCKS_SAMPLE_N cannot be set simultaneously"
+                    .to_owned(),
+            );
         }
-        let sample_n = parse_opt_usize("QUIP_QBLOCKS_SAMPLE_N")?;
-        if sample_n == Some(0) {
-            return Err("QUIP_QBLOCKS_SAMPLE_N must be >= 1".to_owned());
-        }
-        let msa_batch = parse_usize("QUIP_QBLOCKS_MSA_BATCH", 80)?.max(1);
 
         Ok(Self {
             root,
@@ -1104,13 +1228,96 @@ impl ReplayConfig {
             limit: parse_opt_usize("QUIP_QBLOCKS_LIMIT")?,
             stride,
             sample_n,
-            msa_sweeps: parse_usize("QUIP_QBLOCKS_MSA_SWEEPS", 4_096)?,
-            msa_reads: parse_usize("QUIP_QBLOCKS_MSA_READS", 64)?,
-            msa_batch,
-            torus_sweeps: parse_usize("QUIP_QBLOCKS_TORUS_SWEEPS", 2_000)?,
-            torus_reads: parse_usize("QUIP_QBLOCKS_TORUS_READS", 64)?,
+            msa_sweeps: parse_positive_usize("QUIP_QBLOCKS_MSA_SWEEPS", 4_096)?,
+            msa_reads: parse_positive_usize("QUIP_QBLOCKS_MSA_READS", 64)?,
+            msa_batch: parse_positive_usize("QUIP_QBLOCKS_MSA_BATCH", 80)?,
+            torus_sweeps: parse_positive_usize("QUIP_QBLOCKS_TORUS_SWEEPS", 2_000)?,
+            torus_reads: parse_positive_usize("QUIP_QBLOCKS_TORUS_READS", 64)?,
         })
     }
+
+    #[cfg_attr(
+        not(feature = "measurements"),
+        expect(
+            dead_code,
+            reason = "expected_solver_params is invoked by qblocks_database_replay under measurements"
+        )
+    )]
+    fn expected_solver_params(&self) -> HashMap<String, (usize, usize)> {
+        let mut map = HashMap::new();
+        for &solver in &self.solvers {
+            match solver {
+                SolverKind::Msa => {
+                    map.insert("msa".to_owned(), (self.msa_reads, self.msa_sweeps));
+                }
+                SolverKind::Torus => {
+                    map.insert("torus".to_owned(), (self.torus_reads, self.torus_sweeps));
+                }
+            }
+        }
+        map
+    }
+}
+
+fn select_active_splits(
+    splits: Vec<DiscoveredSplit>,
+    splits_filter: Option<&[String]>,
+) -> Result<Vec<DiscoveredSplit>, String> {
+    let mut candidate_active = Vec::new();
+    for split in splits {
+        match split.kind {
+            SplitKind::ExcludedLegacy => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "WARN: skipping ExcludedLegacy split {} ({})",
+                    split.name,
+                    split.dir.display()
+                );
+            }
+            SplitKind::SupersededAglais120 => {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "INFO: skipping superseded v1 split {} (covered by aglais-120 checkpoint)",
+                    split.name
+                );
+            }
+            SplitKind::ExcludedUnsupportedV1Aglais120 => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "WARN: skipping unsupported v1 aglais-120 split {} (requires decoded-storage.json checkpoint)",
+                    split.name
+                );
+            }
+            SplitKind::StandardV1 | SplitKind::Aglais120Checkpoint => {
+                candidate_active.push(split);
+            }
+        }
+    }
+
+    let active_splits = if let Some(allowed) = splits_filter {
+        let unmatched: Vec<&str> = allowed
+            .iter()
+            .filter(|req| !candidate_active.iter().any(|s| s.name == **req))
+            .map(String::as_str)
+            .collect();
+        if !unmatched.is_empty() {
+            return Err(format!(
+                "QUIP_QBLOCKS_SPLITS matched no active split for: {}",
+                unmatched.join(", ")
+            ));
+        }
+        candidate_active
+            .into_iter()
+            .filter(|s| allowed.iter().any(|req| req == &s.name))
+            .collect()
+    } else {
+        candidate_active
+    };
+
+    if active_splits.is_empty() {
+        return Err("no active splits matched".to_owned());
+    }
+    Ok(active_splits)
 }
 
 #[cfg(feature = "measurements")]
@@ -1514,42 +1721,13 @@ fn run_torus_for_split(
 fn qblocks_database_replay() {
     let config = ReplayConfig::from_env().expect("replay config");
     let splits = discover_splits(&config.root).expect("discover splits");
-    let mut completed = load_completed_keys(&config.out).expect("load completed keys");
+    validate_output_path(&config.out, &splits).expect("validate output path");
+    let expected_params = config.expected_solver_params();
+    let mut completed =
+        load_completed_keys(&config.out, &expected_params).expect("load completed keys");
 
-    let mut active_splits = Vec::new();
-    for split in splits {
-        match split.kind {
-            SplitKind::ExcludedLegacy => {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "WARN: skipping ExcludedLegacy split {} ({})",
-                    split.name,
-                    split.dir.display()
-                );
-            }
-            SplitKind::SupersededAglais120 => {
-                let _ = writeln!(
-                    io::stdout().lock(),
-                    "INFO: skipping superseded v1 split {} (covered by aglais-120 checkpoint)",
-                    split.name
-                );
-            }
-            SplitKind::StandardV1 | SplitKind::Aglais120Checkpoint => {
-                if let Some(ref allowed) = config.splits_filter {
-                    if !allowed.iter().any(|name| name == &split.name) {
-                        continue;
-                    }
-                }
-                active_splits.push(split);
-            }
-        }
-    }
-    assert!(
-        !active_splits.is_empty(),
-        "no active splits matched under {} (filter={:?})",
-        config.root.display(),
-        config.splits_filter
-    );
+    let active_splits = select_active_splits(splits, config.splits_filter.as_deref())
+        .expect("select active splits");
 
     let msa_device = config
         .solvers
@@ -1572,7 +1750,9 @@ fn qblocks_database_replay() {
                 load_aglais120_checkpoint_split(&split.name, &split.dir)
                     .expect("load aglais-120 checkpoint split")
             }
-            SplitKind::ExcludedLegacy | SplitKind::SupersededAglais120 => unreachable!(),
+            SplitKind::ExcludedLegacy
+            | SplitKind::SupersededAglais120
+            | SplitKind::ExcludedUnsupportedV1Aglais120 => unreachable!(),
         };
         let selected = select_blocks(&all_blocks, config.stride, config.sample_n, config.limit);
         let _ = writeln!(
@@ -1795,10 +1975,185 @@ fn replay_loader_verifies_nonces_and_skips_legacy() {
         "{\"split\":\"s1\",\"solver\":\"msa\",\"qblock_id\":10}\n{\"split\":\"s1\",\"solver\":\"torus\",\"qblock_id\":10}\n{\"split\":\"s1\",\"solver\":\"msa\",\"qblo",
     )
     .unwrap();
-    let seen = load_completed_keys(&out_path).expect("load resume keys");
+    let seen = load_completed_keys(&out_path, &HashMap::new()).expect("load resume keys");
     assert_eq!(seen.len(), 2);
     assert!(seen.contains(&("s1".to_owned(), "msa".to_owned(), 10)));
     assert!(seen.contains(&("s1".to_owned(), "torus".to_owned(), 10)));
     let cleaned = fs::read_to_string(&out_path).unwrap();
     assert_eq!(cleaned.lines().count(), 2);
+}
+
+#[test]
+fn resume_restores_missing_newline_on_valid_unterminated_final_record() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_path = tmp.path().join("unterminated.jsonl");
+    let rec1 = r#"{"split":"s1","solver":"msa","qblock_id":1,"reads":64,"sweeps":4096}"#;
+    fs::write(&out_path, rec1).unwrap();
+
+    let mut expected = HashMap::new();
+    expected.insert("msa".to_owned(), (64, 4096));
+
+    // First restart: recovers rec1 AND restores trailing newline.
+    let seen1 = load_completed_keys(&out_path, &expected).expect("recover unterminated record");
+    assert_eq!(seen1.len(), 1);
+    assert!(seen1.contains(&("s1".to_owned(), "msa".to_owned(), 1)));
+    let after_recover = fs::read_to_string(&out_path).unwrap();
+    assert!(
+        after_recover.ends_with('\n'),
+        "expected trailing newline to be restored, got {after_recover:?}"
+    );
+
+    // Append a second record (simulating subsequent batch append) and reload on second restart.
+    let rec2 =
+        "{\"split\":\"s1\",\"solver\":\"msa\",\"qblock_id\":2,\"reads\":64,\"sweeps\":4096}\n";
+    let mut file = OpenOptions::new().append(true).open(&out_path).unwrap();
+    file.write_all(rec2.as_bytes()).unwrap();
+    file.flush().unwrap();
+
+    let seen2 = load_completed_keys(&out_path, &expected).expect("reload after append");
+    assert_eq!(seen2.len(), 2);
+    assert!(seen2.contains(&("s1".to_owned(), "msa".to_owned(), 1)));
+    assert!(seen2.contains(&("s1".to_owned(), "msa".to_owned(), 2)));
+}
+
+#[test]
+fn resume_truncates_only_eof_partial_tail_and_protects_archive_inputs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // (a) Valid unrelated JSON object without trailing newline (e.g. single-line qblocks.json)
+    //     must fail cleanly and NOT be truncated.
+    let unrelated_path = tmp.path().join("qblocks_like.json");
+    let unrelated_contents = r#"{"blocks":[],"topologies":{}}"#;
+    fs::write(&unrelated_path, unrelated_contents).unwrap();
+    let err = load_completed_keys(&unrelated_path, &HashMap::new()).unwrap_err();
+    assert!(
+        err.contains("corrupt JSONL line 1"),
+        "expected corrupt JSONL error, got {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&unrelated_path).unwrap(),
+        unrelated_contents,
+        "unrelated JSON file must not be truncated"
+    );
+
+    // (b) Genuinely truncated is_eof() trailing partial line IS truncated cleanly.
+    let partial_path = tmp.path().join("partial_eof.jsonl");
+    let valid_line = "{\"split\":\"s1\",\"solver\":\"msa\",\"qblock_id\":10}\n";
+    let partial_line = "{\"split\":\"s1\",\"solver\":\"msa\",\"qblock_id\":";
+    fs::write(&partial_path, format!("{valid_line}{partial_line}")).unwrap();
+    let seen = load_completed_keys(&partial_path, &HashMap::new()).expect("truncate eof partial");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(fs::read_to_string(&partial_path).unwrap(), valid_line);
+
+    // (c) Discovered archive input path passed as QUIP_QBLOCKS_OUT is rejected without modifying it.
+    let split_dir = tmp.path().join("qblocks-v1/aglais-1_0001-0002_n10_e20");
+    fs::create_dir_all(&split_dir).unwrap();
+    let archive_qblocks = split_dir.join("qblocks.json");
+    fs::write(&archive_qblocks, unrelated_contents).unwrap();
+    let splits = discover_splits(tmp.path()).expect("discover");
+    let out_err = validate_output_path(&archive_qblocks, &splits).unwrap_err();
+    assert!(
+        out_err.contains("archive input path"),
+        "expected archive input path rejection, got {out_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&archive_qblocks).unwrap(),
+        unrelated_contents
+    );
+}
+
+#[test]
+fn isolated_v1_aglais120_without_checkpoint_is_excluded() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp
+        .path()
+        .join("qblocks-v1/aglais-120_1113-1114_n4575_e41474");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("qblocks.json"), "{}").unwrap();
+
+    let splits = discover_splits(tmp.path()).expect("discover");
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].name, "aglais-120_1113-1114_n4575_e41474");
+    assert_ne!(splits[0].kind, SplitKind::StandardV1);
+    assert_eq!(splits[0].kind, SplitKind::ExcludedUnsupportedV1Aglais120);
+}
+
+#[test]
+fn resume_rejects_conflicting_reads_or_sweeps_for_active_solver() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_path = tmp.path().join("conflict.jsonl");
+    fs::write(
+        &out_path,
+        "{\"split\":\"s1\",\"solver\":\"msa\",\"qblock_id\":1,\"reads\":64,\"sweeps\":4096}\n\
+         {\"split\":\"s1\",\"solver\":\"torus\",\"qblock_id\":1,\"reads\":64,\"sweeps\":2000}\n",
+    )
+    .unwrap();
+
+    let mut expected = HashMap::new();
+    expected.insert("msa".to_owned(), (64, 14_336));
+    let err = load_completed_keys(&out_path, &expected).unwrap_err();
+    assert!(
+        err.contains("QUIP_QBLOCKS_OUT"),
+        "expected error suggesting separate QUIP_QBLOCKS_OUT, got {err}"
+    );
+
+    // Inactive solver conflict does not trigger an error when only torus is active.
+    let mut torus_only = HashMap::new();
+    torus_only.insert("torus".to_owned(), (64, 2_000));
+    let seen = load_completed_keys(&out_path, &torus_only).expect("torus matches");
+    assert_eq!(seen.len(), 2);
+}
+
+#[test]
+fn config_rejects_zero_counts_and_ambiguous_subsampling_or_unmatched_splits() {
+    let base_map = || -> HashMap<&'static str, &'static str> {
+        HashMap::from([
+            ("QUIP_QBLOCKS_ROOT", "/tmp/root"),
+            ("QUIP_QBLOCKS_OUT", "/tmp/out.jsonl"),
+        ])
+    };
+
+    for zero_key in [
+        "QUIP_QBLOCKS_MSA_READS",
+        "QUIP_QBLOCKS_MSA_SWEEPS",
+        "QUIP_QBLOCKS_TORUS_READS",
+        "QUIP_QBLOCKS_TORUS_SWEEPS",
+        "QUIP_QBLOCKS_MSA_BATCH",
+        "QUIP_QBLOCKS_STRIDE",
+        "QUIP_QBLOCKS_SAMPLE_N",
+    ] {
+        let mut map = base_map();
+        map.insert(zero_key, "0");
+        let err = ReplayConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_owned())).unwrap_err();
+        assert!(
+            err.contains(zero_key) && err.contains(">= 1"),
+            "expected >= 1 error for {zero_key}, got {err}"
+        );
+    }
+
+    // Reject STRIDE + SAMPLE_N together.
+    let mut both = base_map();
+    both.insert("QUIP_QBLOCKS_STRIDE", "10");
+    both.insert("QUIP_QBLOCKS_SAMPLE_N", "100");
+    let err = ReplayConfig::from_lookup(|k| both.get(k).map(|v| (*v).to_owned())).unwrap_err();
+    assert!(
+        err.contains("QUIP_QBLOCKS_STRIDE") && err.contains("QUIP_QBLOCKS_SAMPLE_N"),
+        "expected ambiguous subsampling error, got {err}"
+    );
+
+    // Reject unmatched QUIP_QBLOCKS_SPLITS entries.
+    let splits = vec![DiscoveredSplit {
+        name: "aglais-1_0001-0002_n10_e20".to_owned(),
+        dir: PathBuf::from("/tmp/root/aglais-1_0001-0002_n10_e20"),
+        kind: SplitKind::StandardV1,
+    }];
+    let filter = vec![
+        "aglais-1_0001-0002_n10_e20".to_owned(),
+        "misspelled-split".to_owned(),
+    ];
+    let split_err = select_active_splits(splits, Some(&filter)).unwrap_err();
+    assert!(
+        split_err.contains("misspelled-split"),
+        "expected unmatched split name in error, got {split_err}"
+    );
 }
