@@ -1416,18 +1416,42 @@ fn dense_i32_kt_entries(field_max: i32, tg_limit: usize) -> usize {
 }
 
 /// Host mirror of `kernels/msa_dense.metal`'s per-rung `kt` eligibility check
-/// for dense weighted `I32` builds: returns `(kt_len, kt_last)` for `graph`
-/// at `beta` under `device`'s threadgroup memory limit.
+/// for dense weighted `I32` dispatches.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct DenseI32KtPlan {
+    /// Coefficient step in milli-units (`batch_wide_unit`).
+    pub wide_unit: i32,
+    /// Maximum local field in units of `wide_unit`.
+    pub field_max: i32,
+    /// Maximum `g` indexed before the sentinel cutoff (`min(field_max, cut >> 1)`).
+    pub g_lim: i32,
+    /// Threadgroup `kt` table entry count (`dense_i32_kt_entries`).
+    pub kt_len: usize,
+    /// Kernel `kt_last` (`g_lim + 1` when eligible, `0` on fallback).
+    pub kt_last: u32,
+    /// Fixed-point beta from `wide_accept_buffer`.
+    pub beta_fixed: i64,
+    /// Minimum fixed-point beta for `kt` eligibility (`(table[NEGLOG_LEN - 1] + 1) / 2`).
+    pub kt_min_beta: i64,
+    /// Minimum floating-point beta corresponding to `kt_min_beta` for this `wide_unit`.
+    pub kt_min_beta_f64: f64,
+}
+
+/// Host mirror of `kernels/msa_dense.metal`'s per-rung `kt` eligibility check
+/// for dense weighted `I32` builds: returns the planned [`DenseI32KtPlan`] for
+/// `graph` at `beta` under `device`'s threadgroup memory limit.
 ///
 /// `kt_last > 0` means the kernel populates `kt[0..=kt_last]` with
 /// `kt[kt_last] == 0` as the sentinel cutoff; `kt_last == 0` means the rung
 /// falls back to exact `-ln(u)` (`wide_accept`).
+#[doc(hidden)]
 #[must_use]
 pub fn dense_i32_kt_plan(
     device: &crate::metal_device::MetalDevice,
     graph: &IsingGraph,
     beta: f32,
-) -> (usize, u32) {
+) -> DenseI32KtPlan {
     let tg_limit = device.device.max_threadgroup_memory_length() as usize;
     let wide_unit = crate::representation::batch_wide_unit(&[graph]).unwrap_or(1_000);
     let field_max = crate::representation::max_field_milli(graph)
@@ -1443,6 +1467,8 @@ pub fn dense_i32_kt_plan(
     let beta_fixed = table[neglog_len];
     let cut = i32::try_from(table[neglog_len + 1]).unwrap_or(i32::MAX);
     let kt_min_beta = (table[neglog_len - 1] + 1) / 2;
+    let kt_min_beta_f64 = (kt_min_beta as f64) * 1000.0
+        / (f64::from(wide_unit) * ((1_u64 << crate::wide_tables::FIXED_SHIFT) as f64));
     let g_lim = field_max.min(cut >> 1).max(0);
     let kt_last = if kt_len > 0
         && usize::try_from(g_lim).unwrap_or(usize::MAX) + 2 <= kt_len
@@ -1452,7 +1478,16 @@ pub fn dense_i32_kt_plan(
     } else {
         0
     };
-    (kt_len, kt_last)
+    DenseI32KtPlan {
+        wide_unit,
+        field_max,
+        g_lim,
+        kt_len,
+        kt_last,
+        beta_fixed,
+        kt_min_beta,
+        kt_min_beta_f64,
+    }
 }
 
 /// Compact chunk schedule: O(1) host memory for rung and sweep-window plans
@@ -2562,6 +2597,18 @@ pub(crate) struct EncodedBatch {
 }
 
 impl EncodedBatch {
+    /// Actual `kt_len` encoded into slot 29 (`MsaWindow.kt_len`) on dense
+    /// multi-spin dispatches, or `0` on every other dispatch.
+    fn dense_kt_len(&self) -> usize {
+        match &self.kstate {
+            KernelEncode::Msa {
+                dense_window: Some((_, kt_len, _)),
+                ..
+            } => usize::try_from(*kt_len).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     /// Record per-chunk GPU timings for [`Self::chunk_us`] (opt-in for tests
     /// and measurement harnesses; left off in production so memory stays O(1)).
     fn enable_chunk_timings(&mut self) {
@@ -5415,6 +5462,9 @@ pub struct TunedRun {
     /// How the sparse weighted integer-coefficient kernel split its work.
     /// `None` on every other pipeline.
     pub weighted_layout: Option<WeightedLayout>,
+    /// Actual per-rung `kt` table entry count encoded into slot 29 on dense
+    /// weighted `I32` dispatches (`0` when disabled or on other pipelines).
+    pub dense_kt_len: usize,
 }
 
 /// [`sample_ising`] with the batch kernels' test `tuning`, so tests can
@@ -5745,6 +5795,7 @@ fn run_planned(
             storage: crate::capacity::Storage::Threadgroup,
             pipeline: "",
             weighted_layout: None,
+            dense_kt_len: 0,
         });
     }
 
@@ -5789,6 +5840,7 @@ fn run_planned(
         storage: batch.storage,
         pipeline: batch.pipeline_name,
         weighted_layout: batch.weighted_layout.clone(),
+        dense_kt_len: batch.dense_kt_len(),
     })
 }
 

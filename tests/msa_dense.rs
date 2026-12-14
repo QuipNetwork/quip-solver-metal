@@ -115,6 +115,91 @@ fn max_accept_patterns_per_initial_state(seed: u64, reads: &[SamplerResult]) -> 
     groups.values().map(BTreeSet::len).max().unwrap_or(0)
 }
 
+/// Group the 32 lanes of each word by their complete 4-spin initial state
+/// `(s0, s1, s2, s3)` and return the largest number of distinct 4-spin final
+/// states `(r0, r1, r2, r3)` observed within any single word's initial-state
+/// group. A shared draw across lanes in a word drives identical initial 4-spin
+/// states along identical deterministic trajectories, yielding at most `1`.
+fn max_ring4_patterns_per_initial_state_in_word(seed: u64, reads: &[SamplerResult]) -> usize {
+    assert!(
+        !reads.is_empty() && reads.len().is_multiple_of(32),
+        "expected a non-empty multiple of 32 reads, got {}",
+        reads.len()
+    );
+    let mut max_patterns = 0_usize;
+    for (w, word_reads) in reads.as_chunks::<32>().0.iter().enumerate() {
+        let words = initial_words_for_word(seed, w as u32, 4);
+        let mut groups: BTreeMap<[i8; 4], BTreeSet<[i8; 4]>> = BTreeMap::new();
+        for (lane, read) in word_reads.iter().enumerate() {
+            let init = [
+                lane_spin(words[0], lane),
+                lane_spin(words[1], lane),
+                lane_spin(words[2], lane),
+                lane_spin(words[3], lane),
+            ];
+            let final_state = [read.spins[0], read.spins[1], read.spins[2], read.spins[3]];
+            groups.entry(init).or_default().insert(final_state);
+        }
+        max_patterns = max_patterns.max(groups.values().map(BTreeSet::len).max().unwrap_or(0));
+    }
+    max_patterns
+}
+
+#[test]
+fn ring4_grouping_helper_catches_shared_draws() {
+    let seed = 42_u64;
+    let num_words = 4_usize;
+    let mut shared_reads = Vec::with_capacity(num_words * 32);
+    for w in 0..num_words {
+        let words = initial_words_for_word(seed, w as u32, 4);
+        let word_flip_mask = (w as u8) ^ 0b0101;
+        for lane in 0..32 {
+            let mut s = [
+                lane_spin(words[0], lane),
+                lane_spin(words[1], lane),
+                lane_spin(words[2], lane),
+                lane_spin(words[3], lane),
+            ];
+            for i in 0..4 {
+                if ((word_flip_mask >> i) & 1) == 1 && s[(i + 1) % 4] == 1 {
+                    s[i] = -s[i];
+                }
+            }
+            shared_reads.push(SamplerResult {
+                spins: s.to_vec(),
+                energy_milli: 0,
+            });
+        }
+    }
+    assert!(
+        max_ring4_patterns_per_initial_state_in_word(seed, &shared_reads) <= 1,
+        "shared per-word draws must yield at most 1 distinct 4-spin outcome per initial state"
+    );
+
+    // Flip one lane that collides in 4-spin initial state with an earlier lane in word 0.
+    let words0 = initial_words_for_word(seed, 0, 4);
+    let mut seen: BTreeMap<[i8; 4], usize> = BTreeMap::new();
+    let mut dup_lane = None;
+    for lane in 0..32 {
+        let init = [
+            lane_spin(words0[0], lane),
+            lane_spin(words0[1], lane),
+            lane_spin(words0[2], lane),
+            lane_spin(words0[3], lane),
+        ];
+        if seen.insert(init, lane).is_some() {
+            dup_lane = Some(lane);
+            break;
+        }
+    }
+    let dup_lane = dup_lane.expect("32 lanes over 16 4-spin states must collide");
+    shared_reads[dup_lane].spins[0] = -shared_reads[dup_lane].spins[0];
+    assert!(
+        max_ring4_patterns_per_initial_state_in_word(seed, &shared_reads) >= 2,
+        "independent draw on a colliding 4-spin initial state must yield >= 2 outcomes"
+    );
+}
+
 #[test]
 fn dense_int_lanes_draw_independently() {
     let dev = MetalDevice::open(0).unwrap();
@@ -1834,7 +1919,7 @@ fn dense_binary_striped_staged_and_device_match_boltzmann() {
             "{label}: pooled ground {total_ground}/{total_samples} outside 4 SD of {mean:.1} (sd {sd:.1})"
         );
 
-        // 2. Same-initial-state distinct acceptance patterns on ring nodes (0, 1).
+        // 2. Same-initial-state distinct 4-spin outcomes within a word on ring nodes 0..4.
         let indep_seed = 42_u64;
         let p_indep = SampleParams {
             num_reads: READS,
@@ -1847,10 +1932,10 @@ fn dense_binary_striped_staged_and_device_match_boltzmann() {
         let indep = run(&dev, &graph, &p_indep, dense(Tuning::default()));
         assert_eq!(indep.storage, Storage::Dense, "{label} indep");
         assert_eq!(indep.pipeline, "msa_matrix_bits_unit", "{label} indep");
-        let patterns = max_accept_patterns_per_initial_state(indep_seed, &indep.reads[..32]);
+        let patterns = max_ring4_patterns_per_initial_state_in_word(indep_seed, &indep.reads);
         assert!(
             patterns >= 2,
-            "{label}: dense_binary_striped_step shared draws on ring nodes (distinct patterns = {patterns})"
+            "{label}: dense_binary_striped_step shared draws on 4-spin ring (distinct patterns = {patterns})"
         );
 
         // 3. Parted-sweep bit-identity at reads = 128.
@@ -1900,14 +1985,17 @@ fn dense_binary_striped_staged_and_device_match_boltzmann() {
 
 /// Dense I32 weighted MSA's per-rung `kt` threshold table produces bit-identical
 /// spins to the exact `-ln(u)` comparison (`msa_exact_neglog: true`) across:
-/// 1. eligible `kt` rungs (including right above `kt_min_beta`),
+/// 1. eligible `kt` rungs (including within 5% above the true `kt_min_beta` boundary),
 /// 2. sentinel cutoff rungs (`0 < g_lim < field_max`, hitting `kt[g_lim + 1] == 0`),
-/// 3. low-beta and oversized-table fallback rungs (`kt_last == 0`).
+/// 3. low-beta (within 5% below `kt_min_beta`) and oversized-table fallback rungs (`kt_last == 0`),
+///
+/// while asserting actual encoded `dense_kt_len` activation and short-sweep trajectory parity.
 #[test]
 fn dense_i32_kt_table_matches_exact_neglog() {
     let dev = MetalDevice::open(0).unwrap();
 
-    // 16-node complete graph with i8 couplings (+-2, scale = 1000, field_max = 30).
+    // 16-node complete graph with i8 couplings (+-2.0) and h[0] = 1.0 so
+    // gcd = 1,000 milli (wide_unit = 1,000) and field_max = 1 + 15 * 2 = 31.
     let n = 16_usize;
     let mut edges = Vec::with_capacity(n * (n - 1) / 2);
     let mut j_i8 = Vec::with_capacity(n * (n - 1) / 2);
@@ -1917,7 +2005,20 @@ fn dense_i32_kt_table_matches_exact_neglog() {
             j_i8.push(if (i + j) % 2 == 0 { 2.0 } else { -2.0 });
         }
     }
-    let i8_graph = IsingGraph::new(vec![0.0; n], j_i8, edges.clone());
+    let mut h_i8 = vec![0.0; n];
+    h_i8[0] = 1.0;
+    let i8_graph = IsingGraph::new(h_i8, j_i8, edges.clone());
+
+    let i8_probe = dense_i32_kt_plan(&dev, &i8_graph, 0.05);
+    assert_eq!(
+        i8_probe.wide_unit, 1_000,
+        "i8 fixture must have gcd = 1,000 milli"
+    );
+    assert_eq!(
+        i8_probe.field_max, 31,
+        "i8 fixture must have field_max = 31 steps"
+    );
+    let i8_kt_min_beta = i8_probe.kt_min_beta_f64;
 
     // 16-node complete graph with int32 couplings (scale = 1, field_max = 3001).
     let mut h_i32 = vec![0.0; n];
@@ -1936,17 +2037,28 @@ fn dense_i32_kt_table_matches_exact_neglog() {
         .collect();
     let oversized_i32 = IsingGraph::new(h_big, j_big, edges);
 
-    // (label, graph, expected_pipeline, beta, expect_kt_active, expect_sentinel)
+    // (label, graph, expected_pipeline, beta, expect_kt_active, expect_sentinel, expect_uphill_and_downhill)
     let cases = [
-        // Eligible kt rung right above kt_min_beta (~3.8e-6 for scale=1000) and moderate beta.
+        // True eligibility boundary: 5% below and 5% above `kt_min_beta_f64`.
         (
-            "i8-near-kt-min-beta",
+            "i8-below-kt-min-beta",
             &i8_graph,
             "msa_matrix_i8",
-            1.0e-5_f64,
-            true,
+            0.95 * i8_kt_min_beta,
+            false,
+            false,
             false,
         ),
+        (
+            "i8-above-kt-min-beta",
+            &i8_graph,
+            "msa_matrix_i8",
+            1.05 * i8_kt_min_beta,
+            true,
+            false,
+            false,
+        ),
+        // Eligible moderate-beta rungs on i8 and i32 pipelines.
         (
             "i8-eligible",
             &i8_graph,
@@ -1954,6 +2066,7 @@ fn dense_i32_kt_table_matches_exact_neglog() {
             0.05_f64,
             true,
             false,
+            true,
         ),
         (
             "i32-eligible",
@@ -1962,8 +2075,9 @@ fn dense_i32_kt_table_matches_exact_neglog() {
             0.05_f64,
             true,
             false,
+            true,
         ),
-        // Sentinel cutoff: g_lim < field_max so large local fields hit kt[kt_last] == 0.
+        // True sentinel cutoffs: 0 < g_lim < field_max so moves with g > g_lim hit kt[kt_last] == 0.
         (
             "i8-sentinel",
             &i8_graph,
@@ -1971,24 +2085,18 @@ fn dense_i32_kt_table_matches_exact_neglog() {
             0.8_f64,
             true,
             true,
+            false,
         ),
         (
             "i32-sentinel",
             &i32_graph,
             "msa_matrix_int",
-            2.5_f64,
+            6.0_f64,
             true,
             true,
-        ),
-        // Fallbacks: beta < kt_min_beta (low-beta) and g_lim + 2 > kt_len (oversized).
-        (
-            "i8-low-beta-fallback",
-            &i8_graph,
-            "msa_matrix_i8",
-            1.0e-6_f64,
-            false,
             false,
         ),
+        // Oversized-table fallback: g_lim + 2 > kt_len.
         (
             "i32-oversized-fallback",
             &oversized_i32,
@@ -1996,75 +2104,166 @@ fn dense_i32_kt_table_matches_exact_neglog() {
             0.05_f64,
             false,
             false,
+            false,
         ),
     ];
 
-    for (label, graph, expected_pipeline, beta, expect_kt_active, expect_sentinel) in cases {
-        let (kt_len, kt_last) = dense_i32_kt_plan(&dev, graph, beta as f32);
+    let seed = 17_u64;
+    for (
+        label,
+        graph,
+        expected_pipeline,
+        beta,
+        expect_kt_active,
+        expect_sentinel,
+        expect_uphill_and_downhill,
+    ) in cases
+    {
+        let plan = dense_i32_kt_plan(&dev, graph, beta as f32);
         if expect_kt_active {
             assert!(
-                kt_last > 0,
-                "{label}: expected kt_last > 0 (kt_len={kt_len}, kt_last={kt_last})"
+                plan.kt_last > 0,
+                "{label}: expected kt_last > 0 (plan={plan:?})"
+            );
+            assert_eq!(
+                plan.kt_last,
+                u32::try_from(plan.g_lim + 1).unwrap(),
+                "{label}: expected kt_last == g_lim + 1 (plan={plan:?})"
             );
             if expect_sentinel {
                 assert!(
-                    (kt_last as usize) < kt_len,
-                    "{label}: expected sentinel cutoff (kt_last={kt_last} < kt_len={kt_len})"
+                    plan.g_lim > 0 && plan.g_lim < plan.field_max,
+                    "{label}: expected true sentinel cutoff 0 < g_lim < field_max (plan={plan:?})"
+                );
+                assert!(
+                    plan.kt_last <= u32::try_from(plan.field_max).unwrap(),
+                    "{label}: expected kt_last <= field_max (plan={plan:?})"
                 );
             }
         } else {
             assert_eq!(
-                kt_last, 0,
-                "{label}: expected fallback kt_last == 0 (kt_len={kt_len}, kt_last={kt_last})"
+                plan.kt_last, 0,
+                "{label}: expected fallback kt_last == 0 (plan={plan:?})"
             );
         }
 
-        for reads in [64_usize, 128, 320, 1_024] {
-            let p = SampleParams {
-                num_reads: reads,
-                num_sweeps: 4,
-                sweeps_per_beta: 4,
-                beta_range: Some((beta, beta)),
-                seed: 17,
-                ..SampleParams::default()
-            };
-            let with_kt = run(
-                &dev,
-                graph,
-                &p,
-                dense(Tuning {
-                    msa_weighted_lane: Some(MsaLane::I32),
-                    msa_exact_neglog: false,
-                    ..Tuning::default()
-                }),
-            );
-            let exact = run(
-                &dev,
-                graph,
-                &p,
-                dense(Tuning {
-                    msa_weighted_lane: Some(MsaLane::I32),
-                    msa_exact_neglog: true,
-                    ..Tuning::default()
-                }),
-            );
-            assert_eq!(with_kt.storage, Storage::Dense, "{label} reads={reads}");
-            assert_eq!(with_kt.pipeline, expected_pipeline, "{label} reads={reads}");
-            assert_eq!(exact.pipeline, expected_pipeline, "{label} reads={reads}");
-            let kt_spins = spins(&with_kt.reads);
-            let exact_spins = spins(&exact.reads);
-            assert_eq!(
-                kt_spins, exact_spins,
-                "{label} reads={reads}: kt table diverged from exact -ln(u)"
-            );
-            // Confirm non-trivial intermediate trajectories (reads did not
-            // collapse to a single state).
-            let distinct: BTreeSet<&Vec<i8>> = kt_spins.iter().collect();
-            assert!(
-                distinct.len() >= 2,
-                "{label} reads={reads}: expected distinct trajectories, got {}",
-                distinct.len()
-            );
+        for sweeps in [1_usize, 2, 4] {
+            for reads in [64_usize, 128, 320, 1_024] {
+                let p = SampleParams {
+                    num_reads: reads,
+                    num_sweeps: sweeps,
+                    sweeps_per_beta: sweeps,
+                    beta_range: Some((beta, beta)),
+                    seed,
+                    ..SampleParams::default()
+                };
+                let with_kt = run(
+                    &dev,
+                    graph,
+                    &p,
+                    dense(Tuning {
+                        msa_weighted_lane: Some(MsaLane::I32),
+                        msa_exact_neglog: false,
+                        ..Tuning::default()
+                    }),
+                );
+                let exact = run(
+                    &dev,
+                    graph,
+                    &p,
+                    dense(Tuning {
+                        msa_weighted_lane: Some(MsaLane::I32),
+                        msa_exact_neglog: true,
+                        ..Tuning::default()
+                    }),
+                );
+                assert_eq!(
+                    with_kt.storage,
+                    Storage::Dense,
+                    "{label} sweeps={sweeps} reads={reads}"
+                );
+                assert_eq!(
+                    with_kt.pipeline, expected_pipeline,
+                    "{label} sweeps={sweeps} reads={reads}"
+                );
+                assert_eq!(
+                    exact.pipeline, expected_pipeline,
+                    "{label} sweeps={sweeps} reads={reads}"
+                );
+                assert_eq!(
+                    exact.dense_kt_len, 0,
+                    "{label} sweeps={sweeps} reads={reads}: msa_exact_neglog must encode kt_len == 0"
+                );
+                if expect_kt_active {
+                    assert!(
+                        with_kt.dense_kt_len > 0,
+                        "{label} sweeps={sweeps} reads={reads}: encoder disabled kt table (dense_kt_len == 0)"
+                    );
+                    assert_eq!(
+                        with_kt.dense_kt_len, plan.kt_len,
+                        "{label} sweeps={sweeps} reads={reads}: encoded dense_kt_len mismatch"
+                    );
+                }
+
+                let kt_spins = spins(&with_kt.reads);
+                let exact_spins = spins(&exact.reads);
+                assert_eq!(
+                    kt_spins, exact_spins,
+                    "{label} sweeps={sweeps} reads={reads}: kt table diverged from exact -ln(u)"
+                );
+                let distinct: BTreeSet<&Vec<i8>> = kt_spins.iter().collect();
+                assert!(
+                    distinct.len() >= 2,
+                    "{label} sweeps={sweeps} reads={reads}: expected distinct trajectories, got {}",
+                    distinct.len()
+                );
+
+                // On 1-sweep runs, verify non-trivial state transitions relative
+                // to the exact kernel initial spins.
+                if sweeps == 1 {
+                    let init_spins: Vec<Vec<i8>> = (0..(reads / 32))
+                        .flat_map(|w| {
+                            let words = initial_words_for_word(seed, w as u32, n as u32);
+                            (0..32).map(move |lane| {
+                                (0..n)
+                                    .map(|v| lane_spin(words[v], lane))
+                                    .collect::<Vec<i8>>()
+                            })
+                        })
+                        .collect();
+                    assert_ne!(
+                        kt_spins, init_spins,
+                        "{label} sweeps=1 reads={reads}: spins stayed identical to initial state"
+                    );
+                    if expect_uphill_and_downhill && reads == 1_024 {
+                        let mut uphill_net = 0_usize;
+                        let mut downhill_net = 0_usize;
+                        for (init_s, final_s) in init_spins.iter().zip(&kt_spins) {
+                            let e0 = energy_milli(init_s, &graph.h, &graph.j, &graph.edges);
+                            let e1 = energy_milli(final_s, &graph.h, &graph.j, &graph.edges);
+                            if e1 > e0 {
+                                uphill_net += 1;
+                            } else if e1 < e0 {
+                                downhill_net += 1;
+                            }
+                        }
+                        assert!(
+                            uphill_net > 0 && downhill_net > 0,
+                            "{label} sweeps=1 reads={reads}: expected both uphill ({uphill_net}) and downhill ({downhill_net}) net transitions"
+                        );
+                    }
+                    if expect_sentinel && reads == 1_024 {
+                        let kept_any = kt_spins
+                            .iter()
+                            .zip(&init_spins)
+                            .any(|(f, i)| f.iter().zip(i).any(|(a, b)| a == b));
+                        assert!(
+                            kept_any,
+                            "{label} sweeps=1 reads={reads}: expected some spins to be rejected/retained under sentinel cutoff"
+                        );
+                    }
+                }
+            }
         }
     }
 }
