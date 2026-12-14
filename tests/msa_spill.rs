@@ -343,3 +343,39 @@ fn the_largest_admitted_spill_sweep_stays_under_400_ms() {
         "{err:?}"
     );
 }
+
+/// Lockstep Bernoulli and Metropolis walks must keep each thread's own RNG
+/// stream when a colour class is not a multiple of the SIMD width. A 73-node
+/// unit circulant is not a multiple of 32. One command buffer and a
+/// sweep-windowed run of the same seed return the same spins.
+#[test]
+fn unit_msa_lockstep_chunk_parity_on_unequal_class() {
+    let dev = MetalDevice::open(0).unwrap();
+    let graph = circulant(73, 20, Path::Unit);
+    let p = params(64, 64, 4, 17);
+    let unchunked = run(
+        &dev,
+        &graph,
+        &p,
+        Tuning {
+            planning_rate: Some(ONE_CHUNK),
+            ..Tuning::default()
+        },
+    );
+    let chunked = run(
+        &dev,
+        &graph,
+        &p,
+        Tuning {
+            planning_rate: Some(1.0),
+            ..Tuning::default()
+        },
+    );
+    assert_eq!(unchunked.plan.len(), 1, "{:?}", unchunked.plan);
+    assert!(
+        chunked.plan.len() > 1,
+        "expected several chunks, got {:?}",
+        chunked.plan
+    );
+    assert_eq!(spins(&chunked.reads), spins(&unchunked.reads));
+}
