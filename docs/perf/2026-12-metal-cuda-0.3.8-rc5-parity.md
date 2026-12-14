@@ -5,9 +5,9 @@ This branch brings `quip-solver-metal` to feature parity with `quip-solver-cuda`
 Measured outcomes on Apple M4 Max:
 
 - **Workstream 1 (sparse multi-spin annealing, MSA).** Reverting lockstep ballot loops kept per-thread exit loops after lockstep slowed unit MSA by 2.70% (1-bit) and 6.94% (2-bit). New 25-plane binary sparse pipelines lift the binary degree cap to 16,777,214. Unified weighted and `Float32` sparse kernels deliver 1.28x to 2.08x speedups at degree 20 and 2.58x to 4.39x speedups at degree 60.
-- **Workstream 2 (dense MSA and routing).** Cooperative 256-thread dense MSA scales to 1,024 reads with per-rung `kt` threshold tables, `F32` weighted lanes, and `max_chunk_us` at or below 90.0 ms. Calibrated density and footprint routing replaces the fixed degree-62 cliff (`MSA_DENSE_MIN_NODES = 32`, crossovers 0.14 binary and 0.54 to 0.58 weighted) and raises the degree-60 `int8` capacity probe to 4,252,384 spill nodes.
-- **Workstream 3 (`quip-metal-torus`).** The Metal port matches Nvidia IEEE-754 arithmetic (`precise: true`), enforces an 8,128-node threadgroup cap, and runs `O(n + m)` edge coloring. Per-chunk GPU times stay below the 400 ms macOS watchdog ceiling on Advantage2 (191.1 ms max) and 4,577-node star graphs (133.5 ms shared, 162.3 ms global).
-- **Workstream 4 (Proton Drive qblocks).** Across all 35,171 active qblocks, `quip-metal-msa` (64 reads, 4,096 sweeps) achieves 4.15x higher throughput than `quip-metal-torus` (58.47 against 14.09 qblocks/s) and wins more often on all five random ±1 topologies. On the `aglais-120` twisted-ice-dimer checkpoint, `quip-metal-torus` (64 reads, 2,000 sweeps) achieves a 1.80x higher winner-beat rate on `909cfee7` (9.93% against 5.51%) and cuts median gap to winner by 10,100 milli on `2d130ce6`.
+- **Workstream 2 (dense MSA and routing).** Cooperative 256-thread dense MSA scales to 1,024 reads with per-rung `kt` threshold tables, `F32` weighted lanes, and `max_chunk_us` at or below 90.0 ms (89,972 µs peak) in the dedicated `K_1000` and `K_2000` watchdog test matrix, while all benchmarks stay below the 400 ms macOS watchdog ceiling. Calibrated density and footprint routing replaces the fixed degree-62 cliff (`MSA_DENSE_MIN_NODES = 32`, crossovers 0.14 binary and extrapolated 0.54 to 0.58 weighted) and raises the degree-60 `int8` capacity probe to 4,252,384 spill nodes.
+- **Workstream 3 (`quip-metal-torus`).** The Metal port matches Nvidia IEEE-754 arithmetic (`precise: true`), enforces an 8,128-node threadgroup cap, and runs `O(n + m)` space edge coloring. Per-chunk GPU times stay below the 400 ms macOS watchdog ceiling on Advantage2 (191.1 ms max) and 4,577-node star graphs (133.5 ms shared, 162.3 ms global).
+- **Workstream 4 (Proton Drive qblocks).** Across all 35,171 active qblocks, `quip-metal-msa` (64 reads, 4,096 sweeps) achieves 4.15x higher throughput than `quip-metal-torus` (58.47 against 14.09 qblocks/s) and wins more often on all five random ±1 splits (which share three distinct binary topology hashes: `6eae38a9`, `e66d3dfa`, `cbec1eb4`). On the `aglais-120` twisted-ice-dimer checkpoint, `quip-metal-torus` (64 reads, 2,000 sweeps) achieves a 1.80x higher winner-beat rate on `909cfee7` (9.93% against 5.51%) and cuts median gap to winner by 10,100 milli on `2d130ce6`.
 
 ## Setup and commits
 
@@ -47,50 +47,148 @@ Measured outcomes on Apple M4 Max:
 
 ### Repeatable commands
 
-Run all benchmarks from the repository root with release binaries built via `cargo build --release --bins`:
+Run all benchmarks from the repository root with release binaries built via `cargo build --release --bins`. Baseline comparisons run at `42e2163` (`main`), and post-change comparisons run at `3d8cbbb` (branch head) or the listed task commits.
+
+Synthetic `.qmodel` fixtures (`complete-k256-*.qmodel`, `complete-k16..k256`, `torus16x16.qmodel`, and `k80.qmodel`) use the version 1 little-endian `QMDL` format (`src/model_file.rs`): 4-byte magic `"QMDL"`, `u32` version `1`, `u32` flags (`0` for sparse edge list, `1` for dense upper triangle), `u64` node count `n`, `u64` coupler count `m`, `f64` offset, `n` `f64` fields, and `m` normalized undirected edges (`u < v < n`) with `u32 u`, `u32 v`, and `f64 j` per edge (sparse) or `m` `f64` couplings (dense). Generate them under `"$FIXTURES"` before running model-based benchmarks:
+
+- `complete-k"$n"-"$prec".qmodel`: all `n * (n - 1) / 2` pairs `0 <= u < v < n` for `K_16`, `K_20`, `K_32`, `K_48`, `K_64`, `K_128`, and `K_256`.
+- `torus16x16.qmodel`: 256 nodes on a `16 x 16` periodic 2D grid (512 edges `u < v < 256`).
+- `k80.qmodel`: 80 nodes with all 3,160 pairs `0 <= u < v < 80`.
 
 ```sh
-# Task 1.1: unit MSA and screen throughput
+OUT="bench-out"
+FIXTURES="fixtures"
+DST="/path/to/qblocks-archives"
+
+# Task 1.1: unit MSA and screen throughput (run at 42e2163, d981ddf, and 15ea232)
 ./target/release/quip-metal-bench run \
   --kernel msa --nodes 4577 --degree 20 --reads 64 --sweeps 4096 \
-  --sweeps-per-beta 1 --repeats 5 --warmup 1 --out <dir>
+  --sweeps-per-beta 1 --repeats 5 --warmup 1 --out "$OUT/t1.1-unit"
 cargo test --release --features measurements --lib screen_bench -- --ignored --nocapture
 
-# Task 1.3: unified weighted and Float32 sparse MSA (prec in int8 int32 float)
-./target/release/quip-metal-bench run \
-  --kernel msa --precision "$prec" --nodes 4577 --degree 20 --reads 64 \
-  --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 --out <dir>
-./target/release/quip-metal-bench run \
-  --kernel msa --precision "$prec" --nodes 5000 --degree 60 --reads 64 \
-  --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 --out <dir>
+# Task 1.3: unified weighted and Float32 sparse MSA (run at 42e2163 vs f2f2bb5/0c1fb42)
+for prec in int8 int32 float
+do
+  ./target/release/quip-metal-bench run \
+    --kernel msa --precision "$prec" --nodes 4577 --degree 20 --reads 64 \
+    --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 --out "$OUT/t1.3-d20-$prec"
+  ./target/release/quip-metal-bench run \
+    --kernel msa --precision "$prec" --nodes 5000 --degree 60 --reads 64 \
+    --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 --out "$OUT/t1.3-d60-$prec"
+done
 
 # Task 2.1: cooperative dense MSA (circulant K_256, K_1000, and true complete .qmodel)
-./target/release/quip-metal-bench run \
-  --kernel msa --msa-path dense --precision "$prec" --nodes 256 --degree 254 \
-  --reads 128 --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 --out <dir>
-./target/release/quip-metal-bench run \
-  --kernel msa --msa-path dense --precision "$prec" --nodes 1000 --degree 998 \
-  --reads "$reads" --nonces 1 --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 --out <dir>
-./target/release/quip-metal-bench run \
-  --kernel msa --msa-path dense --model complete-k256-"$prec".qmodel \
-  --reads "$reads" --nonces 1 --sweeps 1024 --sweeps-per-beta 4 --repeats 3 --warmup 1 --out <dir>
+for prec in binary int8 int32 float
+do
+  ./target/release/quip-metal-bench run \
+    --kernel msa --msa-path dense --precision "$prec" --nodes 256 --degree 254 \
+    --reads 128 --nonces 80 --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 \
+    --out "$OUT/t2.1-k256-r128-$prec"
+  ./target/release/quip-metal-bench run \
+    --kernel msa --msa-path dense --precision "$prec" --nodes 256 --degree 254 \
+    --reads 1024 --nonces 1 --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 \
+    --out "$OUT/t2.1-k256-r1024-$prec"
+  for reads in 128 1024
+  do
+    ./target/release/quip-metal-bench run \
+      --kernel msa --msa-path dense --precision "$prec" --nodes 1000 --degree 998 \
+      --reads "$reads" --nonces 1 --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 \
+      --out "$OUT/t2.1-k1000-r${reads}-$prec"
+    ./target/release/quip-metal-bench run \
+      --kernel msa --msa-path dense --model "$FIXTURES/complete-k256-$prec.qmodel" \
+      --reads "$reads" --nonces 1 --sweeps 1024 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+      --out "$OUT/t2.1-complete-k256-r${reads}-$prec"
+  done
+done
 
-# Task 2.2: sparse-vs-dense crossover calibration and capacity probe
+# Task 2.2: small complete graphs (K_16..K_256), N = 4,000 sweep, N = 2,000 contrast,
+# full-load regression, and capacity probe (run at 3d8cbbb vs 42e2163)
+for n in 16 20 32 48 64 128 256
+do
+  for reads in 64 128
+  do
+    for prec in binary int8 int32 float
+    do
+      for path in sparse dense
+      do
+        ./target/release/quip-metal-bench run \
+          --kernel msa --msa-path "$path" --model "$FIXTURES/complete-k${n}-$prec.qmodel" \
+          --reads "$reads" --nonces 1 --sweeps 256 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+          --out "$OUT/t2.2-k${n}-r${reads}-$prec-$path"
+      done
+    done
+  done
+done
+
+for prec in binary int8 int32 float
+do
+  for deg in 20 60 64 128 256 512 1024 1900 2048
+  do
+    for path in sparse dense
+    do
+      ./target/release/quip-metal-bench run \
+        --kernel msa --msa-path "$path" --precision "$prec" --nodes 4000 --degree "$deg" \
+        --reads 128 --nonces 1 --sweeps 128 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+        --out "$OUT/t2.2-n4000-d${deg}-$prec-$path"
+    done
+  done
+done
+for prec in int8 int32 float
+do
+  ./target/release/quip-metal-bench run \
+    --kernel msa --msa-path sparse --precision "$prec" --nodes 4000 --degree 1930 \
+    --reads 128 --nonces 1 --sweeps 16 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+    --out "$OUT/t2.2-n4000-d1930-$prec-sparse"
+  ./target/release/quip-metal-bench run \
+    --kernel msa --msa-path dense --precision "$prec" --nodes 4000 --degree 1930 \
+    --reads 128 --nonces 1 --sweeps 128 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+    --out "$OUT/t2.2-n4000-d1930-$prec-dense"
+done
+
+for prec in int8 int32 float
+do
+  for deg in 800 1000 1200 1400
+  do
+    for path in sparse dense
+    do
+      ./target/release/quip-metal-bench run \
+        --kernel msa --msa-path "$path" --precision "$prec" --nodes 2000 --degree "$deg" \
+        --reads 128 --nonces 1 --sweeps 128 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+        --out "$OUT/t2.2-n2000-d${deg}-$prec-$path"
+    done
+  done
+done
+
 ./target/release/quip-metal-bench run \
-  --kernel msa --msa-path "$path" --precision "$prec" --nodes 4000 --degree "$deg" \
-  --reads 128 --nonces 1 --sweeps "$sw" --sweeps-per-beta 4 --repeats 3 --warmup 1 --out <dir>
+  --kernel msa --precision binary --nodes 4577 --degree 20 --reads 64 \
+  --sweeps 4096 --sweeps-per-beta 1 --nonces 80 --repeats 5 --warmup 1 \
+  --out "$OUT/t2.2-full-n4577-binary"
+for prec in int8 int32 float
+do
+  ./target/release/quip-metal-bench run \
+    --kernel msa --precision "$prec" --nodes 4577 --degree 20 --reads 64 \
+    --sweeps 1024 --sweeps-per-beta 4 --nonces 80 --repeats 3 --warmup 1 \
+    --out "$OUT/t2.2-full-n4577-$prec"
+done
+for prec in int8 int32
+do
+  ./target/release/quip-metal-bench run \
+    --kernel msa --precision "$prec" --nodes 4560 --degree 18 --reads 64 \
+    --sweeps 1024 --sweeps-per-beta 4 --nonces 80 --repeats 3 --warmup 1 \
+    --out "$OUT/t2.2-full-n4560-$prec"
+done
 ./target/release/quip-metal-msa --probe-capacity --json
 
 # Task 3.2: synthetic torus benchmarks
 ./target/release/quip-metal-bench run \
-  --kernel torus --model torus16x16.qmodel --reads 64 --sweeps 2000 \
-  --nonces 1 --repeats 5 --warmup 1 --out <dir>
+  --kernel torus --model "$FIXTURES/torus16x16.qmodel" --reads 64 --sweeps 2000 \
+  --nonces 1 --repeats 5 --warmup 1 --out "$OUT/t3.2-torus16x16"
 ./target/release/quip-metal-bench run \
-  --kernel torus --model k80.qmodel --reads 64 --sweeps 2000 \
-  --nonces 1 --repeats 5 --warmup 1 --out <dir>
+  --kernel torus --model "$FIXTURES/k80.qmodel" --reads 64 --sweeps 2000 \
+  --nonces 1 --repeats 5 --warmup 1 --out "$OUT/t3.2-k80"
 ./target/release/quip-metal-bench run \
   --kernel torus --nodes 4577 --degree 20 --reads 64 --sweeps 2000 \
-  --nonces 1 --repeats 5 --warmup 1 --out <dir>
+  --nonces 1 --repeats 5 --warmup 1 --out "$OUT/t3.2-n4577-d20"
 
 # Task 4.1 — Proton Drive qblocks full replay (MSA and Torus)
 QUIP_QBLOCKS_ROOT="$DST" QUIP_QBLOCKS_OUT="$DST/results/msa-full.jsonl" \
@@ -103,7 +201,7 @@ QUIP_QBLOCKS_ROOT="$DST" QUIP_QBLOCKS_OUT="$DST/results/torus-eval.jsonl" \
   qblocks_database_replay -- --ignored --nocapture
 QUIP_QBLOCKS_ROOT="$DST" QUIP_QBLOCKS_OUT="$DST/results/msa-aglais119-14336.jsonl" \
   QUIP_QBLOCKS_SOLVERS=msa QUIP_QBLOCKS_SPLITS=aglais-119_1015-1104_n4577_e41514 \
-  QUIP_QBLOCKS_MSA_SWEEPS=14336 QUIP_QBLOCKS_STRIDE=10 QUIP_QBLOCKS_LIMIT=500 \
+  QUIP_QBLOCKS_MSA_SWEEPS=14336 QUIP_QBLOCKS_SAMPLE_N=500 \
   cargo test --release --features measurements --test qblocks_replay \
   qblocks_database_replay -- --ignored --nocapture
 ```
@@ -156,7 +254,7 @@ All cells ran at 64 reads, 1,024 sweeps, 4 sweeps per rung, 80 concurrent models
 | `d60-int32` | `msa_weighted_dense_f32` | 5.0241 | 1.1547 | 4.35x | –77.0% | 1.2677 | +9.8% |
 | `d60-float` | `msa_float` | 2.6884 | 1.0417 | 2.58x | –61.3% | 1.1100 | +6.6% |
 
-`MSA_WEIGHTED_TILE = 4` beat `MSA_WEIGHTED_TILE = 8` by 6.6% to 25.7% across all six cells. After `0c1fb42` added `msa_mix32` draw mixing, spot checks confirmed no regression (`d20-int8` median 0.3837 ms/sweep, `d60-float` median 1.0895 ms/sweep and lowest repeat 1.0193 ms/sweep).
+`MSA_WEIGHTED_TILE = 4` beat `MSA_WEIGHTED_TILE = 8` by 6.6% to 25.7% across all six cells. After `0c1fb42` added `msa_mix32` draw mixing, spot checks measured `d20-int8` at 0.3837 ms/sweep median (down from 0.3862 ms/sweep) and `d60-float` at 1.0895 ms/sweep median (up 4.59% from 1.0417 ms/sweep, with a lowest repeat of 1.0193 ms/sweep).
 
 ## Workstream 2 — dense multi-spin annealing and calibrated routing
 
@@ -196,7 +294,7 @@ Circulant `K_256` uses degree 254 (32,512 edges) and circulant `K_1000` uses deg
 | `coop-dense-k1000-r1024-int32` | `msa_matrix_int_f32` | 1,000 | 1,024 | 1 | 24.150 | 25,587.1 | 0.042 | New |
 | `coop-dense-k1000-r1024-float` | `msa_matrix_float` | 1,000 | 1,024 | 1 | 22.931 | 24,317.9 | 0.045 | New |
 
-At 128 reads on `K_256`, `coop-dense-k256-r128-float` measured 41.801 ms/sweep against 40.861 ms/sweep baseline (0.98x, a 2.3% slowdown). That small delta comes from 256-thread column-striping overhead when `replicas < 256`. At 1,024 reads, single-model `Float32` reaches 0.169 G/s on circulant `K_256` and 0.045 G/s on `K_1000` (2.61x to 3.18x wall time for 8x more reads across all four precisions).
+At 128 reads on `K_256`, `coop-dense-k256-r128-float` measured 41.801 ms/sweep against 40.861 ms/sweep baseline (0.98x, a 2.3% slowdown). That small delta comes from 256-thread column-striping overhead when `replicas < 256`. At 1,024 reads, single-model `Float32` reaches 0.169 G/s on circulant `K_256` and 0.045 G/s on `K_1000` (2.61x to 3.18x GPU time and 2.85x to 3.24x wall time for 8x more reads across all four precisions).
 
 #### True complete-graph `K_256` `.qmodel`
 
@@ -215,7 +313,7 @@ Measured on true complete `K_256` `.qmodel` fixtures (256 nodes, 32,640 edges, 1
 
 #### Watchdog chunk timings for dense kernels
 
-Real-GPU test `dense_msa_watchdog_max_chunk_under_400ms_at_large_reads` (`tests/msa_dense.rs`) confirmed every chunk stays at or below 90.0 ms (400 ms macOS watchdog ceiling):
+Real-GPU test `dense_msa_watchdog_max_chunk_under_400ms_at_large_reads` (`tests/msa_dense.rs`) confirmed every chunk in the dedicated `K_1000` and `K_2000` watchdog test matrix stays at or below 89,972 µs (90.0 ms). Other dense benchmarks can exceed 90 ms per command buffer while staying below the 400 ms macOS watchdog ceiling:
 
 | Graph | Pipeline | 320 reads max chunk | 768 reads max chunk | 1,024 reads max chunk |
 | --- | --- | ---: | ---: | ---: |
@@ -237,9 +335,9 @@ Commits `e3474c4`, `84f643c`, and `b5b65f1` replaced the degree-62 dense cliff w
 | `MSA_DENSE_MAX_NODES` | 46,340 | Largest `N` with `N * N <= i32::MAX` (matches CUDA `28a1ce7`) |
 | `MIN_DENSE_FOOTPRINT_DENSITY` | 0.05 | Density floor before footprint comparison alone switches MSA to dense |
 | `msa_dense_speed_crossover(Binary)` | 0.14 | `N = 4,000`: 0.878x at `d = 512`, 3.762x at `d = 1,024` (log-linear 0.1362) |
-| `msa_dense_speed_crossover(Int8 \| Int8Scaled)` | 0.54 | `N = 4,000`: 0.368x at `d = 1,024`, 0.837x at `d = 1,900`, 0.865x at `d = 1,930` |
-| `msa_dense_speed_crossover(Float32)` | 0.56 | `N = 4,000`: 0.353x at `d = 1,024`, 0.804x at `d = 1,900`, 0.834x at `d = 1,930` |
-| `msa_dense_speed_crossover(Int32)` | 0.58 | `N = 4,000`: 0.345x at `d = 1,024`, 0.776x at `d = 1,900`, 0.816x at `d = 1,930` |
+| `msa_dense_speed_crossover(Int8 \| Int8Scaled)` | 0.54 | Log-linear extrapolation from `N = 4,000` `d = 1,024` (0.368x) and `d = 1,900` (0.837x) yields 0.5432 |
+| `msa_dense_speed_crossover(Float32)` | 0.56 | Log-linear extrapolation from `N = 4,000` `d = 1,024` (0.353x) and `d = 1,900` (0.804x) yields 0.5598 |
+| `msa_dense_speed_crossover(Int32)` | 0.58 | Log-linear extrapolation from `N = 4,000` `d = 1,024` (0.345x) and `d = 1,900` (0.776x) yields 0.5763 |
 
 #### Small complete graphs `K_16` to `K_256`
 
@@ -264,7 +362,7 @@ Values show `sparse / dense` ms/sweep and ratio (`> 1.0x` means dense is faster)
 
 #### `N = 4,000` degree sweep and `N = 2,000` L2 contrast
 
-At `N = 4,000` (128 reads, 1 model, 4 sweeps per rung, median of 3 repeats), the 400 ms per-chunk sparse sweep estimate caps weighted sparse sweeps at `d = 1,930` (`d = 1,940` estimates 402.065 ms, so `d = 2,048` fails preflight with `ERR`):
+At `N = 4,000` (128 reads, 1 model, 4 sweeps per rung, median of 3 repeats), `d = 20` through `d = 1,900` ran 128 sweeps on both sparse and dense paths. At `d = 1,930`, sparse ran 16 sweeps and dense ran 128 sweeps because the 400 ms per-chunk sparse sweep estimate caps sparse sweeps at `d = 1,930` (`d = 1,940` estimates 402.065 ms, so `d = 2,048` fails sparse preflight with `ERR` while dense runs 128 sweeps):
 
 | Degree | Density | Binary (sparse / dense) | Int8 (sparse / dense) | Int32 (sparse / dense) | Float32 (sparse / dense) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -424,7 +522,7 @@ The Dec 1 `aglais-120` checkpoint spans two `quip/twisted-ice-dimer@1` topologie
 
 ### `aglais-119` 500-block hard subset at 14,336 sweeps
 
-Running `quip-metal-msa` at 14,336 sweeps (3.5x the baseline 4,096-sweep budget) on 500 strided `aglais-119` qblocks (`qblock_id` 1 through 5,124, stride 10) compares directly against the same 500 qblocks from the full 4,096-sweep MSA and 2,000-sweep Torus runs:
+Running `quip-metal-msa` at 14,336 sweeps (3.5x the baseline 4,096-sweep budget) on a deterministic 500-block uniform sample across `aglais-119` (`QUIP_QBLOCKS_SAMPLE_N=500`, `qblock_id` 1 through 5,124) compares directly against the same 500 qblocks from the full 4,096-sweep MSA and 2,000-sweep Torus runs:
 
 | Solver and budget | `N` | `beat_target` | `beat_winner` | Median gap (milli) | P95 gap (milli) | Mean GPU ms | Mean wall ms | Throughput (qblocks/s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
