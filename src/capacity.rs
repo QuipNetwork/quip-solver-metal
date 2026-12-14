@@ -831,8 +831,17 @@ fn msa_persistent(shape: &ModelShape, keyed: bool) -> Vec<usize> {
     buffers
 }
 
+/// Conservative upper bound on the weighted/float MSA layout buffer
+/// (`WeightedLayout::words`, buffer 29): four header `i32`s plus one split
+/// per colour class, bounded by greedy colouring's `min(max_degree + 1, nodes)`.
+fn msa_weighted_layout_bytes(shape: &ModelShape) -> usize {
+    let colours = shape.max_degree.saturating_add(1).min(shape.nodes).max(1);
+    colours.saturating_add(4).saturating_mul(4)
+}
+
 /// Threadgroup-tier sizes. SA and Gibbs tile the CSR structure per model;
-/// MSA keeps one untiled copy, which counts as shared.
+/// MSA keeps one untiled copy, which counts as shared, plus the layout buffer
+/// on the weighted integer and Float32 lanes.
 fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
     let csr = csr_buffers(shape);
     let mut per_instance = Vec::new();
@@ -844,6 +853,9 @@ fn threadgroup_sizes(kernel: Kernel, shape: &ModelShape) -> Sizes {
         // buffer. This bounds the job's additional allocation from above.
         per_instance.extend(&csr[2..]);
         shared.extend(&csr[..2]);
+        if shape.precision.wide() || shape.precision == Precision::Float32 {
+            shared.push(msa_weighted_layout_bytes(shape));
+        }
     } else {
         per_instance.extend(csr);
     }
@@ -1672,11 +1684,24 @@ mod tests {
                 );
                 assert_eq!(more.shared_bytes, base.shared_bytes);
                 if base.storage == plain.storage {
-                    assert_eq!(
-                        base.shared_bytes - plain.shared_bytes,
-                        table,
-                        "{precision:?} {kernel:?}"
-                    );
+                    // On MSA CSR tiers, Float32 and wide precisions include the
+                    // weighted layout buffer while Binary does not.
+                    let layout_only_in_plain = kernel == Kernel::Msa
+                        && base.storage != Storage::Dense
+                        && precision == Precision::Binary;
+                    if layout_only_in_plain {
+                        assert_eq!(
+                            plain.shared_bytes - base.shared_bytes,
+                            msa_weighted_layout_bytes(&shape),
+                            "{precision:?} {kernel:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            base.shared_bytes - plain.shared_bytes,
+                            table,
+                            "{precision:?} {kernel:?}"
+                        );
+                    }
                 }
             }
         }
@@ -2233,6 +2258,110 @@ mod tests {
         let nnz_bytes = shape.edges * 2 * 4;
         let sizes = threadgroup_sizes(Kernel::Msa, &shape);
         assert!(sizes.shared.contains(&nnz_bytes));
+    }
+
+    #[test]
+    fn msa_csr_shared_buffers_include_weighted_layout_bound() {
+        let k1050 = |precision| ModelShape {
+            nodes: 1_050,
+            edges: 1_050 * 1_049 / 2,
+            max_degree: 1_049,
+            precision,
+            dense_precision: precision,
+            betas: 4,
+            reads: 32,
+        };
+        let expected_k1050_layout = (1_050 + 4) * 4;
+        assert_eq!(expected_k1050_layout, 4_216);
+
+        // Degree-20 sparse model bounds colour count at 21 -> (21 + 4) * 4 = 100 bytes.
+        let deg20 = ModelShape {
+            nodes: 4_577,
+            edges: 45_770,
+            max_degree: 20,
+            precision: Precision::Float32,
+            dense_precision: Precision::Float32,
+            betas: 64,
+            reads: 64,
+        };
+        assert_eq!(msa_weighted_layout_bytes(&deg20), 100);
+        assert!(threadgroup_sizes(Kernel::Msa, &deg20).shared.contains(&100));
+        assert!(spill_sizes(Kernel::Msa, &deg20).shared.contains(&100));
+
+        // Binary MSA, SA, Gibbs, and dense MSA do not allocate the layout buffer.
+        let bin = k1050(Precision::Binary);
+        assert!(!threadgroup_sizes(Kernel::Msa, &bin)
+            .shared
+            .contains(&expected_k1050_layout));
+        for kernel in [Kernel::Sa, Kernel::Gibbs] {
+            let f32_shape = k1050(Precision::Float32);
+            assert!(
+                !threadgroup_sizes(kernel, &f32_shape)
+                    .shared
+                    .contains(&expected_k1050_layout),
+                "{kernel:?}"
+            );
+        }
+
+        // Weighted and Float32 CSR tiers account for the layout buffer and reject
+        // memory limits that would have fit without it.
+        let batches = batches_in_flight(Kernel::Msa);
+        for precision in [Precision::Int8Scaled, Precision::Int32, Precision::Float32] {
+            let shape = k1050(precision);
+            let layout = msa_weighted_layout_bytes(&shape);
+            assert_eq!(layout, expected_k1050_layout, "{precision:?}");
+            assert!(
+                threadgroup_sizes(Kernel::Msa, &shape)
+                    .shared
+                    .contains(&layout),
+                "{precision:?}"
+            );
+            assert!(
+                spill_sizes(Kernel::Msa, &shape).shared.contains(&layout),
+                "{precision:?}"
+            );
+            assert!(
+                !dense_sizes(Kernel::Msa, &shape).shared.contains(&layout),
+                "{precision:?}"
+            );
+
+            for tier in [Storage::Threadgroup, Storage::Spill] {
+                let fp = footprint_in(Kernel::Msa, &shape, &ROOMY, &[tier])
+                    .unwrap_or_else(|e| panic!("{precision:?} {tier:?}: {e:?}"));
+                assert_eq!(fp.storage, tier);
+                let in_flight = instances(Kernel::Msa, shape.reads);
+                let needed = fp.total(in_flight, batches);
+
+                // Smallest memory_bytes whose usable_bytes() >= needed.
+                let min_mem = needed.div_ceil(HEADROOM_NUM) * HEADROOM_DEN;
+                let exact = DeviceLimits {
+                    memory_bytes: min_mem,
+                    max_buffer_bytes: needed,
+                };
+                assert!(exact.usable_bytes() >= needed);
+                assert!(
+                    footprint_in(Kernel::Msa, &shape, &exact, &[tier]).is_ok(),
+                    "{precision:?} {tier:?} should fit at exact limit"
+                );
+
+                // A budget that covers everything except the layout buffer (and one
+                // just 1 byte short of `needed`) must be refused.
+                for shortfall in [1_usize, layout * batches] {
+                    let tight_usable = needed - shortfall;
+                    let tight_mem = tight_usable / HEADROOM_NUM * HEADROOM_DEN;
+                    let tight = DeviceLimits {
+                        memory_bytes: tight_mem,
+                        max_buffer_bytes: needed,
+                    };
+                    assert!(tight.usable_bytes() < needed);
+                    let err = footprint_in(Kernel::Msa, &shape, &tight, &[tier]).unwrap_err();
+                    assert!(
+                        matches!(err, CapacityError::Memory { needed: n, usable: u } if n == needed && u == tight.usable_bytes()),
+                        "{precision:?} {tier:?} shortfall {shortfall}: got {err:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// 64 GiB of planning memory, near a large Apple Silicon host.

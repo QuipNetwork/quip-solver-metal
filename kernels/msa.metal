@@ -961,16 +961,19 @@ inline uint flip_mask(
     return metropolis_lanes(planes, d, q1, q2, rng);
 }
 
+inline uint msa_mix32(uint z) {
+    return splitmix32(z);
+}
+
 // Per-lane hash of a word update's keyed base: a splitmix32 finaliser of
 // `(draw, lane)`, so the 32 lanes draw independently (CUDA 66d4b30: shared
-// draws let replicas collapse into one minimum). The weighted integer and
-// float lanes pass `msa_draw_base` and keep no RNG stream. The unit and
-// dense paths advance an xoshiro128** stream once per word update.
+// draws let replicas collapse into one minimum). `lane` is mixed with an odd
+// multiplier and addition rather than XOR so it cannot cancel linear terms in
+// `draw`. The weighted integer and float lanes pass `msa_draw_base` and keep
+// no RNG stream. The unit and dense paths advance an xoshiro128** stream once
+// per word update.
 inline uint lane_hash(uint draw, int lane) {
-    uint z = (draw ^ uint(lane)) + 0x9e3779b9u;
-    z = (z ^ (z >> 16)) * 0x85ebca6bu;
-    z = (z ^ (z >> 13)) * 0xc2b2ae35u;
-    return z ^ (z >> 16);
+    return msa_mix32(draw + uint(lane) * 0x27d4eb2du);
 }
 
 // The dense-matrix float lane's uniform. 23 bits keep `k + 0.5f` exact, so
@@ -984,11 +987,16 @@ inline float lane_uniform(uint draw, int lane) {
 #define MSA_ZERO_ACCEPT 61440u
 
 // Keyed hash of the word seed, anneal-relative rung, sweep, and spin.
-// The first two multipliers are the ones `sit_out_node` uses; the spin uses
-// the next splitmix constant. `lane_hash` then mixes the replica.
+// Each coordinate is mixed nonlinearly with `msa_mix32` before folding in the
+// next, so no linear XOR relation across `(word, rung, sweep, spin, lane)`
+// can collide (in particular, `word_seed`'s `0x9e3779b1` stride cannot cancel
+// the rung's `0x9e3779b9` stride and `lane`). `lane_hash` then mixes the
+// replica.
 inline uint msa_draw_base(uint word_seed, int rung, int sweep, int spin) {
-    return word_seed ^ (uint(rung) * 0x9e3779b9u) ^ (uint(sweep) * 0x85ebca6bu)
-        ^ (uint(spin) * 0xc2b2ae35u);
+    uint h = msa_mix32(word_seed);
+    h = msa_mix32(h + uint(rung) * 0x9e3779b9u);
+    h = msa_mix32(h + uint(sweep) * 0x85ebca6bu);
+    return msa_mix32(h + uint(spin) * 0xc2b2ae35u);
 }
 
 // 23-bit midpoint uniform. Division by 2^23 is exact in float, and 0.9375

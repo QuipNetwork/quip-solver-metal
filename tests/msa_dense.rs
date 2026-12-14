@@ -40,11 +40,11 @@ fn run(dev: &MetalDevice, graph: &IsingGraph, p: &SampleParams, tuning: Tuning) 
     run_on(Kernel::Msa, dev, graph, p, tuning)
 }
 
-/// Initial 32-lane spin words of nodes `0..n` for word 0, matching the MSA
+/// Initial 32-lane spin words of nodes `0..n` for `word`, matching the MSA
 /// kernels' `kernel_seed` + `seed_rng` + `xoshiro128starstar`
 /// initialization: thread `v` seeds its stream from the word seed and draws
 /// node `v`'s word first. Valid while `n` is at most the threadgroup width.
-fn initial_words(seed: u64, n: u32) -> Vec<u32> {
+fn initial_words_for_word(seed: u64, word: u32, n: u32) -> Vec<u32> {
     fn kernel_seed(seed: u64) -> u32 {
         let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -68,10 +68,15 @@ fn initial_words(seed: u64, n: u32) -> Vec<u32> {
         s1.wrapping_mul(5).rotate_left(7).wrapping_mul(9)
     }
     let base = kernel_seed(seed);
-    let word_seed = if base == 0 { 1 } else { base };
+    let base = if base == 0 { 1 } else { base };
+    let word_seed = base ^ word.wrapping_mul(2_654_435_761);
     (0..n)
         .map(|v| first_word(word_seed ^ v.wrapping_mul(2_246_822_519)))
         .collect()
+}
+
+fn initial_words(seed: u64, n: u32) -> Vec<u32> {
+    initial_words_for_word(seed, 0, n)
 }
 
 /// Spin of `lane` in a 32-lane word: bit 1 is -1.
@@ -962,6 +967,7 @@ struct SparseBoltzmannCase<'a> {
     storage: Storage,
     pipeline: &'a str,
     split: Option<ReplicaSplit>,
+    sum_bits: Option<u32>,
     free: bool,
 }
 
@@ -994,16 +1000,25 @@ fn assert_sparse_boltzmann(dev: &MetalDevice, case: &SparseBoltzmannCase<'_>) {
         let out = sample_ising_tuned(dev, graph, &p, Kernel::Msa, case.tuning).expect(label);
         assert_eq!(out.storage, case.storage, "{label}");
         assert_eq!(out.pipeline, case.pipeline, "{label}");
-        if let Some(expect) = case.split {
+        if case.split.is_some() || case.sum_bits.is_some() {
             let layout = out
                 .weighted_layout
                 .as_ref()
                 .unwrap_or_else(|| panic!("{label}: sparse layout missing"));
-            assert!(
-                layout.splits.contains(&expect),
-                "{label}: splits {:?} missing {expect:?}",
-                layout.splits
-            );
+            if let Some(expect) = case.split {
+                assert!(
+                    layout.splits.contains(&expect),
+                    "{label}: splits {:?} missing {expect:?}",
+                    layout.splits
+                );
+            }
+            if let Some(expect_bits) = case.sum_bits {
+                assert_eq!(
+                    layout.sum_bits, expect_bits,
+                    "{label}: sum_bits {} != {expect_bits}",
+                    layout.sum_bits
+                );
+            }
         }
         let init = initial_words(seed, 4);
         let mut groups: BTreeMap<Vec<i8>, BTreeSet<Vec<i8>>> = BTreeMap::new();
@@ -1127,6 +1142,7 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_weighted_i8_dense",
             split: Some(ReplicaSplit::Lanes),
+            sum_bits: None,
             free: false,
         },
         SparseBoltzmannCase {
@@ -1137,6 +1153,7 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_weighted_i8_dense_f32",
             split: Some(ReplicaSplit::Lanes),
+            sum_bits: None,
             free: false,
         },
         SparseBoltzmannCase {
@@ -1147,6 +1164,7 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_weighted_dense",
             split: Some(ReplicaSplit::Lanes),
+            sum_bits: None,
             free: false,
         },
         SparseBoltzmannCase {
@@ -1157,7 +1175,30 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_weighted_dense_f32",
             split: Some(ReplicaSplit::Lanes),
+            sum_bits: None,
             free: false,
+        },
+        SparseBoltzmannCase {
+            label: "Int32 I32 four bytes 16-bit packed",
+            tuning: weighted(MsaLane::I32),
+            graph: with_wide_pin(&ring_plus_free_spins(600)),
+            ground_milli: -205_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_weighted",
+            split: Some(ReplicaSplit::Bytes(4)),
+            sum_bits: Some(16),
+            free: true,
+        },
+        SparseBoltzmannCase {
+            label: "Int32 F32 four bytes 16-bit packed",
+            tuning: weighted(MsaLane::F32),
+            graph: with_wide_pin(&ring_plus_free_spins(600)),
+            ground_milli: -205_000,
+            storage: Storage::Threadgroup,
+            pipeline: "msa_weighted_f32",
+            split: Some(ReplicaSplit::Bytes(4)),
+            sum_bits: Some(16),
+            free: true,
         },
         SparseBoltzmannCase {
             label: "Float32 degree 72",
@@ -1167,6 +1208,7 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_float",
             split: Some(ReplicaSplit::Lanes),
+            sum_bits: None,
             free: false,
         },
         SparseBoltzmannCase {
@@ -1177,6 +1219,7 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_float",
             split: Some(ReplicaSplit::Lanes),
+            sum_bits: None,
             free: false,
         },
         SparseBoltzmannCase {
@@ -1187,6 +1230,7 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_float",
             split: Some(ReplicaSplit::Bytes(1)),
+            sum_bits: None,
             free: true,
         },
         SparseBoltzmannCase {
@@ -1197,6 +1241,7 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_float",
             split: Some(ReplicaSplit::Bytes(2)),
+            sum_bits: None,
             free: true,
         },
         SparseBoltzmannCase {
@@ -1207,6 +1252,7 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_float",
             split: Some(ReplicaSplit::Bytes(4)),
+            sum_bits: None,
             free: true,
         },
         SparseBoltzmannCase {
@@ -1217,6 +1263,7 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Threadgroup,
             pipeline: "msa_float",
             split: Some(ReplicaSplit::Lanes),
+            sum_bits: None,
             free: false,
         },
         SparseBoltzmannCase {
@@ -1227,11 +1274,126 @@ fn sparse_weighted_and_float_past_degree_62_match_boltzmann() {
             storage: Storage::Spill,
             pipeline: "msa_float_spill",
             split: Some(ReplicaSplit::Bytes(1)),
+            sum_bits: None,
             free: true,
         },
     ];
     for case in &cases {
         assert_sparse_boltzmann(&dev, case);
+    }
+}
+
+/// Regression for cross-word draw reuse across rungs: the old XOR hash
+/// `(word_seed ^ (rung * 0x9e3779b9) ^ lane)` had `0x9e3779b1 ^ 0x9e3779b9 == 8`,
+/// so `(word 0, lane l)` and `(word 1, lane l ^ 8)` received identical draws in
+/// reversed rung order and therefore identical 2-rung flip parity on every
+/// zero-field uncoupled spin. Verify that no cross-word lane pair collides across
+/// all weighted integer and Float32 sparse pipelines.
+#[test]
+fn cross_word_two_rung_draws_do_not_collide() {
+    let dev = MetalDevice::open(0).unwrap();
+    const FREE_SPINS: usize = 64;
+    const SEEDS: u64 = 4;
+
+    let zero_field_graph = |pins: &[f64]| {
+        let mut h = vec![0.0; FREE_SPINS];
+        h.extend_from_slice(pins);
+        IsingGraph::new(h, Vec::new(), Vec::new())
+    };
+    let weighted = |lane| Tuning {
+        msa_weighted_lane: Some(lane),
+        force_sparse: true,
+        ..Tuning::default()
+    };
+    let float = Tuning {
+        msa_float_lane: true,
+        force_sparse: true,
+        ..Tuning::default()
+    };
+
+    let cases = [
+        (
+            "Int8Scaled I32",
+            zero_field_graph(&[0.5]),
+            weighted(MsaLane::I32),
+            "msa_weighted_i8",
+        ),
+        (
+            "Int8Scaled F32",
+            zero_field_graph(&[0.5]),
+            weighted(MsaLane::F32),
+            "msa_weighted_i8_f32",
+        ),
+        (
+            "Int32 I32",
+            zero_field_graph(&[1.0, 200.0]),
+            weighted(MsaLane::I32),
+            "msa_weighted",
+        ),
+        (
+            "Int32 F32",
+            zero_field_graph(&[1.0, 200.0]),
+            weighted(MsaLane::F32),
+            "msa_weighted_f32",
+        ),
+        ("Float32", zero_field_graph(&[0.5]), float, "msa_float"),
+    ];
+
+    for (label, graph, tuning, expected_pipeline) in &cases {
+        let mut diffs = [[0_usize; 32]; 32];
+        for seed in 0..SEEDS {
+            let p = SampleParams {
+                num_reads: 64,
+                num_sweeps: 2,
+                sweeps_per_beta: 1,
+                beta_range: Some((0.5, 0.5)),
+                seed,
+                ..SampleParams::default()
+            };
+            let out = sample_ising_tuned(&dev, graph, &p, Kernel::Msa, *tuning).expect(label);
+            assert_eq!(out.pipeline, *expected_pipeline, "{label}");
+            assert_eq!(out.reads.len(), 64, "{label}");
+
+            let init0 = initial_words_for_word(seed, 0, u32::try_from(FREE_SPINS).unwrap());
+            let init1 = initial_words_for_word(seed, 1, u32::try_from(FREE_SPINS).unwrap());
+
+            let mut parity0 = [[false; FREE_SPINS]; 32];
+            let mut parity1 = [[false; FREE_SPINS]; 32];
+            for lane in 0..32 {
+                for v in 0..FREE_SPINS {
+                    parity0[lane][v] = out.reads[lane].spins[v] != lane_spin(init0[v], lane);
+                    parity1[lane][v] = out.reads[32 + lane].spins[v] != lane_spin(init1[v], lane);
+                }
+            }
+            for l0 in 0..32 {
+                for l1 in 0..32 {
+                    for v in 0..FREE_SPINS {
+                        if parity0[l0][v] != parity1[l1][v] {
+                            diffs[l0][l1] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Across 4 seeds * 64 spins = 256 independent flat-move pairs (p = 15/16
+        // per sweep -> 2-rung flip parity q = 15/128 -> disagreement rate ~20.7%,
+        // ~53 expected disagreements per pair), no cross-word lane pair may share
+        // identical flip parities, especially the old colliding pairs (l, l ^ 8).
+        for (l0, row) in diffs.iter().enumerate() {
+            for (l1, &count) in row.iter().enumerate() {
+                assert!(
+                    count > 0,
+                    "{label}: word 0 lane {l0} and word 1 lane {l1} matched flip parity on all {} spins",
+                    SEEDS as usize * FREE_SPINS
+                );
+            }
+        }
+        assert!(
+            diffs[0][8] >= 10,
+            "{label}: word 0 lane 0 vs word 1 lane 8 had only {} disagreements of {}",
+            diffs[0][8],
+            SEEDS as usize * FREE_SPINS
+        );
     }
 }
 
