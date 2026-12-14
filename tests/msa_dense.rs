@@ -1592,6 +1592,217 @@ fn plan_view(plan: &[Chunk]) -> Vec<(i32, i32, i32, i32, i32, i32)> {
         .collect()
 }
 
+/// Cooperative 256-thread dense MSA serves 64..=1,024 reads (including
+/// non-power-of-two counts like 96, 320, 768, and 1,000) across all six
+/// dense pipelines (`MsaMatrixBitsUnit`, `MsaMatrixI8`, `MsaMatrixI8F32`,
+/// `MsaMatrixInt`, `MsaMatrixIntF32`, and `MsaMatrixFloat`), keeping exact
+/// host scoring, Boltzmann ground counts within 4 SD of 0.3994141175, and
+/// distinct trajectories across words.
+#[test]
+fn dense_msa_scales_to_1024_reads_and_matches_boltzmann() {
+    let dev = MetalDevice::open(0).unwrap();
+    const BETA: f64 = 0.5;
+    const P_GROUND: f64 = 0.399_414_117_5;
+    const SEEDS: u64 = 8;
+    let ring = boltzmann_ring();
+    let wide_ring = with_wide_pin(&ring);
+    let weighted = |lane| {
+        dense(Tuning {
+            msa_weighted_lane: Some(lane),
+            ..Tuning::default()
+        })
+    };
+    let float = dense(Tuning {
+        msa_float_lane: true,
+        ..Tuning::default()
+    });
+    let cases = [
+        (
+            "msa_matrix_bits_unit",
+            &ring,
+            -5_000_i64,
+            dense(Tuning::default()),
+        ),
+        ("msa_matrix_i8", &ring, -5_000, weighted(MsaLane::I32)),
+        ("msa_matrix_i8_f32", &ring, -5_000, weighted(MsaLane::F32)),
+        (
+            "msa_matrix_int",
+            &wide_ring,
+            -205_000,
+            weighted(MsaLane::I32),
+        ),
+        (
+            "msa_matrix_int_f32",
+            &wide_ring,
+            -205_000,
+            weighted(MsaLane::F32),
+        ),
+        ("msa_matrix_float", &ring, -5_000, float),
+    ];
+    for &(pipeline, graph, ground_milli, tuning) in &cases {
+        for reads in [64_usize, 96, 128, 256, 320, 512, 768, 1_000, 1_024] {
+            let mut total_ground = 0_usize;
+            for seed in 0..SEEDS {
+                let p = SampleParams {
+                    num_reads: reads,
+                    num_sweeps: 256,
+                    sweeps_per_beta: 4,
+                    beta_range: Some((BETA, BETA)),
+                    seed,
+                    ..SampleParams::default()
+                };
+                let out = sample_ising_tuned(&dev, graph, &p, Kernel::Msa, tuning)
+                    .unwrap_or_else(|e| panic!("{pipeline} reads={reads} seed={seed}: {e:?}"));
+                assert_eq!(out.storage, Storage::Dense, "{pipeline} reads={reads}");
+                assert_eq!(out.pipeline, pipeline, "{pipeline} reads={reads}");
+                assert_eq!(out.reads.len(), reads, "{pipeline} reads={reads}");
+                let ground = out
+                    .reads
+                    .iter()
+                    .filter(|read| {
+                        let host = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
+                        assert_eq!(
+                            read.energy_milli, host,
+                            "{pipeline} reads={reads} seed={seed}"
+                        );
+                        host == ground_milli
+                    })
+                    .count();
+                total_ground += ground;
+
+                if reads >= 256 && seed == 0 {
+                    let full_words = reads / 32;
+                    let word_trajectories: BTreeSet<Vec<Vec<i8>>> = (0..full_words)
+                        .map(|w| {
+                            out.reads[w * 32..(w + 1) * 32]
+                                .iter()
+                                .map(|r| r.spins.clone())
+                                .collect()
+                        })
+                        .collect();
+                    assert_eq!(
+                        word_trajectories.len(),
+                        full_words,
+                        "{pipeline} reads={reads}: duplicate word trajectories ({} distinct of {full_words})",
+                        word_trajectories.len()
+                    );
+                }
+            }
+            let total_samples = SEEDS as usize * reads;
+            let mean = total_samples as f64 * P_GROUND;
+            let sd = (total_samples as f64 * P_GROUND * (1.0 - P_GROUND)).sqrt();
+            assert!(
+                (total_ground as f64 - mean).abs() <= 4.0 * sd,
+                "{pipeline} reads={reads}: pooled ground {total_ground}/{total_samples} \
+                 outside 4 SD of {mean:.1} (sd {sd:.1})"
+            );
+        }
+    }
+}
+
+/// Complete ferromagnet K_65 at beta = 0.03 and 1,024 reads on dense unit
+/// MSA matches the exact Boltzmann aligned fraction `2.0 / Z` within 4 SD.
+#[test]
+fn dense_unit_1024_reads_k65_matches_boltzmann() {
+    let dev = MetalDevice::open(0).unwrap();
+    let n = 65_usize;
+    let ferromagnet_beta = 0.03_f64;
+    let mut edges = Vec::with_capacity(n * (n - 1) / 2);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            edges.push((i, j));
+        }
+    }
+    let fm = IsingGraph::new(vec![0.0; n], vec![-1.0; edges.len()], edges);
+    let e0 = -((n * (n - 1) / 2) as f64);
+    let aligned_milli = -i64::try_from(n * (n - 1) / 2).unwrap() * 1_000;
+    let mut z = 0.0_f64;
+    let mut binom = 1.0_f64;
+    for k in 0..=n {
+        let m = (n as f64) - 2.0 * (k as f64);
+        let e = -(m * m - n as f64) / 2.0;
+        z += binom * (-ferromagnet_beta * (e - e0)).exp();
+        if k < n {
+            binom *= (n - k) as f64 / (k + 1) as f64;
+        }
+    }
+    let expected_p = 2.0 / z;
+    let reads = 1_024_usize;
+    let mut pooled = 0_usize;
+    for seed in 0..4_u64 {
+        let p = SampleParams {
+            num_reads: reads,
+            num_sweeps: 512,
+            sweeps_per_beta: 4,
+            beta_range: Some((ferromagnet_beta, ferromagnet_beta)),
+            seed,
+            ..SampleParams::default()
+        };
+        let out = sample_ising_tuned(&dev, &fm, &p, Kernel::Msa, dense(Tuning::default()))
+            .unwrap_or_else(|e| panic!("K_65 1024 reads seed {seed}: {e:?}"));
+        assert_eq!(out.storage, Storage::Dense);
+        assert_eq!(out.pipeline, "msa_matrix_bits_unit");
+        assert_eq!(out.reads.len(), reads);
+        let aligned = out
+            .reads
+            .iter()
+            .filter(|r| {
+                let host = energy_milli(&r.spins, &fm.h, &fm.j, &fm.edges);
+                assert_eq!(r.energy_milli, host, "K_65 seed {seed}");
+                host == aligned_milli
+            })
+            .count();
+        pooled += aligned;
+    }
+    let total = 4 * reads;
+    let mean = total as f64 * expected_p;
+    let sd = (total as f64 * expected_p * (1.0 - expected_p)).sqrt();
+    assert!(
+        (pooled as f64 - mean).abs() <= 4.0 * sd,
+        "K_65 1024-read dense unit aligned {pooled}/{total} outside 4 SD of {mean:.1} (p = {expected_p:.4}, sd = {sd:.1})"
+    );
+}
+
+/// Dense I32 weighted MSA's per-rung `kt` threshold table produces bit-identical
+/// spins to the exact `-ln(u)` comparison (`msa_exact_neglog: true`).
+#[test]
+fn dense_i32_kt_table_matches_exact_neglog() {
+    let dev = MetalDevice::open(0).unwrap();
+    for (label, precision) in [("i8", Precision::Int8), ("int32", Precision::Int32)] {
+        let (graph, _) = planted_complete(64, precision);
+        for reads in [64_usize, 128, 320, 1_024] {
+            let p = params(reads, 64, 4, 17);
+            let with_kt = run(
+                &dev,
+                &graph,
+                &p,
+                dense(Tuning {
+                    msa_weighted_lane: Some(MsaLane::I32),
+                    msa_exact_neglog: false,
+                    ..Tuning::default()
+                }),
+            );
+            let exact = run(
+                &dev,
+                &graph,
+                &p,
+                dense(Tuning {
+                    msa_weighted_lane: Some(MsaLane::I32),
+                    msa_exact_neglog: true,
+                    ..Tuning::default()
+                }),
+            );
+            assert_eq!(with_kt.storage, Storage::Dense, "{label} reads={reads}");
+            assert_eq!(with_kt.pipeline, exact.pipeline, "{label} reads={reads}");
+            assert_eq!(
+                spins(&with_kt.reads),
+                spins(&exact.reads),
+                "{label} reads={reads}: kt table diverged from exact -ln(u)"
+            );
+        }
+    }
+}
+
 /// Reads one dispatch runs at most: the batch path's read cap.
 const MAX_READS: usize = 256;
 

@@ -104,11 +104,15 @@ impl SampleError {
     }
 }
 
-/// Largest `num_reads` an SA, Gibbs, or dense-matrix multi-spin dispatch
-/// serves (mirrors CUDA). Also the SA per-threadgroup thread count, well
-/// under `maxTotalThreadsPerThreadgroup`. A multi-spin job on CSR storage
-/// serves up to [`MSA_JOB_MAX_READS`] ([`max_storage_reads`]).
+/// Largest `num_reads` an SA or Gibbs dispatch serves (mirrors CUDA). Also the
+/// SA per-threadgroup thread count, well under
+/// `maxTotalThreadsPerThreadgroup`. A multi-spin job serves up to
+/// [`MSA_JOB_MAX_READS`] on every storage tier ([`max_storage_reads`]).
 pub(crate) const MAX_READS: usize = 256;
+
+/// Fixed threadgroup width of the cooperative dense-matrix multi-spin kernel
+/// (`kernels/msa_dense.metal`): 256 threads (8 SIMD groups) per problem.
+pub(crate) const MSA_MATRIX_THREADS: usize = 256;
 
 /// The most reads one job of `kernel` gets on any storage: the cap
 /// `Sampler::max_reads` reports.
@@ -120,11 +124,11 @@ pub(crate) const fn kernel_max_reads(kernel: Kernel) -> usize {
 }
 
 /// The most reads one job of `kernel` gets on `storage`: [`MSA_JOB_MAX_READS`]
-/// for a multi-spin job on CSR storage, whose threadgroups each hold one
-/// 32-read word, and [`MAX_READS`] everywhere else.
+/// for every multi-spin storage tier (CSR and dense matrix), and [`MAX_READS`]
+/// for SA and Gibbs.
 pub(crate) const fn max_storage_reads(kernel: Kernel, storage: Storage) -> usize {
     match (kernel, storage) {
-        (Kernel::Msa, Storage::Threadgroup | Storage::Spill) => MSA_JOB_MAX_READS,
+        (Kernel::Msa, Storage::Threadgroup | Storage::Spill | Storage::Dense) => MSA_JOB_MAX_READS,
         _ => MAX_READS,
     }
 }
@@ -265,25 +269,20 @@ const MSA_MATRIX_COLUMNS_PER_SEC: f64 = 6.0e7;
 /// Margin on [`MSA_MATRIX_COLUMNS_PER_SEC`], so a chunk planned at the
 /// 500 ms ceiling runs about 200 ms on the slowest measured shape.
 const MSA_MATRIX_THROUGHPUT_SAFETY: f64 = 0.4;
-/// Threadgroups the dense-matrix rate was measured at, at most: one problem
-/// of [`MAX_READS`] reads, the only batch the dense path runs. More
-/// threadgroups at once can saturate the GPU, which the linear rate does not
-/// model.
-const MSA_MATRIX_MEASURED_GROUPS: usize = MAX_READS / MSA_LANES;
 /// Longest piece of one sweep a command buffer may hold, in milliseconds.
 /// Dense multi-spin, dense Gibbs, dense SA, and global SA split a longer
 /// sweep into colour classes or node blocks. Every other kernel's part is a
 /// whole sweep, so [`check_one_sweep`] refuses that sweep.
 pub(crate) const ONE_PART_MAX_MS: f64 = 400.0;
 
-/// Planned column updates per second of `groups` dense-matrix threadgroups
-/// that share the GPU with `in_flight` batches of the same shape.
+/// Planned column updates per second of `groups` cooperative 256-thread
+/// dense-matrix threadgroups (one per problem) that share the GPU with
+/// `in_flight` batches of the same shape. Core scaling saturates at
+/// [`host_gpu_cores`].
 fn msa_matrix_rate(groups: usize, in_flight: usize) -> f64 {
-    debug_assert!(
-        groups <= MSA_MATRIX_MEASURED_GROUPS,
-        "{groups} dense-matrix threadgroups exceed the measured {MSA_MATRIX_MEASURED_GROUPS}"
-    );
-    MSA_MATRIX_COLUMNS_PER_SEC * MSA_MATRIX_THROUGHPUT_SAFETY * groups.max(1) as f64
+    MSA_MATRIX_COLUMNS_PER_SEC
+        * MSA_MATRIX_THROUGHPUT_SAFETY
+        * groups.min(host_gpu_cores().max(1)).max(1) as f64
         / in_flight.max(1) as f64
 }
 
@@ -535,7 +534,14 @@ fn mean_degree(graph: &IsingGraph) -> f64 {
 fn one_sweep_ms(shape: &SweepShape) -> f64 {
     let n = shape.nodes as f64;
     let Some(table) = sparse_sweep_ns(shape.kernel, shape.storage) else {
-        return n * n / matrix_columns_per_sec(shape.kernel) * 1000.0;
+        let passes = if shape.kernel == Kernel::Msa {
+            simd_rounded_reads(shape.reads)
+                .div_ceil(MSA_MATRIX_THREADS)
+                .max(1) as f64
+        } else {
+            1.0
+        };
+        return n * n * passes / matrix_columns_per_sec(shape.kernel) * 1000.0;
     };
     let unit_ms = MAX_READS as f64 * n * piecewise_linear(table, shape.degree) / 1e6;
     let parallel = parallel_reads_per_core(shape.kernel) * shape.cores.max(1) as f64;
@@ -2597,31 +2603,39 @@ impl EncodedBatch {
                 words,
                 state_bytes,
                 shared_spins,
-                virtual_threads,
+                dense_window,
                 weighted,
             } => {
                 self.bind_colors(encoder, *words);
                 set_bytes_i32(encoder, 21, beta_start);
                 set_bytes_i32(encoder, 22, beta_count);
                 encoder.set_buffer(23, Some(&persist.0), 0);
-                if let Some(rng) = &persist.1 {
-                    encoder.set_buffer(24, Some(rng), 0);
+                if let Some(aux) = &persist.1 {
+                    encoder.set_buffer(24, Some(aux), 0);
                 }
                 encoder.set_threadgroup_memory_length(0, *state_bytes);
                 // Every multi-spin entry declares the sweep window. Only a
-                // spill or dense-matrix entry declares `K`.
+                // sparse spill entry declares `K`.
                 set_bytes_i32(encoder, 27, sweep_start);
                 set_bytes_i32(encoder, 28, sweep_count);
                 if let Some(shared) = shared_spins {
                     set_bytes_i32(encoder, 26, *shared);
                 }
-                if let Some(width) = virtual_threads {
-                    // Slot 29 holds V and the colour-class window. Indices
-                    // past 30 are not a legal kernel argument.
+                if let Some((field_max, kt_len, tg_spin_words)) = dense_window {
+                    // Slot 29 holds the colour-class window plus `field_max`,
+                    // `kt_len`, and `tg_spin_words`. Indices past 30 are not
+                    // legal arguments.
                     set_bytes_i32s(
                         encoder,
                         29,
-                        &[*width, part_start, part_count, self.num_parts],
+                        &[
+                            part_start,
+                            part_count,
+                            self.num_parts,
+                            *field_max,
+                            *kt_len,
+                            *tg_spin_words,
+                        ],
                     );
                 } else if let Some(layout) = weighted {
                     encoder.set_buffer(29, Some(layout), 0);
@@ -3290,15 +3304,10 @@ fn validate_batch_inner<'a>(
     let scale = batch_i8_scale(graphs, rep, i8.csr || i8.dense);
     let i8_scale = scale.filter(|_| i8.csr);
     let dense_i8_scale = scale.filter(|_| i8.dense && !unit);
-    // A wide multi-spin model that can stay on CSR storage takes the lane its
-    // largest local field in coefficient steps selects, or the override.
-    // The default route still sends a degree past `MSA_SPARSE_MAX_DEG` to
-    // dense storage, which keeps the integer table. `force_sparse` keeps
-    // this lane at any degree.
-    let csr_lane = if kernel == Kernel::Msa
-        && rep == Representation::Wide
-        && dense != DenseMode::Forced
-    {
+    // A wide multi-spin model takes the lane its largest local field in
+    // coefficient steps selects, or the explicit override, on both CSR and
+    // dense-matrix storage.
+    let weighted_lane = if kernel == Kernel::Msa && rep == Representation::Wide {
         match msa_weighted_lane {
             Some(lane) => lane,
             None => crate::representation::batch_wide_unit(graphs).map_or(MsaLane::I32, |unit| {
@@ -3333,7 +3342,7 @@ fn validate_batch_inner<'a>(
     let footprint = admit_shape(
         kernel,
         &shape,
-        csr_lane,
+        weighted_lane,
         limits,
         dense,
         || crate::topology::dense_candidate(first),
@@ -3359,11 +3368,7 @@ fn validate_batch_inner<'a>(
         shape,
         unit,
         unit_wide,
-        weighted_lane: if footprint.storage == Storage::Dense {
-            MsaLane::I32
-        } else {
-            csr_lane
-        },
+        weighted_lane,
         schedule,
     })
 }
@@ -4058,6 +4063,26 @@ fn new_msa_persistent(
     Ok((state, rng))
 }
 
+/// Dense-matrix multi-spin carry-over state: word-major `persistent_state`
+/// (`[num_problems * words * N]` `uint`, bound at slot 23) and the transposed
+/// `by_replica` view (`[num_problems * ceil(N / 32) * replicas]` `uint`, bound
+/// at slot 24). Draws are keyed hashes, so no RNG streams persist.
+fn new_msa_dense_persistent(
+    pool: &BufferPool,
+    device: &metal::DeviceRef,
+    num_problems: usize,
+    words: usize,
+    n: usize,
+) -> Result<(metal::Buffer, Option<metal::Buffer>), SampleError> {
+    let replicas = words * MSA_LANES;
+    let state = pool.take(device, (num_problems * words * n.max(1) * 4) as u64)?;
+    let by_replica = pool.take(
+        device,
+        (num_problems * n.div_ceil(32).max(1) * replicas * 4) as u64,
+    )?;
+    Ok((state, Some(by_replica)))
+}
+
 /// Per-kernel encode state: the carry-over buffers every chunk binds, plus
 /// what the colour-block kernels need at bind time. Replaces the pair of
 /// `Option`s the loop used to match on.
@@ -4072,26 +4097,26 @@ enum KernelEncode {
         shared_spins: Option<i32>,
     },
     Msa {
-        /// Spin words, bound at slot 23, and the RNG streams, bound at slot
-        /// 24 on every entry but the keyed weighted ones (integer and float).
+        /// Spin words, bound at slot 23, and either the sparse unit RNG
+        /// streams or dense MSA's transposed `by_replica` buffer at slot 24
+        /// (`None` on keyed sparse weighted and float entries).
         persist: (metal::Buffer, Option<metal::Buffer>),
         /// Words per problem, bound at slot 19.
         words: i32,
-        /// Bytes of `threadgroup uint state[min(N, K)]` at threadgroup
-        /// index 0, rounded up to Metal's 16-byte granularity, plus the I32
-        /// rung threshold table that follows the spin words when it has
-        /// entries.
+        /// Bytes of threadgroup(0) memory, rounded up to Metal's 16-byte
+        /// granularity: spin words (plus optional rung `kt` table) on sparse,
+        /// or cooperative row/partial (plus optional `kt` table) on dense.
         state_bytes: u64,
-        /// `K`, bound at slot 26 on a spill or dense-matrix build. `None` for
-        /// the plain unit entry, which keeps every word in threadgroup memory.
-        /// Slots 28 and 29 are the sweep window on every multi-spin entry.
+        /// `K`, bound at slot 26 on a sparse spill build. `None` for the plain
+        /// unit entry and for dense-matrix MSA.
         shared_spins: Option<i32>,
-        /// `V`, the sparse dispatch width the dense-matrix kernel emulates,
-        /// bound at slot 29; `None` on CSR storage.
-        virtual_threads: Option<i32>,
+        /// `(field_max, kt_len, tg_spin_words)` bound alongside the
+        /// colour-class window at slot 29 on dense-matrix MSA; `None` on CSR
+        /// storage.
+        dense_window: Option<(i32, i32, i32)>,
         /// The sparse weighted layout bound at slot 29
         /// ([`WeightedLayout::words`]), including the float lane. `None` on
-        /// every other entry. Mutually exclusive with `virtual_threads`,
+        /// every other entry. Mutually exclusive with `dense_window`,
         /// which uses the same slot on the dense-matrix kernel.
         weighted: Option<metal::Buffer>,
     },
@@ -4359,8 +4384,8 @@ fn encode_batch_storage_with_beta(
     let sweeps_per = schedule.sweeps_per_beta;
     let rungs = schedule.rungs;
     let budget = LadderBudget::of_device(&device.device);
-    // The admission chose the lane of a sparse weighted multi-spin batch and
-    // priced it. A matrix batch stays on the integer table.
+    // The admission chose the lane of a weighted multi-spin batch (CSR or
+    // dense-matrix) and priced it.
     let weighted_f32 = weighted_lane == MsaLane::F32;
     // Every wide pipeline binds the acceptance table except weighted F32.
     let accept_table = wide && !weighted_f32;
@@ -4492,12 +4517,11 @@ fn encode_batch_storage_with_beta(
         Kernel::Gibbs if float => PipelineId::GibbsFloat,
         Kernel::Gibbs => PipelineId::Gibbs,
     };
-    // A dense-matrix multi-spin batch keeps the RNG streams of the sparse
-    // pipeline the model would take, so it emulates that pipeline's dispatch
-    // width. A dense-matrix multi-spin batch holds a bit matrix for a unit
-    // model. Every other dense batch, and a multi-spin batch that is not a
-    // unit model, holds the narrowest matrix its coefficients fit: `int8_t`
-    // storage needs no CSR rule here.
+    // A dense-matrix multi-spin batch holds a bit matrix for a unit model.
+    // Every other dense batch, and a multi-spin batch that is not a unit
+    // model, holds the narrowest matrix its coefficients fit: `int8_t` storage
+    // needs no CSR rule here, and weighted dense MSA selects I32 vs F32 lane
+    // just like sparse MSA.
     let (pipeline_id, i8_scale) = if matrix {
         let dense_i8 = dense_i8_scale;
         let pipeline_id = match kernel {
@@ -4510,7 +4534,9 @@ fn encode_batch_storage_with_beta(
             Kernel::Gibbs if float => PipelineId::GibbsMatrixFloat,
             Kernel::Gibbs => PipelineId::GibbsMatrixI8,
             _ if unit => PipelineId::MsaMatrixBitsUnit,
+            _ if dense_i8.is_some() && weighted_f32 => PipelineId::MsaMatrixI8F32,
             _ if dense_i8.is_some() => PipelineId::MsaMatrixI8,
+            _ if wide && weighted_f32 => PipelineId::MsaMatrixIntF32,
             _ if wide => PipelineId::MsaMatrixInt,
             _ => PipelineId::MsaMatrixFloat,
         };
@@ -4519,17 +4545,18 @@ fn encode_batch_storage_with_beta(
         (sparse_id, i8_scale)
     };
     let pipeline = device.pipeline(pipeline_id)?;
-    // The sparse pipeline's thread limit, read by the multi-spin width and by
-    // the dense-matrix Gibbs kernel that is not wide (both keep the sparse RNG
-    // streams). Every other batch never reads it, so a dense-matrix SA or
-    // wide Gibbs batch does not compile the sparse pipeline.
-    let sparse_threads = if kernel == Kernel::Msa || (kernel == Kernel::Gibbs && matrix && !wide) {
-        device
-            .pipeline(sparse_id)?
-            .max_total_threads_per_threadgroup() as usize
-    } else {
-        0
-    };
+    // The sparse pipeline's thread limit, read by the CSR multi-spin width and
+    // by the dense-matrix Gibbs kernel that is not wide (which keeps the
+    // sparse RNG streams). Cooperative dense MSA uses a fixed 256-thread width
+    // with keyed draws and never compiles the sparse pipeline.
+    let sparse_threads =
+        if (kernel == Kernel::Msa && !matrix) || (kernel == Kernel::Gibbs && matrix && !wide) {
+            device
+                .pipeline(sparse_id)?
+                .max_total_threads_per_threadgroup() as usize
+        } else {
+            0
+        };
 
     // Dispatch geometry is constant across a batch's chunks, and must be: the
     // chromatic and multi-spin kernels' RNG stream identity is
@@ -4545,25 +4572,27 @@ fn encode_batch_storage_with_beta(
     // group is capped at 256 by the kernel's `threadgroup int
     // partial_energies[256]` reduction array.
     //
-    // Multi-spin: one threadgroup per (problem, 32-replica word), `words`
-    // threadgroups per problem, 1,024 threads splitting each colour class.
+    // Multi-spin: CSR dispatches one threadgroup per (problem, 32-replica word)
+    // with up to 1,024 threads splitting each colour class; dense-matrix
+    // dispatches one cooperative 256-thread threadgroup per problem across all
+    // `words` (1..=32).
     let words = num_reads.div_ceil(MSA_LANES);
     let max_threads = pipeline.max_total_threads_per_threadgroup() as usize;
-    // The sparse multi-spin width: the dense-matrix kernel's RNG streams.
     let msa_width = MSA_THREADS.min(sparse_threads).max(1);
     if matrix
         && kernel == Kernel::Msa
-        && (max_threads < MSA_LANES || pipeline.thread_execution_width() as usize != MSA_LANES)
+        && (max_threads < MSA_MATRIX_THREADS
+            || pipeline.thread_execution_width() as usize != MSA_LANES)
     {
         return Err(SampleError::TooLarge(format!(
-            "the dense-matrix multi-spin kernel needs one {MSA_LANES}-lane SIMD group per threadgroup; \
+            "the dense-matrix multi-spin kernel needs {MSA_MATRIX_THREADS} threads of width {MSA_LANES}; \
              this device admits {max_threads} threads of width {}",
             pipeline.thread_execution_width()
         )));
     }
     let (groups, threads_per_group) = match kernel {
-        // One SIMD group per (problem, word) on dense-matrix storage.
-        Kernel::Msa if matrix => (num_problems * words, MSA_LANES),
+        // One cooperative 256-thread group per problem on dense-matrix storage.
+        Kernel::Msa if matrix => (num_problems, MSA_MATRIX_THREADS),
         Kernel::Msa => (num_problems * words, msa_width),
         Kernel::Gibbs if node_parallel && wide => {
             if max_threads < WIDE_GIBBS_GROUP {
@@ -4612,24 +4641,19 @@ fn encode_batch_storage_with_beta(
         packed_size,
     };
 
-    // The multi-spin kernel's spin words live in threadgroup memory sized per
-    // dispatch. A model past `K` keeps the first `K` there and the rest in
-    // its persistent state. Refuse a job the opened device cannot hold rather
-    // than let Metal fail the command buffer, which would end the session as
-    // a DeviceFault for a per-job size problem.
+    // The sparse multi-spin kernel's spin words live in threadgroup memory
+    // sized per dispatch. Dense-matrix MSA keeps spins in device memory and
+    // uses threadgroup(0) for its cooperative row/partial scratch (plus the
+    // per-rung `kt` threshold table on I32 weighted builds). Refuse a job the
+    // opened device cannot hold rather than let Metal fail the command buffer,
+    // which would end the session as a DeviceFault for a per-job size problem.
     let weighted_msa = kernel == Kernel::Msa && (wide || float);
-    // The dense-matrix kernel keeps the spill layout at every precision.
-    // A unit CSR model past `K` does too, so its threadgroup array is `K`.
-    let shared_spins = (weighted_msa || matrix || (unit && past_k)).then_some(k);
-    let state_bytes = (shared_spins.map_or(n, |k| k.min(n)).max(1) * 4).div_ceil(16) * 16;
-    // The sparse weighted integer-coefficient entry packs its field sums by
-    // the batch's largest local field, in coefficient steps. Its I32 lane
-    // keeps a rung threshold table of up to MSA_KT_LEN 16-bit entries in the
-    // threadgroup memory the spin words leave, and a rung whose table does
-    // not fit keeps the exact -ln(u) comparison.
+    let shared_spins = (!matrix && (weighted_msa || (unit && past_k))).then_some(k);
     let packed_msa = kernel == Kernel::Msa && wide && !matrix;
     let float_sparse = kernel == Kernel::Msa && float && !matrix;
-    let field_max = if packed_msa {
+    let dense_msa = kernel == Kernel::Msa && matrix;
+    let dense_i32 = dense_msa && wide && !weighted_f32;
+    let field_max = if packed_msa || dense_i32 {
         let milli = graphs
             .iter()
             .filter_map(|graph| crate::representation::max_field_milli(graph))
@@ -4643,22 +4667,67 @@ fn encode_batch_storage_with_beta(
     } else {
         0
     };
-    let rung_table_entries = if packed_msa && !weighted_f32 && !tuning.msa_exact_neglog {
-        let spare = tg_limit.saturating_sub(state_bytes + MSA_STATIC_TG_BYTES) / 16 * 8;
-        (usize::try_from(field_max).unwrap_or(0) + 2)
-            .min(MSA_KT_LEN)
-            .min(spare)
+    let (state_bytes, rung_table_entries, rung_table_bytes, dense_tg_spin_words) = if dense_msa {
+        // Binary dense holds `partial[256]`; weighted dense holds `row[256]`,
+        // `partial[256]`, and optional `kt[kt_len]` on I32 builds. When
+        // `replicas < 256` with column striping (`stride > 1`) and the
+        // transposed spin table fits in <= 16 KB of remaining threadgroup
+        // memory, stage `by_replica` in threadgroup(0) after `kt`.
+        let replicas = words * MSA_LANES;
+        let node_words = n.div_ceil(32).max(1);
+        let spin_words = node_words.saturating_mul(replicas);
+        let base_bytes = if unit {
+            MSA_MATRIX_THREADS * 4
+        } else {
+            2 * MSA_MATRIX_THREADS * 4
+        };
+        let entries = if dense_i32 && !tuning.msa_exact_neglog {
+            let spare = tg_limit.saturating_sub(base_bytes) / 16 * 8;
+            (usize::try_from(field_max).unwrap_or(0) + 2)
+                .min(MSA_KT_LEN)
+                .min(spare)
+        } else {
+            0
+        };
+        let kt_words = entries.div_ceil(2);
+        let before_spins = base_bytes + kt_words * 4;
+        let wants_tg_spins = replicas < MSA_MATRIX_THREADS
+            && (MSA_MATRIX_THREADS / replicas) > 1
+            && (!unit || node_words >= 32);
+        let spin_bytes = spin_words.saturating_mul(4);
+        let tg_spin_words = if wants_tg_spins
+            && spin_bytes <= 16_384
+            && before_spins.saturating_add(spin_bytes) <= tg_limit
+        {
+            spin_words
+        } else {
+            0
+        };
+        let total_bytes = (before_spins + tg_spin_words * 4).div_ceil(16) * 16;
+        (total_bytes, entries, 0, tg_spin_words)
     } else {
-        0
+        let state_bytes = (shared_spins.map_or(n, |k| k.min(n)).max(1) * 4).div_ceil(16) * 16;
+        let entries = if packed_msa && !weighted_f32 && !tuning.msa_exact_neglog {
+            let spare = tg_limit.saturating_sub(state_bytes + MSA_STATIC_TG_BYTES) / 16 * 8;
+            (usize::try_from(field_max).unwrap_or(0) + 2)
+                .min(MSA_KT_LEN)
+                .min(spare)
+        } else {
+            0
+        };
+        let table_bytes = (entries * 2).div_ceil(16) * 16;
+        (state_bytes, entries, table_bytes, 0)
     };
-    // The table follows the spin words in the threadgroup(0) allocation, so
-    // a dispatch with no entries allocates nothing for it.
-    let rung_table_bytes = (rung_table_entries * 2).div_ceil(16) * 16;
     // `validate_batch_within` refused every batch whose 32-bit kernel
     // indices would pass their range (`capacity::check_indices`).
     if kernel == Kernel::Msa {
-        let wide_cut = if unit_wide { MSA_WIDE_CUT_TG_BYTES } else { 0 };
-        let need = state_bytes + MSA_STATIC_TG_BYTES + wide_cut + rung_table_bytes;
+        let static_tg = if dense_msa { 0 } else { MSA_STATIC_TG_BYTES };
+        let wide_cut = if unit_wide && !dense_msa {
+            MSA_WIDE_CUT_TG_BYTES
+        } else {
+            0
+        };
+        let need = state_bytes + static_tg + wide_cut + rung_table_bytes;
         let have = tg_limit;
         if need > have {
             return Err(SampleError::TooLarge(format!(
@@ -4726,9 +4795,13 @@ fn encode_batch_storage_with_beta(
         None
     };
     let cost = match (rep, kernel) {
-        // Every word update of the dense-matrix kernel walks all `n`
-        // columns, planned at `msa_matrix_rate` column updates per second.
-        (_, Kernel::Msa) if matrix => n.max(1) as f64,
+        // Each cooperative 256-thread problem group walks `n` columns across
+        // `passes = ceil(replicas / 256)` replica passes per spin update,
+        // planned at `msa_matrix_rate` column updates per second.
+        (_, Kernel::Msa) if matrix => {
+            let passes = words.div_ceil(MSA_MATRIX_THREADS / MSA_LANES).max(1);
+            n.max(1) as f64 * passes as f64
+        }
         // A flip of the SA kernel walks the `n` columns of its row, and the
         // SIMD groups of a dispatch run side by side, so one sweep of the
         // dispatch walks `n * n` columns (`num_threads * n * cost`), at
@@ -4920,17 +4993,24 @@ fn encode_batch_storage_with_beta(
             let energies = device
                 .buffer_pool
                 .take(&device.device, (num_samples * 4) as u64)?;
-            // The dense-matrix kernel holds the sparse width of streams. The
-            // keyed weighted entries, integer and float, hold none.
-            let streams_per_group = if matrix { msa_width } else { threads_per_group };
             let keyed_sparse = packed_msa || float_sparse;
-            let persist = new_msa_persistent(
-                &device.buffer_pool,
-                &device.device,
-                groups,
-                n,
-                (!keyed_sparse).then_some(streams_per_group),
-            )?;
+            let persist = if matrix {
+                new_msa_dense_persistent(
+                    &device.buffer_pool,
+                    &device.device,
+                    num_problems,
+                    words,
+                    n,
+                )?
+            } else {
+                new_msa_persistent(
+                    &device.buffer_pool,
+                    &device.device,
+                    groups,
+                    n,
+                    (!keyed_sparse).then_some(threads_per_group),
+                )?
+            };
             pooled.extend([
                 inputs.j.clone(),
                 inputs.h.clone(),
@@ -4952,7 +5032,13 @@ fn encode_batch_storage_with_beta(
                     words: words as i32,
                     state_bytes: (state_bytes + rung_table_bytes) as u64,
                     shared_spins: shared_spins.map(|k| i32::try_from(k).unwrap_or(i32::MAX)),
-                    virtual_threads: matrix.then(|| i32::try_from(msa_width).unwrap_or(i32::MAX)),
+                    dense_window: matrix.then(|| {
+                        (
+                            field_max,
+                            i32::try_from(rung_table_entries).unwrap_or(i32::MAX),
+                            i32::try_from(dense_tg_spin_words).unwrap_or(0),
+                        )
+                    }),
                     weighted: match &weighted_layout {
                         Some(layout) => {
                             let words =
@@ -7752,7 +7838,7 @@ mod tests {
     /// `n`-node dense model at the production planning rate, as
     /// `encode_batch_storage` builds it, with `parts` colour classes.
     fn dense_plan(kernel: Kernel, n: usize, parts: usize) -> (Vec<Chunk>, BatchDims) {
-        let groups = MSA_MATRIX_MEASURED_GROUPS;
+        let groups = 1;
         let (num_threads, cost, rate) = match kernel {
             Kernel::Msa => (groups, n as f64, msa_matrix_rate(groups, 1)),
             Kernel::Gibbs => (MAX_READS, n as f64 / MAX_READS as f64, gibbs_matrix_rate(1)),

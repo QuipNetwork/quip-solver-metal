@@ -2,14 +2,14 @@
 // Copyright (C) 2025 QUIP Protocol Contributors
 
 // ==============================================================================
-// DENSE-MATRIX MULTI-SPIN SIMULATED ANNEALING
+// COOPERATIVE 256-THREAD DENSE-MATRIX MULTI-SPIN SIMULATED ANNEALING
 // ==============================================================================
 // The host appends this file to kernels/msa.metal, so it reuses that file's
-// RNG, geometric draw, float lane uniform, `SplitSpins`, and coefficient
-// typedefs. Each update reads one row of an N * N coupling matrix instead of
-// a CSR row, so the kernel holds a complete or near-complete model of any
-// degree. (The QUIP_MSA_DENSE build of msa.metal is a different thing: CSR
-// rows past one chunk of neighbours.)
+// RNG (`seed_rng`, `xoshiro128starstar`), `sit_out_node`, nonlinear keyed hash
+// (`msa_draw_base`, `lane_hash`, `lane_uniform_23`), `msa_threshold`, and
+// coefficient typedefs. Each update reads one row of an N * N coupling matrix
+// instead of a CSR row, so the kernel holds a complete or near-complete model
+// of any degree.
 //
 // Matrix element per build, row-major, one row per node:
 // - QUIP_MSA_MATRIX_BITS: two bit planes per 32 columns, the words
@@ -22,30 +22,42 @@
 // The diagonal is zero: the host drops self-loops before upload and routes
 // a model with a repeated coupler to CSR storage.
 //
-// Update order and RNG streams equal the sparse kernels' (`msa_body`):
-// - One threadgroup per (problem, word), the sparse grid. Its 32 threads are
-//   one SIMD group and lane r is replica r of the word.
-// - The sparse kernel splits each colour class over `V` threads, the node at
-//   class position k going to thread k % V, and every thread draws once per
-//   node from its own xoshiro128** stream. Here `V` (buffer 29) is the
-//   sparse dispatch width, and the V streams live in this threadgroup's
-//   slice of `persistent_rng`. The SIMD group visits the nodes of a class in
-//   position order; lane 0 advances stream k % V once per node and
-//   broadcasts the draw. Same-colour nodes share no coupling, so visiting
-//   them one after another reads the same fields as visiting them at once.
-// - Each lane sums its local field in ascending column order: `h`, then
-//   every column. The CSR rows are sorted ascending, and a zero entry adds
-//   nothing, so the Float32 sum takes the CSR walk's order of additions.
-//   `the_dense_path_matches_the_sparse_path` (tests/msa_dense.rs) pins it
-//   with a model whose fields round differently in another order.
-// - Every dense tier draws acceptance per lane via `lane_hash(draw, lane)`.
-//   Float tiers stay bit-identical to the sparse float kernel. Dense unit
-//   (`QUIP_MSA_MATRIX_BITS`) draws a geometric threshold per lane from that
-//   hash, capped at the node's bond count `d`, while the sparse unit kernel
-//   reads bit-sliced Bernoulli masks (`metropolis_lanes`), so the two unit
-//   paths agree in distribution, not bit for bit.
-// Spin words [0, shared_spins) live in threadgroup memory and the rest in
-// `persistent_state`, as `SplitSpins` keeps them. The host scores every read.
+// Execution model (256-thread cooperative dense MSA, CUDA b2babed port):
+// - One 256-thread threadgroup per problem across `words` in 1..=32
+//   (`replicas = words * 32` in 32..=1,024).
+// - Two device spin views per problem so threadgroup memory stays <= 32 KB:
+//   - `persistent_state` (`[num_problems * words * N]` `uint`), initialized on
+//     `fresh` chunks with `word_seed ^ (var * 2246822519u)` to match the host
+//     `initial_words` convention.
+//   - Transposed `by_replica` (`[num_problems * ceil(N / 32) * replicas]`
+//     `uint`, 32 nodes per `uint`, contiguous along the replica axis so column
+//     reads coalesce across all 256 threads). Retained in `buffer(24)` across
+//     multi-chunk and parted sweeps.
+// - When `replicas < 256` and `stride = 256 / replicas > 1`, threads stripe
+//   columns and reduce through `partial[256]`. When `node_words * replicas * 4`
+//   fits in the threadgroup scratch budget (`window.tg_spin_words > 0`), the
+//   active transposed view is staged in threadgroup memory across the chunk so
+//   the inner loop uses only `mem_threadgroup` barriers (no device cache flush).
+// - When `replicas >= 256`, `PASSES = ceil(replicas / 256)` in `1..=4`
+//   (templated on `PASSES` to keep accumulators in scalar registers): each
+//   thread exclusively owns its `PASSES` replicas in `by_replica` (no
+//   cross-thread device barrier needed in the inner loop).
+// - Binary (`QUIP_MSA_MATRIX_BITS`) reads uniform `J_row` bit-plane words
+//   directly from Apple Silicon's uniform cache without row staging. Weighted
+//   (`!QUIP_MSA_MATRIX_BITS`) cooperatively loads 256-element tiles of `J_row`
+//   into threadgroup `row[256]` once per tile.
+// - Acceptance draws are keyed hashes `lane_hash(msa_draw_base(base, beta_idx,
+//   sweep, var), rep)`, eliminating `persistent_rng` and keeping parted sweeps
+//   bit-identical to whole sweeps.
+// - Integer weighted I32 builds (`QUIP_MSA_MATRIX_I32`) populate a per-rung
+//   `kt` threshold table in threadgroup memory once per rung via
+//   `msa_threshold`, matching the exact `-ln(u)` comparison bit for bit.
+// - Integer weighted F32 (`QUIP_MSA_LANE_F32`), binary (`QUIP_MSA_MATRIX_BITS`),
+//   and real (`QUIP_FLOAT`) builds compare `lane_uniform_23` against
+//   `precise::exp(-beta * 2 * g)` and accept flat moves unconditionally since
+//   dense visits nodes sequentially with `sit_out_node`.
+
+#define MSA_MATRIX_THREADS 256
 
 #ifdef QUIP_MSA_MATRIX_BITS
 typedef uint matrix_elem_t;
@@ -53,7 +65,11 @@ typedef uint matrix_elem_t;
 typedef weighted_coef_t matrix_elem_t;
 #endif
 
-// The words a row of the matrix occupies.
+#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_BITS) && !defined(QUIP_MSA_LANE_F32)
+#define QUIP_MSA_MATRIX_I32 1
+#endif
+
+// The elements a row of the matrix occupies.
 inline uint matrix_row_elems(int n) {
 #ifdef QUIP_MSA_MATRIX_BITS
     return 2u * uint((n + 31) / 32);
@@ -62,37 +78,292 @@ inline uint matrix_row_elems(int n) {
 #endif
 }
 
-// Lane `lane`'s spins at the 32 columns [32b, 32b + 32), as one word: bit j
-// is the spin of column 32b + j (1 meaning -1). Lane j loads the spin word
-// of column 32b + j, one coalesced read for the SIMD group, and a butterfly
-// of shuffles transposes the 32 x 32 bit block, so lane l ends with bit l of
-// every word. Columns past `n` read as +1; their couplings are zero.
-template <typename Spins>
-inline uint matrix_lane_block(Spins state, int b, int n, uint lane) {
-    int column = b * 32 + int(lane);
-    uint word = (column < n) ? state.get(column) : 0u;
-    // Stage s swaps bit c of row r with bit c ^ s of row r ^ s wherever bit
-    // s of r and of c differ; the five stages together are the transpose.
-    const uint masks[5] = {0x0000FFFFu, 0x00FF00FFu, 0x0F0F0F0Fu, 0x33333333u, 0x55555555u};
-    #pragma unroll
-    for (int stage = 0; stage < 5; ++stage) {
-        uint s = 16u >> uint(stage);
-        uint low = masks[stage];
-        uint other = simd_shuffle_xor(word, ushort(s));
-        word = ((lane & s) == 0u)
-            ? ((word & low) | ((other & low) << s))
-            : ((word & ~low) | ((other & ~low) >> s));
-    }
-    return word;
-}
-
-// One slot: a kernel buffer index stops at 30, and 0..29 are already bound.
+// One slot: a kernel buffer index stops at 30, and 0..29 are already assigned.
 struct MsaWindow {
-    int virtual_threads;
     int part_start;
     int part_count;
     int num_parts;
+    int field_max;
+    int kt_len;
+    int tg_spin_words;
 };
+
+#ifdef QUIP_MSA_MATRIX_BITS
+
+// Metropolis test of one binary dense replica lane with its own draw.
+// Accepts flat moves (g == 0) unconditionally because dense MSA updates nodes
+// sequentially with `sit_out_node`.
+inline bool dense_binary_ok(int field, uint mine, float two_beta, uint h) {
+    int g = mine ? field : -field;
+    if (g <= 0) {
+        return true;
+    }
+    return lane_uniform_23(h) < precise::exp(-two_beta * float(g));
+}
+
+template <int PASSES>
+inline void dense_binary_tile_step(
+    int node, int node_words, int replicas, int num_reads, int tid,
+    int h_node, float two_beta, uint draw_base,
+    device const uint* J_row,
+    device uint* by_replica
+) {
+    if (PASSES == 1 && tid >= replicas) {
+        return;
+    }
+    bool last_active = (PASSES - 1) * MSA_MATRIX_THREADS + tid < replicas;
+    int fields[PASSES];
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        fields[p] = h_node;
+    }
+    for (int w = 0; w < node_words; ++w) {
+        uint neg = J_row[2u * uint(w)];
+        uint nz = J_row[2u * uint(w) + 1u];
+        int base_pop = int(popcount(nz));
+        device const uint* br = by_replica + uint(w) * uint(replicas) + uint(tid);
+        #pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            if (p < PASSES - 1 || last_active) {
+                uint disagree = (br[p * MSA_MATRIX_THREADS] ^ neg) & nz;
+                fields[p] += base_pop - 2 * int(popcount(disagree));
+            }
+        }
+    }
+    uint node_row = uint(node >> 5) * uint(replicas);
+    uint node_bit = 1u << uint(node & 31);
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        int rep = p * MSA_MATRIX_THREADS + tid;
+        if (p < PASSES - 1 || last_active) {
+            if (rep < num_reads) {
+                uint cur = by_replica[node_row + uint(rep)];
+                uint mine = (cur & node_bit) ? 1u : 0u;
+                if (dense_binary_ok(fields[p], mine, two_beta, lane_hash(draw_base, rep))) {
+                    by_replica[node_row + uint(rep)] = cur ^ node_bit;
+                }
+            }
+        }
+    }
+}
+
+template <typename SpinPtr>
+inline void dense_binary_striped_step(
+    int node, int node_words, int replicas, int num_reads, int tid,
+    int h_node, float two_beta, uint draw_base,
+    device const uint* J_row,
+    SpinPtr spins_view,
+    threadgroup int* partial
+) {
+    int stride = MSA_MATRIX_THREADS / replicas;
+    int active = stride * replicas;
+    int sub = tid / replicas;
+    int rep = tid - sub * replicas;
+    int acc = 0;
+    if (tid < active) {
+        for (int w = sub; w < node_words; w += stride) {
+            uint neg = J_row[2u * uint(w)];
+            uint nz = J_row[2u * uint(w) + 1u];
+            uint disagree = (spins_view[uint(w) * uint(replicas) + uint(rep)] ^ neg) & nz;
+            acc += int(popcount(nz)) - 2 * int(popcount(disagree));
+        }
+        partial[sub * replicas + rep] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < num_reads) {
+        int field = h_node;
+        for (int s = 0; s < stride; ++s) {
+            field += partial[s * replicas + tid];
+        }
+        uint node_row = uint(node >> 5) * uint(replicas);
+        uint node_bit = 1u << uint(node & 31);
+        uint cur = spins_view[node_row + uint(tid)];
+        uint mine = (cur & node_bit) ? 1u : 0u;
+        if (dense_binary_ok(field, mine, two_beta, lane_hash(draw_base, tid))) {
+            spins_view[node_row + uint(tid)] = cur ^ node_bit;
+        }
+    }
+}
+
+#else
+
+// Metropolis test of one weighted dense replica lane with its own draw.
+// Accepts flat moves (g == 0) unconditionally because dense MSA updates nodes
+// sequentially with `sit_out_node`.
+inline bool dense_weighted_ok(
+    weighted_field_t field, uint mine, uint h,
+#ifdef QUIP_MSA_MATRIX_I32
+    uint kt_last, threadgroup const ushort* kt,
+    long beta_fixed, int cut, device const long* wide_accept
+#else
+    float beta
+#endif
+) {
+    weighted_field_t g = mine ? field : -field;
+#ifdef QUIP_MSA_MATRIX_I32
+    if (g <= 0) {
+        return true;
+    }
+    uint k = h >> 16;
+    if (kt_last != 0u) {
+        return k < uint(kt[min(uint(g), kt_last)]);
+    }
+    int de = 2 * g;
+    return de <= cut && long(de) * beta_fixed < wide_accept[k];
+#else
+    if (g <= weighted_field_t(0)) {
+        return true;
+    }
+    return lane_uniform_23(h) < precise::exp(-beta * (2.0f * float(g)));
+#endif
+}
+
+template <int PASSES>
+inline void dense_weighted_tile_step(
+    int node, int n, int replicas, int num_reads, int tid,
+    device const matrix_elem_t* J_row, weighted_field_t h_node,
+    uint draw_base,
+    threadgroup weighted_field_t* row,
+    device uint* by_replica,
+#ifdef QUIP_MSA_MATRIX_I32
+    uint kt_last, threadgroup const ushort* kt,
+    long beta_fixed, int cut, device const long* wide_accept
+#else
+    float beta
+#endif
+) {
+    weighted_field_t fields[PASSES];
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        fields[p] = h_node;
+    }
+    bool last_active = (PASSES - 1) * MSA_MATRIX_THREADS + tid < replicas;
+    for (int base = 0; base < n; base += MSA_MATRIX_THREADS) {
+        int j = base + tid;
+        row[tid] = (j < n && j != node)
+            ? weighted_field_t(J_row[j])
+            : weighted_field_t(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int offset = 0; offset < MSA_MATRIX_THREADS && base + offset < n; offset += 32) {
+            uint spins[PASSES];
+            device const uint* br =
+                by_replica + uint((base + offset) >> 5) * uint(replicas) + uint(tid);
+            #pragma unroll
+            for (int p = 0; p < PASSES; ++p) {
+                spins[p] = (p < PASSES - 1 || last_active) ? br[p * MSA_MATRIX_THREADS] : 0u;
+            }
+            #pragma unroll
+            for (int bit = 0; bit < 32; ++bit) {
+                weighted_field_t coef = row[offset + bit];
+                weighted_field_t neg_coef = -coef;
+                #pragma unroll
+                for (int p = 0; p < PASSES; ++p) {
+                    fields[p] += ((spins[p] >> uint(bit)) & 1u) ? neg_coef : coef;
+                }
+            }
+        }
+        if (base + MSA_MATRIX_THREADS < n) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    uint node_row = uint(node >> 5) * uint(replicas);
+    uint node_bit = 1u << uint(node & 31);
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        int rep = p * MSA_MATRIX_THREADS + tid;
+        if (p < PASSES - 1 || last_active) {
+            if (rep < num_reads) {
+                uint cur = by_replica[node_row + uint(rep)];
+                uint mine = (cur & node_bit) ? 1u : 0u;
+                if (dense_weighted_ok(
+                        fields[p], mine, lane_hash(draw_base, rep),
+#ifdef QUIP_MSA_MATRIX_I32
+                        kt_last, kt, beta_fixed, cut, wide_accept
+#else
+                        beta
+#endif
+                    )) {
+                    by_replica[node_row + uint(rep)] = cur ^ node_bit;
+                }
+            }
+        }
+    }
+}
+
+template <typename SpinPtr>
+inline void dense_weighted_striped_step(
+    int node, int n, int replicas, int num_reads, int tid,
+    device const matrix_elem_t* J_row, weighted_field_t h_node,
+    uint draw_base,
+    threadgroup weighted_field_t* row,
+    threadgroup weighted_field_t* partial,
+    SpinPtr spins_view,
+#ifdef QUIP_MSA_MATRIX_I32
+    uint kt_last, threadgroup const ushort* kt,
+    long beta_fixed, int cut, device const long* wide_accept
+#else
+    float beta
+#endif
+) {
+    int stride = MSA_MATRIX_THREADS / replicas;
+    int active = stride * replicas;
+    int sub = tid / replicas;
+    int rep = tid - sub * replicas;
+    weighted_field_t acc = weighted_field_t(0);
+    for (int col_base = 0; col_base < n; col_base += MSA_MATRIX_THREADS) {
+        int j = col_base + tid;
+        row[tid] = (j < n && j != node)
+            ? weighted_field_t(J_row[j])
+            : weighted_field_t(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < active) {
+            for (int c = sub; c < 8 && col_base + c * 32 < n; c += stride) {
+                int offset = c * 32;
+                uint spins = spins_view[uint((col_base + offset) >> 5) * uint(replicas) + uint(rep)];
+                #pragma unroll
+                for (int bit = 0; bit < 32; ++bit) {
+                    weighted_field_t coef = row[offset + bit];
+                    acc += ((spins >> uint(bit)) & 1u) ? -coef : coef;
+                }
+            }
+        }
+        if (col_base + MSA_MATRIX_THREADS < n) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    weighted_field_t field = h_node;
+    if (stride > 1) {
+        if (tid < active) {
+            partial[sub * replicas + rep] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < replicas) {
+            for (int s = 0; s < stride; ++s) {
+                field += partial[s * replicas + tid];
+            }
+        }
+    } else if (tid < replicas) {
+        field += acc;
+    }
+    if (tid < num_reads) {
+        uint node_row = uint(node >> 5) * uint(replicas);
+        uint node_bit = 1u << uint(node & 31);
+        uint cur = spins_view[node_row + uint(tid)];
+        uint mine = (cur & node_bit) ? 1u : 0u;
+        if (dense_weighted_ok(
+                field, mine, lane_hash(draw_base, tid),
+#ifdef QUIP_MSA_MATRIX_I32
+                kt_last, kt, beta_fixed, cut, wide_accept
+#else
+                beta
+#endif
+            )) {
+            spins_view[node_row + uint(tid)] = cur ^ node_bit;
+        }
+    }
+}
+
+#endif
 
 kernel void msa_matrix_anneal(
     device const int* unused_row_ptr [[buffer(0)]],
@@ -111,7 +382,7 @@ kernel void msa_matrix_anneal(
     device int8_t* final_samples [[buffer(10)]],           // [num_problems * num_reads * packed_size]
     device int* unused_energies [[buffer(11)]],            // the host scores every read
 
-    constant int& num_threadgroups [[buffer(12)]],         // num_problems * words
+    constant int& num_threadgroups [[buffer(12)]],         // num_problems
     constant int& num_problems [[buffer(13)]],
     constant int& num_reads [[buffer(14)]],
 
@@ -130,33 +401,31 @@ kernel void msa_matrix_anneal(
 
     constant int& beta_start [[buffer(21)]],
     constant int& beta_count [[buffer(22)]],
-    device uint* persistent_state [[buffer(23)]],          // [num_threadgroups * N] spin words
-    device uint* persistent_rng [[buffer(24)]],            // [num_threadgroups * V * 4]
-#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_BITS)
-    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas] -ln(u) table and (beta_fixed, cut) per problem and rung
+    device uint* persistent_state [[buffer(23)]],          // [num_problems * words * N] spin words
+    device uint* by_replica [[buffer(24)]],                // [num_problems * ceil(N / 32) * replicas]
+#ifdef QUIP_MSA_MATRIX_I32
+    device const long* wide_accept [[buffer(25)]],         // [NEGLOG_LEN + 2 * num_problems * num_betas]
 #endif
-    constant int& shared_spins [[buffer(26)]],
     constant int& sweep_start [[buffer(27)]],
     constant int& sweep_count [[buffer(28)]],
-    constant MsaWindow& window [[buffer(29)]],             // V and the colour-class window
-    threadgroup uint* state [[threadgroup(0)]],            // [min(N, shared_spins)] spin words
+    constant MsaWindow& window [[buffer(29)]],             // colour-class window, field_max, kt_len, tg_spin_words
+    threadgroup uint* scratch [[threadgroup(0)]],
 
     uint3 threadgroup_pos [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint tid_u [[thread_index_in_threadgroup]]
 ) {
-    uint tg = threadgroup_pos.x;
-    if (tg >= uint(num_threadgroups)) {
+    uint problem_id = threadgroup_pos.x;
+    if (problem_id >= uint(num_threadgroups) || problem_id >= uint(num_problems)) {
         return;
     }
+    int tid = int(tid_u);
     int n = N;
-    uint problem_id = tg / uint(words);
-    // This problem's own seed: a job's reads do not depend on its neighbours.
+    int node_words = (n + 31) / 32;
+    int replicas = words * MSA_LANES;
     uint base_seed = seeds[problem_id];
-    // This problem's ladder: its rung r is entry problem_id * num_betas + r
-    // of beta_schedule and of the (beta_fixed, cut) pairs after the table.
+    uint base = base_seed ? base_seed : 1u;
     ulong ladder = ulong(problem_id) * ulong(num_betas);
-    uint w = tg - problem_id * uint(words);
-    int vthreads = window.virtual_threads;
+
     int part_start = window.part_start;
     int part_count = window.part_count;
     int num_parts = window.num_parts;
@@ -165,195 +434,263 @@ kernel void msa_matrix_anneal(
     bool fresh = beta_start == 0 && sweep_start == 0 && part_start == 0;
     bool last = beta_end >= num_betas && sweep_end >= sweeps_per_beta
         && part_start + part_count >= num_parts;
-    device uint* my_state = &persistent_state[tg * uint(n)];
-    device uint* my_rng = &persistent_rng[tg * uint(vthreads) * 4u];
-    SplitSpins spins{state, my_state, shared_spins};
-    // The sparse kernel's seed of this word, shared by its V streams. It mixes
-    // in the word's index within its problem, as the sparse kernel does.
-    uint word_seed = (base_seed ? base_seed : 1u) ^ (w * 2654435761u);
+    bool use_tg_spins = window.tg_spin_words > 0;
 
-    // The matrix of one problem can pass 2^32 elements across a batch, so
-    // its base is computed once in 64 bits; rows inside it index in 32.
+    // Outer per-problem offsets in 64 bits; inner offsets stay 32-bit.
     uint row_elems = matrix_row_elems(n);
     device const matrix_elem_t* my_matrix =
         matrix + ulong(problem_id) * ulong(n) * ulong(row_elems);
 #ifdef QUIP_MSA_MATRIX_BITS
-    device const int8_t* my_h = &h_vals[problem_id * uint(n)];
+    device const int8_t* my_h = h_vals + ulong(problem_id) * ulong(n);
 #else
-    device const weighted_coef_t* my_h = &h_vals[problem_id * uint(n)];
+    device const weighted_coef_t* my_h = h_vals + ulong(problem_id) * ulong(n);
+#endif
+    device uint* my_state =
+        persistent_state + ulong(problem_id) * ulong(words) * ulong(n);
+    device uint* my_by_replica =
+        by_replica + ulong(problem_id) * ulong(node_words) * ulong(replicas);
+
+#ifdef QUIP_MSA_MATRIX_BITS
+    threadgroup int* partial = reinterpret_cast<threadgroup int*>(scratch);
+    threadgroup uint* tg_spins = scratch + MSA_MATRIX_THREADS;
+#else
+    threadgroup weighted_field_t* row = reinterpret_cast<threadgroup weighted_field_t*>(scratch);
+    threadgroup weighted_field_t* partial = row + MSA_MATRIX_THREADS;
+    uint kt_words = uint((window.kt_len + 1) / 2);
+#ifdef QUIP_MSA_MATRIX_I32
+    threadgroup ushort* kt = reinterpret_cast<threadgroup ushort*>(partial + MSA_MATRIX_THREADS);
+    threadgroup uint* tg_spins = scratch + 2 * MSA_MATRIX_THREADS + kt_words;
+#else
+    (void)kt_words;
+    threadgroup uint* tg_spins = scratch + 2 * MSA_MATRIX_THREADS;
+#endif
 #endif
 
+    uint spin_words_total = uint(node_words) * uint(replicas);
     if (fresh) {
-        // The sparse kernel's thread v seeds its stream and draws the words
-        // of nodes v, v + V, ...; lanes emulate the V threads in turn.
-        uint seed = word_seed;
-        for (int v = int(lane); v < vthreads; v += MSA_LANES) {
-            RngState rng = seed_rng(seed ^ (uint(v) * 2246822519u));
-            for (int var = v; var < n; var += vthreads) {
-                spins.set(var, xoshiro128starstar(rng));
+        // Word-major spin initialization matching the host's `initial_words`
+        // convention (`word_seed ^ (var * 2246822519u)` for each word `w`).
+        uint total_words = uint(words) * uint(n);
+        for (uint idx = tid_u; idx < total_words; idx += uint(MSA_MATRIX_THREADS)) {
+            uint w = idx / uint(n);
+            uint var = idx - w * uint(n);
+            uint word_seed = base ^ (w * 2654435761u);
+            RngState rng = seed_rng(word_seed ^ (var * 2246822519u));
+            my_state[idx] = xoshiro128starstar(rng);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        // Transpose into `tg_spins` (when staged in threadgroup memory) or
+        // directly into `my_by_replica`.
+        for (int w = 0; w < node_words; ++w) {
+            int base_node = w * 32;
+            for (int rep = tid; rep < replicas; rep += MSA_MATRIX_THREADS) {
+                uint rw = uint(rep) >> 5;
+                uint rb = uint(rep) & 31u;
+                uint bits = 0u;
+                for (int bit = 0; bit < 32; ++bit) {
+                    int node = base_node + bit;
+                    if (node < n) {
+                        bits |= ((my_state[rw * uint(n) + uint(node)] >> rb) & 1u) << uint(bit);
+                    }
+                }
+                uint slot = uint(w) * uint(replicas) + uint(rep);
+                if (use_tg_spins) {
+                    tg_spins[slot] = bits;
+                } else {
+                    my_by_replica[slot] = bits;
+                }
             }
-            device uint* dst = &my_rng[uint(v) * 4u];
-            dst[0] = rng.s0;
-            dst[1] = rng.s1;
-            dst[2] = rng.s2;
-            dst[3] = rng.s3;
         }
-    } else {
-        // Threadgroup memory does not survive dispatches; spilled words and
-        // the streams already live in device memory.
-        for (int var = int(lane); var < spins.shared(n); var += MSA_LANES) {
-            spins.set(var, my_state[var]);
+        if (use_tg_spins) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            threadgroup_barrier(mem_flags::mem_device);
         }
+    } else if (use_tg_spins) {
+        for (uint idx = tid_u; idx < spin_words_total; idx += uint(MSA_MATRIX_THREADS)) {
+            tg_spins[idx] = my_by_replica[idx];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    spins.barrier();
 
-    for (int beta_idx = beta_start; beta_idx < beta_end; beta_idx++) {
-        float beta = beta_schedule[ladder + ulong(beta_idx)];
-        float two_beta = 2.0f * beta;
-#if !defined(QUIP_FLOAT) && !defined(QUIP_MSA_MATRIX_BITS)
+    int color_end = min(part_start + part_count, num_colors);
+    for (int beta_idx = beta_start; beta_idx < beta_end; ++beta_idx) {
+#ifdef QUIP_MSA_MATRIX_I32
         ulong rung_off = ulong(NEGLOG_LEN) + (ladder + ulong(beta_idx)) * 2ul;
         long beta_fixed = wide_accept[rung_off];
         int cut = int(wide_accept[rung_off + 1ul]);
+        long kt_min_beta = (wide_accept[NEGLOG_LEN - 1] + 1) / 2;
+        int g_lim = max(0, min(window.field_max, cut >> 1));
+        uint kt_last = (window.kt_len > 0 && g_lim + 2 <= window.kt_len && beta_fixed >= kt_min_beta)
+            ? uint(g_lim + 1)
+            : 0u;
+        if (kt_last != 0u) {
+            if (beta_idx > beta_start) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (int g = tid; g <= g_lim + 1; g += MSA_MATRIX_THREADS) {
+                ushort entry = 0;
+                if (g >= 1 && g <= g_lim) {
+                    entry = ushort(msa_threshold(2l * long(g) * beta_fixed, wide_accept));
+                }
+                kt[g] = entry;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+#else
+        float beta = beta_schedule[ladder + ulong(beta_idx)];
+#ifdef QUIP_MSA_MATRIX_BITS
+        float two_beta = 2.0f * beta;
 #endif
-        for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
-            // The sparse kernel's node left out (`msa_body`): a hash of the
-            // word's seed and the sweep's place in the anneal. The last sweep
-            // leaves no node out.
+#endif
+        for (int sweep = sweep_start; sweep < sweep_end; ++sweep) {
+            // One node sits each sweep out for every replica; the last sweep
+            // visits every node.
             bool last_sweep = beta_idx == num_betas - 1 && sweep == sweeps_per_beta - 1;
-            uint skip = last_sweep ? MSA_NO_SIT_OUT : sit_out_node(word_seed, beta_idx, sweep, n);
-            int color_end = min(part_start + part_count, num_colors);
-            for (int color = part_start; color < color_end; color++) {
+            uint skip = last_sweep ? MSA_NO_SIT_OUT : sit_out_node(base, beta_idx, sweep, n);
+            for (int color = part_start; color < color_end; ++color) {
                 int block_start = color_block_starts[color];
                 int block_count = color_block_counts[color];
                 for (int k = 0; k < block_count; ++k) {
                     int var = color_node_indices[block_start + k];
-                    // The sparse thread that owns position k skips the node
-                    // before its draw, so stream k % V does not advance.
                     if (uint(var) == skip) {
                         continue;
                     }
-                    device const matrix_elem_t* row = my_matrix + uint(var) * row_elems;
-
-                    // The draw of stream k % V, the sparse thread that owns
-                    // this node. Only lane 0 touches the stream.
-                    uint draw = 0u;
-                    if (lane == 0u) {
-                        device uint* src = &my_rng[uint(k % vthreads) * 4u];
-                        RngState rng;
-                        rng.s0 = src[0];
-                        rng.s1 = src[1];
-                        rng.s2 = src[2];
-                        rng.s3 = src[3];
-                        draw = xoshiro128starstar(rng);
-                        src[0] = rng.s0;
-                        src[1] = rng.s1;
-                        src[2] = rng.s2;
-                        src[3] = rng.s3;
-                    }
-                    draw = simd_broadcast(draw, ushort(0));
-
-                    uint bi = spins.get(var);
-                    uint mine = (bi >> lane) & 1u;
-                    bool accept;
+                    uint draw_base = msa_draw_base(base, beta_idx, sweep, var);
+                    device const matrix_elem_t* J_row = my_matrix + uint(var) * row_elems;
 #ifdef QUIP_MSA_MATRIX_BITS
-                    // Satisfied terms: a bond is satisfied where its sign,
-                    // this spin, and the neighbour's spin give J s_i s_j < 0.
-                    // A field is a bond to a spin pinned at +1.
-                    int h = int(my_h[var]);
-                    int satisfied = (h != 0) ? int(((h < 0) ? (mine ^ 1u) : mine)) : 0;
-                    int d = int(h != 0);
-                    uint mine_word = 0u - mine;
-                    int blocks = (n + 31) / 32;
-                    for (int b = 0; b < blocks; ++b) {
-                        uint neg = row[2 * b];
-                        uint nz = row[2 * b + 1];
-                        uint sj = matrix_lane_block(spins, b, n, lane);
-                        satisfied += int(popcount(nz & (neg ^ mine_word ^ sj)));
-                        d += int(popcount(nz));
-                    }
-                    // Metropolis by threshold: flip where L <= (d + M) / 2,
-                    // with an independent geometric draw per lane capped at
-                    // this node's bond count `d` so the degree cutoff holds
-                    // for any degree up to 2^24 (the 32-bit uniform and float
-                    // logarithm remain approximate).
-                    int m = geometric_draw(lane_hash(draw, int(lane)), two_beta, d);
-                    int limit = (d + m) >> 1;
-                    accept = limit >= d || satisfied <= limit;
-#else
-                    weighted_field_t field = weighted_field_t(my_h[var]);
-                    int blocks = (n + 31) / 32;
-                    for (int b = 0; b < blocks; ++b) {
-                        // Lane q loads the coupling of column 32b + q, one
-                        // coalesced read, and the block's spins arrive
-                        // transposed; the sum then visits the columns in
-                        // ascending order.
-                        int column = b * 32 + int(lane);
-                        weighted_field_t mine_j = (column < n)
-                            ? weighted_field_t(row[column]) : weighted_field_t(0);
-                        uint sj = matrix_lane_block(spins, b, n, lane);
-                        #pragma unroll
-                        for (int q = 0; q < 32; ++q) {
-                            weighted_field_t j = simd_shuffle(mine_j, ushort(q));
-                            // Spin bit 1 is -1. A missing coupling is zero.
-                            field += ((sj >> uint(q)) & 1u) ? -j : j;
+                    int h_node = int(my_h[var]);
+                    if (replicas < MSA_MATRIX_THREADS && (MSA_MATRIX_THREADS / replicas) > 1 && node_words >= 32) {
+                        if (use_tg_spins) {
+                            dense_binary_striped_step(
+                                var, node_words, replicas, num_reads, tid,
+                                h_node, two_beta, draw_base, J_row, tg_spins, partial);
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        } else {
+                            dense_binary_striped_step(
+                                var, node_words, replicas, num_reads, tid,
+                                h_node, two_beta, draw_base, J_row, my_by_replica, partial);
+                            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
                         }
-                    }
-#ifdef QUIP_FLOAT
-                    // The float lane's rule (msa.metal `flip_mask`).
-                    float uphill = mine ? field : -field;
-                    accept = uphill <= 0.0f;
-                    if (!accept) {
-                        accept = two_beta * uphill < -log(lane_uniform(draw, int(lane)));
+                    } else if (replicas <= MSA_MATRIX_THREADS) {
+                        dense_binary_tile_step<1>(
+                            var, node_words, replicas, num_reads, tid,
+                            h_node, two_beta, draw_base, J_row, my_by_replica);
+                    } else if (replicas <= 2 * MSA_MATRIX_THREADS) {
+                        dense_binary_tile_step<2>(
+                            var, node_words, replicas, num_reads, tid,
+                            h_node, two_beta, draw_base, J_row, my_by_replica);
+                    } else if (replicas <= 3 * MSA_MATRIX_THREADS) {
+                        dense_binary_tile_step<3>(
+                            var, node_words, replicas, num_reads, tid,
+                            h_node, two_beta, draw_base, J_row, my_by_replica);
+                    } else {
+                        dense_binary_tile_step<4>(
+                            var, node_words, replicas, num_reads, tid,
+                            h_node, two_beta, draw_base, J_row, my_by_replica);
                     }
 #else
-                    // Metropolis rule: accept when de <= 0 || (de <= cut && long(de) * beta_fixed < table[r]),
-                    // with r = lane_hash(draw, lane) & (NEGLOG_LEN - 1). cut guarantees
-                    // long(de) * beta_fixed <= table[0], far below i64::MAX
-                    // (Metal has no 64-bit multiply overflow trap).
-                    int de = mine ? 2 * field : -2 * field;
-                    accept = de <= 0 || (de <= cut && long(de) * beta_fixed <
-                        wide_accept[lane_hash(draw, int(lane)) & uint(NEGLOG_LEN - 1)]);
+                    weighted_field_t h_node = weighted_field_t(my_h[var]);
+                    if (replicas < MSA_MATRIX_THREADS) {
+                        if (use_tg_spins) {
+                            dense_weighted_striped_step(
+                                var, n, replicas, num_reads, tid, J_row, h_node, draw_base,
+                                row, partial, tg_spins,
+#ifdef QUIP_MSA_MATRIX_I32
+                                kt_last, kt, beta_fixed, cut, wide_accept
+#else
+                                beta
 #endif
+                            );
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        } else {
+                            dense_weighted_striped_step(
+                                var, n, replicas, num_reads, tid, J_row, h_node, draw_base,
+                                row, partial, my_by_replica,
+#ifdef QUIP_MSA_MATRIX_I32
+                                kt_last, kt, beta_fixed, cut, wide_accept
+#else
+                                beta
 #endif
-                    uint mask = simd_or(uint(accept) << lane);
-                    if (lane == 0u) {
-                        spins.set(var, bi ^ mask);
+                            );
+                            if ((MSA_MATRIX_THREADS / replicas) > 1) {
+                                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                            } else {
+                                threadgroup_barrier(mem_flags::mem_threadgroup);
+                            }
+                        }
+                    } else if (replicas <= MSA_MATRIX_THREADS) {
+                        dense_weighted_tile_step<1>(
+                            var, n, replicas, num_reads, tid, J_row, h_node, draw_base,
+                            row, my_by_replica,
+#ifdef QUIP_MSA_MATRIX_I32
+                            kt_last, kt, beta_fixed, cut, wide_accept
+#else
+                            beta
+#endif
+                        );
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    } else if (replicas <= 2 * MSA_MATRIX_THREADS) {
+                        dense_weighted_tile_step<2>(
+                            var, n, replicas, num_reads, tid, J_row, h_node, draw_base,
+                            row, my_by_replica,
+#ifdef QUIP_MSA_MATRIX_I32
+                            kt_last, kt, beta_fixed, cut, wide_accept
+#else
+                            beta
+#endif
+                        );
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    } else if (replicas <= 3 * MSA_MATRIX_THREADS) {
+                        dense_weighted_tile_step<3>(
+                            var, n, replicas, num_reads, tid, J_row, h_node, draw_base,
+                            row, my_by_replica,
+#ifdef QUIP_MSA_MATRIX_I32
+                            kt_last, kt, beta_fixed, cut, wide_accept
+#else
+                            beta
+#endif
+                        );
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    } else {
+                        dense_weighted_tile_step<4>(
+                            var, n, replicas, num_reads, tid, J_row, h_node, draw_base,
+                            row, my_by_replica,
+#ifdef QUIP_MSA_MATRIX_I32
+                            kt_last, kt, beta_fixed, cut, wide_accept
+#else
+                            beta
+#endif
+                        );
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
                     }
+#endif
                 }
-                spins.barrier();
             }
         }
-    }
-
-    // Persist the threadgroup words; spilled words and streams are already
-    // in device memory.
-    for (int var = int(lane); var < spins.shared(n); var += MSA_LANES) {
-        my_state[var] = spins.get(var);
     }
 
     if (!last) {
-        return;
-    }
-    // Pack lane r of this word as read w * 32 + r (bit 1 == spin -1, LSB
-    // first per byte), as `msa_body` does.
-    int packed_size = (n + 7) / 8;
-    int total = MSA_LANES * packed_size;
-    for (int idx = int(lane); idx < total; idx += MSA_LANES) {
-        int r = idx / packed_size;
-        int b = idx - r * packed_size;
-        int read = int(w) * MSA_LANES + r;
-        if (read >= num_reads) {
-            continue;
-        }
-        uint byte = 0u;
-        int base = b * 8;
-        for (int bit = 0; bit < 8; ++bit) {
-            int var = base + bit;
-            if (var < n) {
-                byte |= ((spins.get(var) >> uint(r)) & 1u) << uint(bit);
+        if (use_tg_spins) {
+            for (uint idx = tid_u; idx < spin_words_total; idx += uint(MSA_MATRIX_THREADS)) {
+                my_by_replica[idx] = tg_spins[idx];
             }
         }
-        uint out = (problem_id * uint(num_reads) + uint(read)) * uint(packed_size) + uint(b);
-        final_samples[out] = as_type<int8_t>(uchar(byte));
+        return;
+    }
+    // Pack each read's bytes from `tg_spins` (when staged in threadgroup) or
+    // directly from `my_by_replica`. Each thread packs only the replicas
+    // `rep = tid, tid + 256, ...` it owns when `use_tg_spins` is false.
+    int packed_size = (n + 7) / 8;
+    device int8_t* my_samples =
+        final_samples + ulong(problem_id) * ulong(num_reads) * ulong(packed_size);
+    for (int r = tid; r < num_reads; r += MSA_MATRIX_THREADS) {
+        device int8_t* dst = my_samples + uint(r) * uint(packed_size);
+        for (int b = 0; b < packed_size; ++b) {
+            uint slot = uint(b >> 2) * uint(replicas) + uint(r);
+            uint word = use_tg_spins ? tg_spins[slot] : my_by_replica[slot];
+            uchar byte = uchar((word >> uint((b & 3) * 8)) & 0xFFu);
+            dst[b] = as_type<int8_t>(byte);
+        }
     }
 }

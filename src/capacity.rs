@@ -591,6 +591,11 @@ pub(crate) fn check_indices(
     let mut int = Vec::new();
     if storage == Storage::Dense {
         uint.push(n.saturating_mul(dense_row_elems(shape.dense_precision, n)));
+        if kernel == Kernel::Msa {
+            // `by_replica` indexes per-problem offsets in 32 bits (`node_words * replicas`);
+            // the outer per-problem offset uses 64-bit `ulong` in `kernels/msa_dense.metal`.
+            uint.push(n.div_ceil(32).saturating_mul(reads));
+        }
     } else {
         // The couplings are tiled per problem on every kernel; the multi-spin
         // kernel shares one `row_ptr`.
@@ -779,11 +784,30 @@ fn persistent_buffers(kernel: Kernel, shape: &ModelShape, csr: bool) -> Vec<usiz
     match kernel {
         Kernel::Sa => sa_persistent(shape).to_vec(),
         Kernel::Gibbs => gibbs_persistent(shape).to_vec(),
-        Kernel::Msa => msa_persistent(
+        Kernel::Msa if csr => msa_persistent(
             shape,
-            csr && (shape.precision.wide() || shape.precision == Precision::Float32),
+            shape.precision.wide() || shape.precision == Precision::Float32,
         ),
+        Kernel::Msa => msa_dense_persistent(shape).to_vec(),
     }
+}
+
+/// Dense-matrix MSA carry-over buffers of one model
+/// (`new_msa_dense_persistent`): `persistent_state` (one `uint` per word and
+/// spin) and the transposed `by_replica` view (one `uint` per 32-spin block
+/// and replica). Draws are keyed hashes, so no RNG streams persist.
+fn msa_dense_persistent(shape: &ModelShape) -> [usize; 2] {
+    let reads = simd_rounded_reads(shape.reads);
+    let words = reads / MSA_LANES;
+    [
+        words.saturating_mul(shape.nodes.max(1)).saturating_mul(4),
+        shape
+            .nodes
+            .div_ceil(32)
+            .max(1)
+            .saturating_mul(reads)
+            .saturating_mul(4),
+    ]
 }
 
 /// SA carry-over buffers of one model (`new_sa_persistent`): packed spins,
@@ -1144,9 +1168,9 @@ pub(crate) fn footprint_in(
 }
 
 /// [`footprint_in`] for a multi-spin batch whose admission resolved its
-/// weighted lane. On the threadgroup and spill tiers, [`MsaLane::F32`] binds
-/// no acceptance table and no rung pairs. The dense tier keeps the integer
-/// table, and the other kernels ignore `msa_lane`.
+/// weighted lane. On every multi-spin tier (threadgroup, spill, and dense),
+/// [`MsaLane::F32`] binds no acceptance table and no rung pairs. The other
+/// kernels ignore `msa_lane`.
 ///
 /// # Errors
 ///
@@ -1173,8 +1197,7 @@ pub(crate) fn lane_footprint_in(
         .into_iter()
         .filter(|&storage| tiers.contains(&storage) && admits(kernel, storage, shape))
         .collect();
-    // Each tier serves its own read cap: a dense multi-spin tier serves
-    // fewer reads than a CSR one.
+    // Each tier serves its own read cap (`max_storage_reads`).
     let serves = |storage: Storage| shape.reads <= max_storage_reads(kernel, storage);
     if !degree_tiers.is_empty() && !degree_tiers.iter().any(|&storage| serves(storage)) {
         return Err(CapacityError::Reads {
@@ -1187,14 +1210,17 @@ pub(crate) fn lane_footprint_in(
         });
     }
     let float_accept = kernel == Kernel::Msa && msa_lane == MsaLane::F32;
-    let csr = |sizes: Sizes| Sizes {
+    let apply_lane = |sizes: Sizes| Sizes {
         accept_rungs: sizes.accept_rungs.filter(|_| !float_accept),
         ..sizes
     };
     let mut admitted: Vec<(Footprint, usize)> = [
-        (Storage::Threadgroup, csr(threadgroup_sizes(kernel, shape))),
-        (Storage::Spill, csr(spill_sizes(kernel, shape))),
-        (Storage::Dense, dense_sizes(kernel, shape)),
+        (
+            Storage::Threadgroup,
+            apply_lane(threadgroup_sizes(kernel, shape)),
+        ),
+        (Storage::Spill, apply_lane(spill_sizes(kernel, shape))),
+        (Storage::Dense, apply_lane(dense_sizes(kernel, shape))),
     ]
     .into_iter()
     .filter(|(storage, _)| degree_tiers.contains(storage) && serves(*storage))
@@ -2615,5 +2641,56 @@ mod tests {
         ] {
             assert_eq!(msa_weighted_lane(field_max), lane, "field {field_max}");
         }
+    }
+
+    #[test]
+    fn dense_msa_charges_by_replica_drops_rng_and_admits_1024_reads() {
+        let shape = ModelShape {
+            nodes: 1_000,
+            edges: 1_000 * 999 / 2,
+            max_degree: 999,
+            precision: Precision::Int32,
+            dense_precision: Precision::Int32,
+            betas: 64,
+            reads: 1_024,
+        };
+        let persist = persistent_buffers(Kernel::Msa, &shape, false);
+        let words = 1_024 / MSA_LANES;
+        let expected_state = words * 1_000 * 4;
+        let expected_by_replica = 1_000usize.div_ceil(32) * 1_024 * 4;
+        assert_eq!(persist, vec![expected_state, expected_by_replica]);
+
+        let i32_fp =
+            lane_footprint_in(Kernel::Msa, &shape, MsaLane::I32, &ROOMY, &[Storage::Dense])
+                .expect("1,024-read dense MSA I32 admits");
+        let f32_fp =
+            lane_footprint_in(Kernel::Msa, &shape, MsaLane::F32, &ROOMY, &[Storage::Dense])
+                .expect("1,024-read dense MSA F32 admits");
+        assert_eq!(i32_fp.storage, Storage::Dense);
+        assert_eq!(f32_fp.storage, Storage::Dense);
+        // F32 omits the 64 rung pairs per instance and the 512 KB shared neglog table.
+        assert_eq!(
+            i32_fp.per_instance_bytes - f32_fp.per_instance_bytes,
+            64 * RUNG_PAIR_BYTES
+        );
+        assert_eq!(i32_fp.shared_bytes - f32_fp.shared_bytes, WIDE_TABLE_BYTES);
+
+        let too_many = ModelShape {
+            reads: 1_025,
+            ..shape
+        };
+        assert_eq!(
+            lane_footprint_in(
+                Kernel::Msa,
+                &too_many,
+                MsaLane::F32,
+                &ROOMY,
+                &[Storage::Dense]
+            ),
+            Err(CapacityError::Reads {
+                reads: 1_025,
+                max: 1_024,
+            })
+        );
     }
 }
