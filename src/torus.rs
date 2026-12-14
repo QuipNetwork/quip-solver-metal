@@ -94,6 +94,21 @@ pub const TORUS_LIMITS: ModelLimits = ModelLimits {
     exact_resolution_milli: Some(1),
 };
 
+/// Worst-case padded trial count across all valid global-memory
+/// trials-per-threadgroup packings (`1..=MAX_TRIALS_PER_GROUP`).
+const fn max_padded_trials(reads: usize) -> usize {
+    let mut best = reads;
+    let mut tpt = 1;
+    while tpt <= MAX_TRIALS_PER_GROUP {
+        let padded = reads.next_multiple_of(tpt);
+        if padded > best {
+            best = padded;
+        }
+        tpt += 1;
+    }
+    best
+}
+
 /// Checked Metal buffer footprint for one Torus solve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TorusFootprint {
@@ -151,10 +166,11 @@ fn torus_footprint(
 ///
 /// `max_nodes` and `max_edges` are derived from the same checked
 /// [`torus_footprint`] model used by runtime admission at
-/// `TORUS_ADAPT.max_reads` (256), accounting for every buffer (`angles`,
-/// `ghost`, `bisector_energies`, `colour_offsets`, `h`, and edge arrays) so
-/// every model within `(max_nodes, max_edges)` fits both `limits.usable_bytes()`
-/// and `limits.max_buffer_bytes`.
+/// `TORUS_ADAPT.max_reads` (256) and `max_padded_trials(TORUS_ADAPT.max_reads)`
+/// (280), accounting for every buffer (`angles`, `ghost`, `bisector_energies`,
+/// `colour_offsets`, `h`, and edge arrays) and all valid global-memory
+/// `force_width` packings so every model within `(max_nodes, max_edges)` fits
+/// both `limits.usable_bytes()` and `limits.max_buffer_bytes`.
 ///
 /// # Errors
 ///
@@ -166,7 +182,8 @@ pub fn metal_torus_identity(
 ) -> Result<BackendIdentity, CapacityError> {
     let usable = limits.usable_bytes();
     let max_reads = TORUS_ADAPT.max_reads as usize;
-    let angle_per_node = max_reads
+    let max_padded = max_padded_trials(max_reads);
+    let angle_per_node = max_padded
         .checked_mul(4)
         .ok_or(CapacityError::Nodes { max: 0 })?;
     let per_node = angle_per_node
@@ -176,7 +193,7 @@ pub fn metal_torus_identity(
     // one cstart entry per edge (4 B) = 16 B/edge.
     let per_edge = 16usize;
 
-    let ghost_bytes = max_reads
+    let ghost_bytes = max_padded
         .checked_mul(4)
         .ok_or(CapacityError::Nodes { max: 0 })?;
     let e_bytes = max_reads
@@ -227,8 +244,8 @@ pub fn metal_torus_identity(
     }
 
     // Verify both advertised corners against the exact runtime footprint check.
-    if torus_footprint(nodes, fit_edges, max_reads, max_reads, fit_edges, limits).is_none()
-        || torus_footprint(nodes, 0, max_reads, max_reads, 0, limits).is_none()
+    if torus_footprint(nodes, fit_edges, max_reads, max_padded, fit_edges, limits).is_none()
+        || torus_footprint(nodes, 0, max_reads, max_padded, 0, limits).is_none()
     {
         return Err(CapacityError::Nodes { max: 0 });
     }
@@ -661,24 +678,12 @@ impl TorusSampler {
             }
         }
 
-        // Preliminary admission before allocating duplicate-edge or colouring
-        // workspaces so oversized graphs are rejected in O(1) space.
+        // Preliminary admission before allocating colouring workspaces so
+        // oversized graphs are rejected in O(1) space.
         if reads > 0 && n > 0 {
             let min_colours = usize::from(m > 0);
             let _ = torus_footprint(n, m, reads, reads, min_colours, &self.limits)
                 .ok_or(SampleError::Capacity)?;
-        }
-
-        if m > 1 {
-            let mut seen = HashSet::with_capacity(m);
-            for (i, &(u, v)) in graph.edges.iter().enumerate() {
-                let key = (u.min(v), u.max(v));
-                if !seen.insert(key) {
-                    return Err(SampleError::Declined(format!(
-                        "edge {i} ({u}, {v}) duplicates an earlier edge"
-                    )));
-                }
-            }
         }
 
         if reads == 0 {
@@ -1151,6 +1156,8 @@ mod tests {
     #[test]
     fn advertised_identity_corners_pass_runtime_footprint_admission() {
         let max_reads = TORUS_ADAPT.max_reads as usize;
+        let max_padded = max_padded_trials(max_reads);
+        assert_eq!(max_padded, 280);
         let tight = DeviceLimits {
             memory_bytes: 1_310_720,
             max_buffer_bytes: 1_310_720,
@@ -1164,14 +1171,43 @@ mod tests {
             let max_n = id.max_nodes as usize;
             let max_m = id.max_edges as usize;
             assert!(
-                torus_footprint(max_n, 0, max_reads, max_reads, 0, &limits).is_some(),
+                torus_footprint(max_n, 0, max_reads, max_padded, 0, &limits).is_some(),
                 "edgeless corner (max_nodes={max_n}, 0) failed admission under {limits:?}"
             );
             assert!(
-                torus_footprint(max_n, max_m, max_reads, max_reads, max_m, &limits).is_some(),
+                torus_footprint(max_n, max_m, max_reads, max_padded, max_m, &limits).is_some(),
                 "combined corner (max_nodes={max_n}, max_edges={max_m}) failed admission under {limits:?}"
             );
         }
+    }
+
+    #[test]
+    fn advertised_identity_fits_forced_width_96_padding_under_16mib_buffer_limit() {
+        let limits = DeviceLimits {
+            memory_bytes: 8usize << 30,
+            max_buffer_bytes: 16usize << 20,
+        };
+        let reads = TORUS_ADAPT.max_reads as usize;
+        assert_eq!(reads, 256);
+        let force_width = 96usize;
+        assert!(valid_trial_width(force_width, GLOBAL_MAX_THREADS));
+        let tpt = (GLOBAL_MAX_THREADS / force_width).clamp(1, MAX_TRIALS_PER_GROUP);
+        assert_eq!(tpt, 10);
+        let padded_trials = reads.div_ceil(tpt) * tpt;
+        assert_eq!(padded_trials, 260);
+        assert!(padded_trials <= max_padded_trials(reads));
+
+        let id = metal_torus_identity(&limits, None).unwrap();
+        let max_n = id.max_nodes as usize;
+        let max_m = id.max_edges as usize;
+        assert!(
+            torus_footprint(max_n, 0, reads, padded_trials, 0, &limits).is_some(),
+            "edgeless corner (max_nodes={max_n}, 0) failed admission at width={force_width}, padded_trials={padded_trials}"
+        );
+        assert!(
+            torus_footprint(max_n, max_m, reads, padded_trials, max_m, &limits).is_some(),
+            "combined corner (max_nodes={max_n}, max_edges={max_m}) failed admission at width={force_width}, padded_trials={padded_trials}"
+        );
     }
 
     #[test]

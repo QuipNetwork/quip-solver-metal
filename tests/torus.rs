@@ -449,18 +449,6 @@ fn rejects_malformed_graphs_invalid_widths_and_excess_reads() {
         Err(SampleError::Declined(_))
     ));
 
-    // M3: duplicate edges (same direction and reversed direction).
-    let dup_same = IsingGraph::new(vec![0.0, 0.0], vec![1.0, -1.0], vec![(0, 1), (0, 1)]);
-    assert!(matches!(
-        sampler.sample(&dup_same, &valid_params),
-        Err(SampleError::Declined(_))
-    ));
-    let dup_rev = IsingGraph::new(vec![0.0, 0.0], vec![1.0, -1.0], vec![(0, 1), (1, 0)]);
-    assert!(matches!(
-        sampler.sample(&dup_rev, &valid_params),
-        Err(SampleError::Declined(_))
-    ));
-
     // I5: reads above TORUS_ADAPT.max_reads rejected on both empty and non-empty graphs.
     let empty_graph = IsingGraph::new(Vec::new(), Vec::new(), Vec::new());
     let tiny_graph = IsingGraph::new(vec![0.5, -0.5], vec![1.0], vec![(0, 1)]);
@@ -518,6 +506,67 @@ fn rejects_malformed_graphs_invalid_widths_and_excess_reads() {
             .unwrap_err(),
         SampleError::Capacity
     );
+}
+
+#[test]
+fn duplicate_edges_match_cuda_parity() {
+    let mut sampler = TorusSampler::open(0).unwrap();
+    let params = SampleParams {
+        num_reads: 16,
+        num_sweeps: 200,
+        seed: 7,
+        ..SampleParams::default()
+    };
+
+    // 1. Repeated edge in same orientation: net coupling = 2.0, two colour classes.
+    let dup_same = IsingGraph::new(vec![0.0, 0.0], vec![1.0, 1.0], vec![(0, 1), (0, 1)]);
+    let (order_same, starts_same) = edge_colouring(dup_same.num_nodes(), &dup_same.edges).unwrap();
+    assert_eq!(order_same.len(), 2);
+    assert_eq!(starts_same, vec![0, 1, 2]);
+
+    // 2. Repeated edge in opposite orientation: zero-net-coupling valid model.
+    let dup_rev = IsingGraph::new(vec![0.0, 0.0], vec![1.0, -1.0], vec![(0, 1), (1, 0)]);
+    let (order_rev, starts_rev) = edge_colouring(dup_rev.num_nodes(), &dup_rev.edges).unwrap();
+    assert_eq!(order_rev.len(), 2);
+    assert_eq!(starts_rev, vec![0, 1, 2]);
+
+    for storage in [TorusStorage::Shared, TorusStorage::Global] {
+        sampler.force_storage = Some(storage);
+
+        let res_same = sampler.sample(&dup_same, &params).unwrap();
+        assert_eq!(res_same.len(), params.num_reads);
+        for r in &res_same {
+            assert_eq!(
+                r.energy_milli,
+                energy_milli(&r.spins, &dup_same.h, &dup_same.j, &dup_same.edges),
+                "dup_same exact host energy mismatch ({storage:?})"
+            );
+            assert_eq!(
+                r.energy_milli.abs(),
+                2_000,
+                "dup_same must sum both couplings to net +-2.0 ({storage:?})"
+            );
+        }
+        let best_same = res_same.iter().map(|r| r.energy_milli).min().unwrap();
+        assert_eq!(
+            best_same, -2_000,
+            "dup_same should reach ground state -2000 ({storage:?})"
+        );
+
+        let res_rev = sampler.sample(&dup_rev, &params).unwrap();
+        assert_eq!(res_rev.len(), params.num_reads);
+        for r in &res_rev {
+            assert_eq!(
+                r.energy_milli, 0,
+                "dup_rev zero-net-coupling model must have energy_milli == 0 ({storage:?})"
+            );
+            assert_eq!(
+                r.energy_milli,
+                energy_milli(&r.spins, &dup_rev.h, &dup_rev.j, &dup_rev.edges),
+                "dup_rev exact host energy mismatch ({storage:?})"
+            );
+        }
+    }
 }
 
 #[test]
