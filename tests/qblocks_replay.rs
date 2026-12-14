@@ -919,8 +919,32 @@ fn canonicalize_or_parent(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn validate_output_path(out: &Path, splits: &[DiscoveredSplit]) -> Result<(), String> {
+const PROTECTED_ARCHIVE_FILES: &[&str] = &[
+    "qblocks.json",
+    "blocks.jsonl",
+    "decoded-storage.json",
+    "difficulty_history.jsonl",
+    "MANIFEST.json",
+    "SHA256SUMS",
+    "meta.json",
+    "checks.json",
+    "raw-storage.jsonl",
+    "participants.csv",
+    "metadata.scale.hex",
+    "README.md",
+];
+
+fn validate_output_path(out: &Path, root: &Path, splits: &[DiscoveredSplit]) -> Result<(), String> {
     let canon_out = canonicalize_or_parent(out)?;
+    if let Ok(canon_root) = fs::canonicalize(root) {
+        if canon_out == canon_root {
+            return Err(format!(
+                "QUIP_QBLOCKS_OUT ({}) matches root directory {}",
+                out.display(),
+                root.display()
+            ));
+        }
+    }
     for split in splits {
         if let Ok(canon_dir) = fs::canonicalize(&split.dir) {
             if canon_out == canon_dir {
@@ -931,18 +955,9 @@ fn validate_output_path(out: &Path, splits: &[DiscoveredSplit]) -> Result<(), St
                 ));
             }
         }
-        let mut candidates = vec![
-            split.dir.join("qblocks.json"),
-            split.dir.join("decoded-storage.json"),
-            split.dir.join("blocks.jsonl"),
-        ];
-        if let Ok(entries) = fs::read_dir(&split.dir) {
-            for entry in entries.filter_map(Result::ok) {
-                candidates.push(entry.path());
-            }
-        }
-        for candidate in candidates {
-            if let Ok(canon_in) = fs::canonicalize(&candidate) {
+        for file_name in PROTECTED_ARCHIVE_FILES {
+            let candidate = split.dir.join(file_name);
+            if let Ok(canon_in) = canonicalize_or_parent(&candidate) {
                 if canon_out == canon_in {
                     return Err(format!(
                         "refusing to use discovered archive input path {} as QUIP_QBLOCKS_OUT",
@@ -1721,7 +1736,7 @@ fn run_torus_for_split(
 fn qblocks_database_replay() {
     let config = ReplayConfig::from_env().expect("replay config");
     let splits = discover_splits(&config.root).expect("discover splits");
-    validate_output_path(&config.out, &splits).expect("validate output path");
+    validate_output_path(&config.out, &config.root, &splits).expect("validate output path");
     let expected_params = config.expected_solver_params();
     let mut completed =
         load_completed_keys(&config.out, &expected_params).expect("load completed keys");
@@ -2051,7 +2066,7 @@ fn resume_truncates_only_eof_partial_tail_and_protects_archive_inputs() {
     let archive_qblocks = split_dir.join("qblocks.json");
     fs::write(&archive_qblocks, unrelated_contents).unwrap();
     let splits = discover_splits(tmp.path()).expect("discover");
-    let out_err = validate_output_path(&archive_qblocks, &splits).unwrap_err();
+    let out_err = validate_output_path(&archive_qblocks, tmp.path(), &splits).unwrap_err();
     assert!(
         out_err.contains("archive input path"),
         "expected archive input path rejection, got {out_err}"
@@ -2155,5 +2170,41 @@ fn config_rejects_zero_counts_and_ambiguous_subsampling_or_unmatched_splits() {
     assert!(
         split_err.contains("misspelled-split"),
         "expected unmatched split name in error, got {split_err}"
+    );
+}
+
+#[test]
+fn validate_output_path_allows_replay_results_in_split_dir_across_restarts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let split_dir = tmp.path().join("aglais-1_0001-0002_n10_e20");
+    fs::create_dir_all(&split_dir).unwrap();
+    let archive_qblocks = split_dir.join("qblocks.json");
+    fs::write(&archive_qblocks, "{}").unwrap();
+
+    let splits = discover_splits(&split_dir).expect("discover");
+    assert_eq!(splits.len(), 1);
+
+    let results_path = split_dir.join("results.jsonl");
+    validate_output_path(&results_path, &split_dir, &splits)
+        .expect("results.jsonl should be allowed before creation");
+
+    fs::write(
+        &results_path,
+        "{\"split\":\"aglais-1_0001-0002_n10_e20\",\"solver\":\"msa\",\"qblock_id\":1}\n",
+    )
+    .unwrap();
+    validate_output_path(&results_path, &split_dir, &splits)
+        .expect("results.jsonl should still be allowed on restart");
+
+    let qblocks_err = validate_output_path(&archive_qblocks, &split_dir, &splits).unwrap_err();
+    assert!(
+        qblocks_err.contains("archive input path"),
+        "expected archive input path rejection, got {qblocks_err}"
+    );
+
+    let dir_err = validate_output_path(&split_dir, &split_dir, &splits).unwrap_err();
+    assert!(
+        dir_err.contains("directory"),
+        "expected directory rejection, got {dir_err}"
     );
 }
