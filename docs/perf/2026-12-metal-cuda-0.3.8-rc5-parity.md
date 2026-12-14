@@ -49,11 +49,11 @@ Measured outcomes on Apple M4 Max:
 
 Run all benchmarks from the repository root with release binaries built via `cargo build --release --bins`. Baseline comparisons run at `42e2163` (`main`), and post-change comparisons run at `3d8cbbb` (branch head) or the listed task commits.
 
-Synthetic `.qmodel` fixtures use the version 1 little-endian `QMDL` format (`src/model_file.rs`): 4-byte magic `"QMDL"`, `u32` version `1`, `u32` flags (`0` for sparse edge list, `1` for dense upper triangle), `u64` node count `n`, `u64` coupler count `m`, `f64` offset, `n` `f64` fields, and `m` normalized undirected edges (`u < v < n`) with `u32 u`, `u32 v`, and `f64 j` per edge (sparse) or `m` `f64` couplings (dense). Task 2.1 and Task 2.2 used separate generated `K_256` fixture sets rather than sharing one file set. Generate the fixtures under `"$FIXTURES"` before running model-based benchmarks:
+Synthetic `.qmodel` fixtures use the version 1 little-endian `QMDL` format (`src/model_file.rs`): 4-byte magic `"QMDL"`, `u32` version `1`, `u32` flags (`0` for sparse edge list, `1` for dense upper triangle), `u64` node count `n`, `u64` coupler count `m`, `f64` offset, `n` `f64` fields, and `m` normalized undirected edges (`u < v < n`) with `u32 u`, `u32 v`, and `f64 j` per edge (sparse) or `m` `f64` couplings (dense). Task 2.1 and Task 2.2 share the deterministic `K_256` fixture files (`"$FIXTURES/crossover/k256_${prec}.qmodel"`). Generate the fixtures under `"$FIXTURES"` before running model-based benchmarks:
 
-- **Task 2.1 (`"$FIXTURES/complete-k256-$prec.qmodel"`, dense upper triangle):** 256 nodes, 32,640 pairs `0 <= u < v < 256`, `offset = 0.0`. Observed payloads in the saved `.qmodel` files use random `{-1.0, +1.0}` for `h` and `j` (`binary`), integer `h` in `[-10, 10]` and integer `j` in `[-127, 127]` (`int8`), 3-decimal fixed-point `h` and `j` in `[-5.0, 5.0]` (`int32`), and uniform `f64` `h` and `j` in `[-1.0, 1.0]` (`float`). The Task 2.1 scratch generator did not log its RNG seed, and `K_256` dense throughput is independent of edge signs because the dense matrix kernel visits all `N^2` entries uniformly.
+- **Task 2.1 (`"$FIXTURES/crossover/k256_${prec}.qmodel"`, dense upper triangle):** shares the deterministic `K_256` fixture files generated for Task 2.2 (256 nodes, 32,640 pairs `0 <= u < v < 256`, `offset = 0.0`, seeded with `random.Random(20261214 + 256 * 17 + prec_index)`).
 - **Task 2.2 (`"$FIXTURES/crossover/k${n}_${prec}.qmodel"`, dense upper triangle):** `K_16`, `K_20`, `K_32`, `K_48`, `K_64`, `K_128`, and `K_256`, `offset = 0.0`, seeded deterministically in `run_calibration.py` with Python `rng = random.Random(20261214 + n * 17 + prec_index)` where `prec_index` is `0..3` for `["binary", "int8", "int32", "float"]`, drawing `n` values of `h` first and then `n * (n - 1) // 2` values of `j`. `binary` sets `h = [0.0] * n` and alternates `j` between `+1.0` (even coupler index `k % 2 == 0`) and `-1.0` (odd index). `int8` draws `float(rng.randint(-127, 127))` for `h` and `float(rng.choice([-1, 1]) * rng.randint(1, 127))` for `j`. `int32` draws `float(rng.randint(-1000, 1000))` for `h` and `float(rng.choice([-1, 1]) * rng.randint(1, 1000))` for `j`. `float` draws `rng.gauss(0.0, 1.0)` for `h` and `rng.choice([-1.0, 1.0]) * abs(rng.gauss(0.0, 1.0))` for `j`.
-- **Task 3.2 (`"$FIXTURES/torus16x16.qmodel"` and `"$FIXTURES/k80.qmodel"`):** both files set `h = 0.0` for every node, `offset = 0.0`, and draw `rng.choice([-1.0, 1.0])` per edge using Python `random.Random(42)`. `torus16x16.qmodel` has 256 nodes on a `16 x 16` periodic 2D grid (512 sparse edges, `flags = 0`, normalized `u < v`), emitted in `(u, right)` then `(u, down)` order for `y = 0..15` and `x = 0..15`. `k80.qmodel` has 80 nodes and all 3,160 dense pairs (`flags = 1`) in canonical `(i, k)` order for `0 <= i < k < 80`.
+- **Task 3.2 (`"$FIXTURES/torus16x16.qmodel"` and `"$FIXTURES/k80.qmodel"`):** both files set `h = 0.0` for every node and `offset = 0.0`, and they share one Python `rng = random.Random(42)` stream. The generator emits `torus16x16.qmodel` first (256 nodes on a `16 x 16` periodic 2D grid, 512 sparse edges with `flags = 0` and normalized `u < v`, in `(u, right)` then `(u, down)` order for `y = 0..15` and `x = 0..15`, drawing 512 `rng.choice([-1.0, 1.0])` values). It then continues the same `rng` stream without reseeding to emit `k80.qmodel` (80 nodes and all 3,160 dense pairs with `flags = 1` in canonical `(i, k)` order for `0 <= i < k < 80`, drawing 3,160 `rng.choice([-1.0, 1.0])` values).
 
 ```sh
 OUT="bench-out"
@@ -95,7 +95,7 @@ do
       --reads "$reads" --nonces 1 --sweeps 1024 --sweeps-per-beta 4 --repeats 5 --warmup 1 \
       --out "$OUT/t2.1-k1000-r${reads}-$prec"
     ./target/release/quip-metal-bench run \
-      --kernel msa --msa-path dense --model "$FIXTURES/complete-k256-$prec.qmodel" \
+      --kernel msa --msa-path dense --model "$FIXTURES/crossover/k256_${prec}.qmodel" \
       --reads "$reads" --nonces 1 --sweeps 1024 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
       --out "$OUT/t2.1-complete-k256-r${reads}-$prec"
   done
@@ -312,14 +312,14 @@ Measured on true complete `K_256` `.qmodel` fixtures (256 nodes, 32,640 edges, 1
 
 | Cell | Pipeline | Reads | GPU ms/sweep | Wall ms | G/s |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `complete-k256-r128-binary` | `msa_matrix_bits_unit` | 128 | 0.245 | 259.4 | 0.134 |
-| `complete-k256-r1024-binary` | `msa_matrix_bits_unit` | 1,024 | 0.521 | 585.7 | 0.503 |
-| `complete-k256-r128-int8` | `msa_matrix_i8_f32` | 128 | 0.586 | 609.3 | 0.056 |
-| `complete-k256-r1024-int8` | `msa_matrix_i8_f32` | 1,024 | 1.711 | 1,804.9 | 0.153 |
-| `complete-k256-r128-int32` | `msa_matrix_int_f32` | 128 | 0.595 | 618.5 | 0.055 |
-| `complete-k256-r1024-int32` | `msa_matrix_int_f32` | 1,024 | 1.731 | 1,826.7 | 0.151 |
-| `complete-k256-r128-float` | `msa_matrix_float` | 128 | 0.572 | 593.4 | 0.057 |
-| `complete-k256-r1024-float` | `msa_matrix_float` | 1,024 | 1.644 | 1,735.2 | 0.159 |
+| `complete-k256-r128-binary` | `msa_matrix_bits_unit` | 128 | 0.238 | 251.8 | 0.137 |
+| `complete-k256-r1024-binary` | `msa_matrix_bits_unit` | 1,024 | 0.508 | 571.4 | 0.516 |
+| `complete-k256-r128-int8` | `msa_matrix_i8_f32` | 128 | 0.564 | 586.6 | 0.058 |
+| `complete-k256-r1024-int8` | `msa_matrix_i8_f32` | 1,024 | 1.653 | 1,747.0 | 0.159 |
+| `complete-k256-r128-int32` | `msa_matrix_int_f32` | 128 | 0.572 | 595.4 | 0.057 |
+| `complete-k256-r1024-int32` | `msa_matrix_int_f32` | 1,024 | 1.665 | 1,761.0 | 0.157 |
+| `complete-k256-r128-float` | `msa_matrix_float` | 128 | 0.549 | 569.7 | 0.060 |
+| `complete-k256-r1024-float` | `msa_matrix_float` | 1,024 | 1.588 | 1,678.3 | 0.165 |
 
 #### Watchdog chunk timings for dense kernels
 
