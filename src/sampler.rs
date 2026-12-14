@@ -946,6 +946,14 @@ const _: () = assert!(
     MSA_MAX_NODES * 4 + MSA_STATIC_TG_BYTES <= APPLE_TG_MEMORY_BYTES,
     "MSA_MAX_NODES spin words must fit in Apple threadgroup memory"
 );
+/// Bytes `wide_cut[49]` occupies in the wide unit build. The 49 floats are
+/// 196 bytes; the next threadgroup object is 16-byte aligned, so the host
+/// charges 208. Only the `QUIP_MSA_UNIT_WIDE` build declares the array.
+const MSA_WIDE_CUT_TG_BYTES: usize = 208;
+const _: () = assert!(
+    MSA_MAX_NODES * 4 + MSA_STATIC_TG_BYTES + MSA_WIDE_CUT_TG_BYTES <= APPLE_TG_MEMORY_BYTES,
+    "wide unit cut table and MSA_MAX_NODES spin words must fit in Apple threadgroup memory"
+);
 /// Spin words the weighted multi-spin kernel keeps in threadgroup memory,
 /// `K`: at most [`MSA_MAX_NODES`], at most what `tg_bytes` of threadgroup
 /// memory holds beside the lane totals, and at most `cap`. A model of more
@@ -1075,9 +1083,14 @@ impl WeightedLayout {
 /// the kernel's `popcount21` covers.
 pub(crate) const MSA_UNIT_MAX_DEG: usize = 20;
 /// Largest CSR degree the weighted multi-spin lanes (integer and Float32) walk,
-/// in row chunks of `MSA_UNIT_MAX_DEG`: CUDA's sparse `MSA_MAX_DEG`. No
-/// multi-spin kernel admits a denser model (`capacity::CapacityError::Degree`).
+/// in row chunks of `MSA_UNIT_MAX_DEG`: CUDA's sparse `MSA_MAX_DEG`. The
+/// default route keeps every multi-spin model at this degree. A binary model
+/// may pass it under `force_sparse` up to [`MSA_UNIT_MAX_DEGREE`].
 pub const MSA_SPARSE_MAX_DEG: usize = 62;
+
+/// Largest CSR degree a binary multi-spin row may have on the wide unit
+/// pipelines. `2^24 - 2` matches CUDA's wide degree cap.
+pub const MSA_UNIT_MAX_DEGREE: usize = (1 << 24) - 2;
 
 /// Nodes one colour class held per threadgroup step when
 /// [`MSA_OCCUPANCY_CURVE`] was measured: 4577 Advantage2 nodes in eight
@@ -1109,15 +1122,15 @@ fn msa_row_chunks(degree: usize) -> usize {
 }
 
 /// Largest CSR degree the multi-spin kernel admits for a model of `rep`.
-/// The unit kernel and the weighted lanes walk a row in chunks of
-/// [`MSA_UNIT_MAX_DEG`] up to [`MSA_SPARSE_MAX_DEG`]. `Int8` is not an MSA
-/// layout; it keeps the one-chunk cap.
+/// The weighted lanes walk a row in chunks of [`MSA_UNIT_MAX_DEG`] up to
+/// [`MSA_SPARSE_MAX_DEG`]. A binary row may run to [`MSA_UNIT_MAX_DEGREE`]
+/// on the wide unit pipelines. `Int8` is not an MSA layout; it keeps the
+/// one-chunk cap.
 pub(crate) const fn msa_max_degree(rep: Representation) -> usize {
     match rep {
         Representation::Int8 => MSA_UNIT_MAX_DEG,
-        Representation::Binary | Representation::Wide | Representation::Float32 => {
-            MSA_SPARSE_MAX_DEG
-        }
+        Representation::Binary => MSA_UNIT_MAX_DEGREE,
+        Representation::Wide | Representation::Float32 => MSA_SPARSE_MAX_DEG,
     }
 }
 
@@ -3095,6 +3108,9 @@ struct ValidBatch<'a> {
     /// holds a dense-matrix batch of such a model as a bit matrix; SA and
     /// Gibbs map it to the Int8 tier.
     unit: bool,
+    /// A binary MSA batch whose CSR degree passes [`MSA_SPARSE_MAX_DEG`].
+    /// It takes `msa_unit_wide`, or the spill build when the model is past `K`.
+    unit_wide: bool,
     /// The acceptance arithmetic of a sparse weighted multi-spin batch,
     /// which the admission priced. [`MsaLane::I32`] on every other batch.
     weighted_lane: MsaLane,
@@ -3265,6 +3281,7 @@ fn validate_batch_inner<'a>(
         }
         dense_rows = max_deg > MSA_UNIT_MAX_DEG;
     }
+    let unit_wide = unit && max_deg > MSA_SPARSE_MAX_DEG;
     if dense == DenseMode::Off {
         if let Some(message) = over_budget.take() {
             return Err(SampleError::TooLarge(message));
@@ -3340,6 +3357,7 @@ fn validate_batch_inner<'a>(
         footprint,
         shape,
         unit,
+        unit_wide,
         weighted_lane: if footprint.storage == Storage::Dense {
             MsaLane::I32
         } else {
@@ -4281,6 +4299,7 @@ fn encode_batch_storage_with_beta(
         shape: _,
         footprint: _,
         unit,
+        unit_wide,
         weighted_lane,
         schedule,
     } = validate_batch_inner(
@@ -4457,6 +4476,8 @@ fn encode_batch_storage_with_beta(
         }
         Kernel::Msa if wide => weighted_msa_pipeline(false, false, false, weighted_f32),
         Kernel::Msa if float => PipelineId::MsaFloat,
+        Kernel::Msa if unit_wide && past_k => PipelineId::MsaUnitWideSpill,
+        Kernel::Msa if unit_wide => PipelineId::MsaUnitWide,
         Kernel::Msa if unit && past_k && dense_rows => PipelineId::MsaUnitDenseSpill,
         Kernel::Msa if unit && past_k => PipelineId::MsaUnitSpill,
         Kernel::Msa if unit && dense_rows => PipelineId::MsaUnitDense,
@@ -4632,7 +4653,8 @@ fn encode_batch_storage_with_beta(
     // `validate_batch_within` refused every batch whose 32-bit kernel
     // indices would pass their range (`capacity::check_indices`).
     if kernel == Kernel::Msa {
-        let need = state_bytes + MSA_STATIC_TG_BYTES + rung_table_bytes;
+        let wide_cut = if unit_wide { MSA_WIDE_CUT_TG_BYTES } else { 0 };
+        let need = state_bytes + MSA_STATIC_TG_BYTES + wide_cut + rung_table_bytes;
         let have = tg_limit;
         if need > have {
             return Err(SampleError::TooLarge(format!(
@@ -4936,6 +4958,7 @@ fn encode_batch_storage_with_beta(
             && !matrix
             && !wide
             && !float
+            && !unit_wide
             && graphs.iter().all(|g| device_energy_exact(g)),
         active_cmd: None,
         committed_chunks: 0,
@@ -6876,8 +6899,8 @@ mod tests {
     }
 
     #[test]
-    fn msa_max_degree_keeps_a_unit_model_on_the_sparse_budget() {
-        assert_eq!(msa_max_degree(Representation::Binary), MSA_SPARSE_MAX_DEG);
+    fn msa_max_degree_sends_binary_to_the_wide_unit_budget() {
+        assert_eq!(msa_max_degree(Representation::Binary), MSA_UNIT_MAX_DEGREE);
         assert_eq!(msa_max_degree(Representation::Int8), MSA_UNIT_MAX_DEG);
         assert_eq!(msa_max_degree(Representation::Wide), MSA_SPARSE_MAX_DEG);
         assert_eq!(msa_max_degree(Representation::Float32), MSA_SPARSE_MAX_DEG);

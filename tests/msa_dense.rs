@@ -806,6 +806,109 @@ fn dense_and_sparse_unit_agree_in_distribution() {
     }
 }
 
+/// Binary sparse MSA past degree 62 (`msa_unit_wide`) matches the exact
+/// Boltzmann aligned fraction of a complete ferromagnet. A degree-80 unit
+/// circulant stays on that pipeline, scores with `energy_milli`, and keeps
+/// its reads apart.
+#[test]
+fn sparse_unit_wide_matches_boltzmann_past_degree_62() {
+    let dev = MetalDevice::open(0).unwrap();
+    let ferromagnet_beta = 0.03_f64;
+    let sparse = Tuning {
+        force_sparse: true,
+        ..Tuning::default()
+    };
+    for n in [64_usize, 65_usize] {
+        let mut edges = Vec::with_capacity(n * (n - 1) / 2);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                edges.push((i, j));
+            }
+        }
+        let fm = IsingGraph::new(vec![0.0; n], vec![-1.0; edges.len()], edges);
+        let e0 = -((n * (n - 1) / 2) as f64);
+        let aligned_milli = -i64::try_from(n * (n - 1) / 2).unwrap() * 1_000;
+        let mut z = 0.0_f64;
+        let mut binom = 1.0_f64;
+        for k in 0..=n {
+            let m = (n as f64) - 2.0 * (k as f64);
+            let e = -(m * m - n as f64) / 2.0;
+            z += binom * (-ferromagnet_beta * (e - e0)).exp();
+            if k < n {
+                binom *= (n - k) as f64 / (k + 1) as f64;
+            }
+        }
+        let expected_p = 2.0 / z;
+        let reads = 256_usize;
+        let mut aligned_counts = Vec::new();
+        for seed in 0..8 {
+            let p = SampleParams {
+                num_reads: reads,
+                num_sweeps: 512,
+                sweeps_per_beta: 4,
+                beta_range: Some((ferromagnet_beta, ferromagnet_beta)),
+                seed,
+                ..SampleParams::default()
+            };
+            let out = sample_ising_tuned(&dev, &fm, &p, Kernel::Msa, sparse)
+                .expect("ferromagnet samples");
+            assert_eq!(out.storage, Storage::Threadgroup, "K_{n}");
+            assert_eq!(out.pipeline, "msa_unit_wide", "K_{n}");
+            let aligned = out
+                .reads
+                .iter()
+                .filter(|r| {
+                    let host = energy_milli(&r.spins, &fm.h, &fm.j, &fm.edges);
+                    assert_eq!(r.energy_milli, host, "K_{n} seed {seed}");
+                    host == aligned_milli
+                })
+                .count();
+            aligned_counts.push(aligned);
+        }
+        let pooled: usize = aligned_counts.iter().sum();
+        let within = |count: usize, total: usize, sds: f64| {
+            let t = total as f64;
+            (count as f64 - t * expected_p).abs()
+                <= sds * (t * expected_p * (1.0 - expected_p)).sqrt()
+        };
+        assert!(
+            aligned_counts.iter().all(|&c| within(c, reads, 6.0)) && within(pooled, 8 * reads, 4.0),
+            "K_{n} sparse unit aligned reads {aligned_counts:?} (pooled {pooled}/{}) \
+             outside exact Boltzmann p = {expected_p:.4}",
+            8 * reads
+        );
+    }
+
+    // Degree 80 is past the 62-neighbour chunked walk. Alternating signs keep
+    // the model on the unit lane, and independent draws must not collapse.
+    let n = 120_usize;
+    let degree = 80_usize;
+    let mut edges = Vec::new();
+    let mut couplings = Vec::new();
+    for i in 0..n {
+        for d in 1..=degree / 2 {
+            edges.push((i, (i + d) % n));
+            couplings.push(if d % 2 == 0 { 1.0 } else { -1.0 });
+        }
+    }
+    let graph = IsingGraph::new(vec![0.0; n], couplings, edges);
+    let p = params(64, 256, 1, 9);
+    let out = run(&dev, &graph, &p, sparse);
+    assert_eq!(out.pipeline, "msa_unit_wide");
+    assert_eq!(out.storage, Storage::Threadgroup);
+    for read in &out.reads {
+        assert_eq!(
+            read.energy_milli,
+            energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
+        );
+    }
+    let distinct = spins(&out.reads).into_iter().collect::<BTreeSet<_>>().len();
+    assert!(
+        distinct >= 32,
+        "degree-80 circulant: {distinct} distinct reads of 64"
+    );
+}
+
 /// A complete Int32 model at the old whole-sweep cap runs dense at 256
 /// reads, with every chunk below the 500 ms ceiling. One more node is
 /// admitted as one colour class per part.

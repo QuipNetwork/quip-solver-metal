@@ -11,8 +11,9 @@
 //!
 //! - [`Storage::Threadgroup`]: spin state lives in threadgroup memory. Only
 //!   models up to the kernel node cap fit, and multi-spin also needs degree
-//!   at most [`MSA_SPARSE_MAX_DEG`] on the unit and weighted lanes. `Int8`
-//!   keeps the one-chunk cap, `MSA_UNIT_MAX_DEG`. The sizes come from the
+//!   at most [`MSA_SPARSE_MAX_DEG`] on the weighted lanes. A binary model
+//!   admits up to [`MSA_UNIT_MAX_DEGREE`]. `Int8` keeps the one-chunk cap,
+//!   `MSA_UNIT_MAX_DEG`. The sizes come from the
 //!   buffers that `sampler::encode_batch` allocates.
 //! - [`Storage::Spill`]: spin state past the threadgroup cap lives in device
 //!   memory. The weighted multi-spin kernel keeps it in the carry-over
@@ -33,7 +34,7 @@
 
 use crate::sampler::{
     max_storage_reads, sa_rng_buffer_bytes, simd_rounded_reads, Kernel, MAX_READS, MSA_LANES,
-    MSA_SPARSE_MAX_DEG, MSA_THREADS, MSA_UNIT_MAX_DEG, SIMD_WIDTH,
+    MSA_SPARSE_MAX_DEG, MSA_THREADS, MSA_UNIT_MAX_DEG, MSA_UNIT_MAX_DEGREE, SIMD_WIDTH,
 };
 use crate::streaming::{batch_size_for_reads, STREAM_IN_FLIGHT};
 use quip_solver_core::IsingGraph;
@@ -511,20 +512,24 @@ impl Sizes {
 fn admits(kernel: Kernel, storage: Storage, shape: &ModelShape) -> bool {
     match storage {
         Storage::Threadgroup => {
-            // `sampler::msa_max_degree`: Binary and the weighted lanes walk
-            // rows up to the sparse limit. Int8 is not an MSA layout and
+            // `sampler::msa_max_degree`: weighted lanes stop at the sparse
+            // cap, a binary row may run to `MSA_UNIT_MAX_DEGREE`, and Int8
             // keeps the one-chunk cap.
             let msa_degree = match shape.precision {
                 Precision::Int8 => MSA_UNIT_MAX_DEG,
-                Precision::Binary
-                | Precision::Int32
-                | Precision::Int8Scaled
-                | Precision::Float32 => MSA_SPARSE_MAX_DEG,
+                Precision::Binary => MSA_UNIT_MAX_DEGREE,
+                Precision::Int32 | Precision::Int8Scaled | Precision::Float32 => MSA_SPARSE_MAX_DEG,
             };
             shape.nodes <= crate::sampler::kernel_max_nodes(kernel)
                 && (kernel != Kernel::Msa || shape.max_degree <= msa_degree)
         }
-        Storage::Spill => kernel != Kernel::Msa || shape.max_degree <= MSA_SPARSE_MAX_DEG,
+        Storage::Spill => {
+            let msa_degree = match shape.precision {
+                Precision::Binary => MSA_UNIT_MAX_DEGREE,
+                _ => MSA_SPARSE_MAX_DEG,
+            };
+            kernel != Kernel::Msa || shape.max_degree <= msa_degree
+        }
         // A dense matrix has no row-length limit, so it admits any degree.
         Storage::Dense => true,
     }
@@ -1042,6 +1047,7 @@ pub(crate) fn route(
     dense_candidate: impl FnOnce() -> bool,
 ) -> Result<Footprint, CapacityError> {
     let sparse_only: Vec<Storage>;
+    let dense_only: Vec<Storage>;
     let tiers = if kernel == Kernel::Msa && shape.max_degree <= MSA_SPARSE_MAX_DEG {
         sparse_only = tiers
             .iter()
@@ -1049,6 +1055,17 @@ pub(crate) fn route(
             .filter(|&tier| tier != Storage::Dense)
             .collect();
         &sparse_only[..]
+    } else if kernel == Kernel::Msa {
+        // Past the sparse CSR cap the default route stays on dense storage.
+        // `DenseMode::Off` (`force_sparse`) calls `lane_footprint_in` on the
+        // CSR tiers and can still take a binary row up to `MSA_UNIT_MAX_DEGREE`.
+        // Task 2.2 replaces this default rule.
+        dense_only = tiers
+            .iter()
+            .copied()
+            .filter(|&tier| tier == Storage::Dense)
+            .collect();
+        &dense_only[..]
     } else {
         tiers
     };

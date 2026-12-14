@@ -27,8 +27,9 @@ using namespace metal;
 //   xoshiro128** stream per cutoff bit (`metropolis_lanes`).
 //
 // The host checks CSR degree <= MSA_SPARSE_MAX_DEG for every multi-spin
-// entry. The unit entries read each J and h by sign, and the host sends them
-// unit models only (J and h in {-1, 0, 1}). A row of at most
+// entry except QUIP_MSA_UNIT_WIDE, which admits a binary row of up to
+// 2^24 - 2 neighbours. The unit entries read each J and h by sign, and the
+// host sends them unit models only (J and h in {-1, 0, 1}). A row of at most
 // MSA_UNIT_MAX_DEG neighbours takes the unrolled prefetch. The QUIP_MSA_DENSE
 // build of `msa_anneal` walks a longer row in chunks of that many. The
 // QUIP_MSA_SPILL build keeps spin words past `shared_spins` in device memory.
@@ -90,10 +91,18 @@ using namespace metal;
 // Neighbours in one unrolled unit prefetch, and one chunk of a longer row.
 // A field is the 21st `popcount21` input of the first chunk.
 #define MSA_UNIT_MAX_DEG   20
-// Largest CSR degree of the unit and weighted entries (CUDA's MSA_MAX_DEG).
-// The host enforces it. The QUIP_MSA_DENSE build walks a longer row in chunks
-// of MSA_CHUNK.
+// Largest CSR degree of the weighted entries and of the unit entry outside
+// QUIP_MSA_UNIT_WIDE (CUDA's MSA_MAX_DEG). The host enforces it. The
+// QUIP_MSA_DENSE build walks a longer row in chunks of MSA_CHUNK.
 #define MSA_SPARSE_MAX_DEG 62
+// 25 planes hold a satisfied-bond count through 2^24 - 1. One input is the
+// field, so the host admits degree 2^24 - 2. Only the wide unit build
+// declares the planes or the 49-entry cutoff, so every other pipeline keeps
+// its register file.
+#ifdef QUIP_MSA_UNIT_WIDE
+#define MSA_WIDE_PLANES 25
+#define MSA_WIDE_BITS   24
+#endif
 // Neighbours the weighted row walk prefetches per chunk.
 #define MSA_CHUNK      MSA_UNIT_MAX_DEG
 // Fixed -ln(u) table length for the weighted entry. Must equal
@@ -310,6 +319,62 @@ inline uint metropolis_lanes(thread const uint* planes, int d, float q1, float q
     }
     return accept;
 }
+
+// Wide bit-plane helpers for a binary row past MSA_SPARSE_MAX_DEG. A 32-bit
+// port of CUDA fe2a9fd: each plane is one bit of the 32 lanes.
+#ifdef QUIP_MSA_UNIT_WIDE
+inline void add_planes_wide(thread uint* acc, thread const uint* add5) {
+    uint carry = 0u;
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        uint a = acc[k];
+        uint b = (k < 5) ? add5[k] : 0u;
+        uint t = a ^ b;
+        acc[k] = t ^ carry;
+        carry = (a & b) | (t & carry);
+    }
+}
+
+inline uint le_constant_wide(thread const uint* planes, int limit) {
+    int bound = limit + 1;
+    if (bound >= (1 << MSA_WIDE_PLANES)) {
+        return 0xFFFFFFFFu;
+    }
+    uint ge = 0xFFFFFFFFu;
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        uint set = 0u - uint((bound >> k) & 1);
+        uint p = planes[k];
+        uint both = p & ge;
+        uint either = p ^ ge;
+        ge = both | (either & ~set);
+    }
+    return ~ge;
+}
+
+inline void add_const_wide(thread uint* dst, thread const uint* src, int c) {
+    uint carry = 0u;
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        uint a = src[k];
+        uint b = 0u - uint((c >> k) & 1);
+        uint t = a ^ b;
+        dst[k] = t ^ carry;
+        carry = (a & b) | (t & carry);
+    }
+}
+
+inline uint le_planes_wide(thread const uint* a, thread const uint* b) {
+    uint le = 0xFFFFFFFFu;
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        uint ak = a[k];
+        uint bk = b[k];
+        le = (~ak & bk) | (~(ak ^ bk) & le);
+    }
+    return le;
+}
+#endif
 
 // ==============================================================================
 // Coupling sources
@@ -756,10 +821,106 @@ inline int count_satisfied(
 }
 #endif
 
+// Exact O(log d) bit-sliced Metropolis for a binary row past
+// MSA_SPARSE_MAX_DEG. `wide_cut[0..23]` holds the bit probabilities and
+// `wide_cut[24..48]` the overflow probability, both filled once per rung.
+// Each thread stops on its own mask. A SIMD-group ballot would pull every
+// thread in the group down the longest row, and that regressed mixed-degree
+// graphs on Apple M4 Max.
+#ifdef QUIP_MSA_UNIT_WIDE
+template <typename Couplings, typename Spins>
+inline uint unit_accept_wide(
+    Couplings couplings,
+    device const int* col_ind,
+    Spins state,
+    int var, int pstart, int pend, int h,
+    float q1, float q2,
+    threadgroup const float* wide_cut,
+    thread RngState& rng
+) {
+    uint planes[MSA_WIDE_PLANES];
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        planes[k] = 0u;
+    }
+    int d = 0;
+    bool first_chunk = true;
+    uint bi = state.get(var);
+    for (int base = pstart; first_chunk || base < pend; base += MSA_UNIT_MAX_DEG) {
+        int nb[MSA_UNIT_MAX_DEG];
+        uint neg[MSA_UNIT_MAX_DEG];
+        bool nz[MSA_UNIT_MAX_DEG];
+        #pragma unroll
+        for (int q = 0; q < MSA_UNIT_MAX_DEG; ++q) {
+            int p = base + q;
+            bool ok = p < pend;
+            Bond bond = ok ? couplings.bond(p) : Bond{0u, false};
+            nb[q] = ok ? col_ind[p] : 0;
+            neg[q] = bond.neg;
+            nz[q] = bond.nonzero;
+        }
+        uint x[MSA_UNIT_MAX_DEG + 1];
+        #pragma unroll
+        for (int q = 0; q < MSA_UNIT_MAX_DEG; ++q) {
+            if (nz[q]) {
+                uint sj = state.get(nb[q]);
+                x[q] = neg[q] ^ bi ^ sj;
+                d += 1;
+            } else {
+                x[q] = 0u;
+            }
+        }
+        if (first_chunk) {
+            x[MSA_UNIT_MAX_DEG] = (h != 0) ? ((h < 0) ? ~bi : bi) : 0u;
+            d += (h != 0);
+            first_chunk = false;
+        } else {
+            x[MSA_UNIT_MAX_DEG] = 0u;
+        }
+        uint part[MSA_PLANES];
+        popcount21(x, part);
+        add_planes_wide(planes, part);
+    }
+
+    int flat = d >> 1;
+    uint settled = le_constant_wide(planes, flat);
+    uint alive = ~settled;
+    if (alive == 0u) {
+        return settled;
+    }
+    uint first = bernoulli_lanes((d & 1) ? q1 : q2, alive, rng);
+    int max_k = d - flat - 1;
+    int B = (max_k > 0) ? (32 - int(clz(uint(max_k)))) : 0;
+    uint overflow = (B > 0)
+        ? bernoulli_lanes(wide_cut[MSA_WIDE_BITS + B], first, rng)
+        : 0u;
+    uint care = first & ~overflow;
+    if (care == 0u) {
+        return settled | overflow;
+    }
+
+    uint g_planes[MSA_WIDE_PLANES];
+    #pragma unroll
+    for (int k = 0; k < MSA_WIDE_PLANES; ++k) {
+        g_planes[k] = 0u;
+    }
+    for (int b = 0; b < B && care != 0u; ++b) {
+        float pb = wide_cut[b];
+        if (pb == 0.0f) {
+            break;
+        }
+        g_planes[b] = bernoulli_lanes(pb, (b < B) ? care : 0u, rng);
+    }
+    uint thresh[MSA_WIDE_PLANES];
+    add_const_wide(thresh, g_planes, flat + 1);
+    return settled | overflow | (care & le_planes_wide(planes, thresh));
+}
+#endif
+
 // Lanes of `var`'s word that flip this update. `q1` and `q2` are
 // exp(-2 beta) and exp(-4 beta) of the rung. The unit overload counts
 // satisfied bonds bit-sliced and draws each lane's flip with
-// `metropolis_lanes`.
+// `metropolis_lanes`. A row past MSA_SPARSE_MAX_DEG takes `unit_accept_wide`.
 template <typename Couplings, typename Spins>
 inline uint flip_mask(
     Couplings couplings,
@@ -768,11 +929,20 @@ inline uint flip_mask(
     Spins state,
     int var, int beta_idx, float two_beta, float q1, float q2,
     thread RngState& rng, uint word_seed, int rung, int sweep
+#ifdef QUIP_MSA_UNIT_WIDE
+    , threadgroup const float* wide_cut
+#endif
 ) {
     int pstart = my_csr_row_ptr[var];
     int pend = my_csr_row_ptr[var + 1];
     int h = couplings.field(var);
 
+#ifdef QUIP_MSA_UNIT_WIDE
+    if (pend - pstart > MSA_SPARSE_MAX_DEG) {
+        return unit_accept_wide(couplings, my_csr_col_ind, state, var, pstart, pend, h,
+                                q1, q2, wide_cut, rng);
+    }
+#endif
 #ifdef QUIP_MSA_DENSE
     // A row past one chunk. The unrolled body below stays the path for every
     // shorter row, including every leaf of a dense model and the slot kernels.
@@ -1193,7 +1363,14 @@ inline void update_class(
     int beta_idx, float two_beta, float q1, float q2,
     thread RngState& rng, uint word_seed, int rung, int sweep, uint skip,
     uint tid, uint gsz, thread ulong& accept_count
+#ifdef QUIP_MSA_UNIT_WIDE
+    , threadgroup const float* wide_cut
+#endif
 ) {
+#ifdef QUIP_MSA_UNIT_WIDE
+    // The generic overload reads the table. This one only shares its signature.
+    (void)wide_cut;
+#endif
     int split = couplings.layout.words[MSA_LAYOUT_SPLITS + color];
     if (split == 0) {
         uint group = couplings.layout.simd_group;
@@ -1301,6 +1478,9 @@ inline void update_class(
     int beta_idx, float two_beta, float q1, float q2,
     thread RngState& rng, uint word_seed, int rung, int sweep, uint skip,
     uint tid, uint gsz, thread ulong& accept_count
+#ifdef QUIP_MSA_UNIT_WIDE
+    , threadgroup const float* wide_cut
+#endif
 ) {
     for (uint k = tid; k < uint(count); k += gsz) {
         int var = nodes[k];
@@ -1309,7 +1489,11 @@ inline void update_class(
         }
         uint accept = flip_mask(couplings, my_csr_row_ptr, my_csr_col_ind,
                                 state, var, beta_idx, two_beta, q1, q2, rng,
-                                word_seed, rung, sweep);
+                                word_seed, rung, sweep
+#ifdef QUIP_MSA_UNIT_WIDE
+                                , wide_cut
+#endif
+                                );
         state.set(var, state.get(var) ^ accept);
 #ifdef QUIP_MSA_DIAGNOSTICS
         accept_count += ulong(popcount(accept));
@@ -1358,6 +1542,9 @@ static inline void msa_body(
 #endif
     Spins state,
     threadgroup atomic_int* lane_total
+#ifdef QUIP_MSA_UNIT_WIDE
+    , threadgroup float* wide_cut
+#endif
 ) {
     // Per-thread flips across this chunk's sweeps, kept by the diagnostic build.
     ulong accept_count = 0;
@@ -1401,6 +1588,32 @@ static inline void msa_body(
         float q1 = precise::exp(-two_beta);
         float q2 = precise::exp(-2.0f * two_beta);
         auto test = rung_test(couplings, beta_idx, two_beta, tid, gsz);
+#ifdef QUIP_MSA_UNIT_WIDE
+        // Bit probabilities in wide_cut[0..23], overflow probabilities in
+        // wide_cut[24..48]. Threads 0..23 write both slots; thread 24 writes
+        // wide_cut[48] only. Dispatch width is MSA_THREADS (1024).
+        if (tid < uint(MSA_WIDE_BITS)) {
+            float x = ldexp(-4.0f * beta, int(tid));
+            if (x < -45.0f) {
+                wide_cut[tid] = 0.0f;
+            } else {
+                float rb = precise::exp(x);
+                wide_cut[tid] = rb / (1.0f + rb);
+            }
+        }
+        if (tid <= uint(MSA_WIDE_BITS)) {
+            float ox = ldexp(-4.0f * beta, int(tid));
+            int slot = MSA_WIDE_BITS + int(tid);
+            if (ox >= 0.0f) {
+                wide_cut[slot] = 1.0f;
+            } else if (ox < -45.0f) {
+                wide_cut[slot] = 0.0f;
+            } else {
+                wide_cut[slot] = precise::exp(ox);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
         for (int sweep = sweep_start; sweep < sweep_end; sweep++) {
             // The last sweep of the anneal leaves no node out, so every node
@@ -1420,7 +1633,11 @@ static inline void msa_body(
                 update_class(couplings, my_csr_row_ptr, my_csr_col_ind, state,
                              &color_node_indices[block_start], block_count, color, test,
                              beta_idx, two_beta, q1, q2, rng, word_seed, rung, sweep, skip,
-                             tid, gsz, accept_count);
+                             tid, gsz, accept_count
+#ifdef QUIP_MSA_UNIT_WIDE
+                             , wide_cut
+#endif
+                             );
                 state.barrier();
             }
         }
@@ -1564,6 +1781,9 @@ kernel void msa_anneal(
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
     threadgroup atomic_int lane_total[MSA_LANES];
+#ifdef QUIP_MSA_UNIT_WIDE
+    threadgroup float wide_cut[2 * MSA_WIDE_BITS + 1];
+#endif
     uint tg = threadgroup_pos.x;
     if (tg >= uint(num_threadgroups)) {
         return;
@@ -1606,7 +1826,11 @@ kernel void msa_anneal(
              &diag_accept_counts[tg * gsz + tid],
              &diag_energy_partials[(tg * gsz + tid) * MSA_LANES],
 #endif
-             spins, lane_total);
+             spins, lane_total
+#ifdef QUIP_MSA_UNIT_WIDE
+             , wide_cut
+#endif
+             );
 }
 
 #ifndef QUIP_MSA_DIAGNOSTICS
@@ -1675,6 +1899,9 @@ kernel void msa_anneal_weighted(
     uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup atomic_int lane_total[MSA_LANES];
+#ifdef QUIP_MSA_UNIT_WIDE
+    threadgroup float wide_cut[2 * MSA_WIDE_BITS + 1];
+#endif
     uint tg = threadgroup_pos.x;
     if (tg >= uint(num_threadgroups)) {
         return;
@@ -1733,7 +1960,11 @@ kernel void msa_anneal_weighted(
              color_block_starts, color_block_counts, color_node_indices,
              N, num_reads, num_colors, sweeps_per_beta, sweep_start, sweep_end, beta_start,
              beta_end, init_seed, word_seed, 0, num_betas - 1, fresh, true, last, true, w, tid,
-             gsz, spins, lane_total);
+             gsz, spins, lane_total
+#ifdef QUIP_MSA_UNIT_WIDE
+             , wide_cut
+#endif
+             );
 }
 
 struct SlotStep {
@@ -1790,6 +2021,9 @@ kernel void msa_anneal_slots(
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
     threadgroup atomic_int lane_total[MSA_LANES];
+#ifdef QUIP_MSA_UNIT_WIDE
+    threadgroup float wide_cut[2 * MSA_WIDE_BITS + 1];
+#endif
     uint tg = threadgroup_pos.x;
     if (tg >= uint(num_threadgroups)) {
         return;
@@ -1813,7 +2047,11 @@ kernel void msa_anneal_slots(
              color_block_starts, color_block_counts, color_node_indices,
              N, num_reads, num_colors, 1, 0, 1, st.beta_start, beta_end, init_seed,
              word_seed, st.anneal_start, st.anneal_end - 1, fresh, true,
-             write_output, write_output, w, tid, gsz, TgSpins{state}, lane_total);
+             write_output, write_output, w, tid, gsz, TgSpins{state}, lane_total
+#ifdef QUIP_MSA_UNIT_WIDE
+             , wide_cut
+#endif
+             );
 }
 
 // ==============================================================================
@@ -1903,6 +2141,9 @@ kernel void msa_screen(
     uint3 threads_per_group [[threads_per_threadgroup]]
 ) {
     threadgroup atomic_int lane_total[MSA_LANES];
+#ifdef QUIP_MSA_UNIT_WIDE
+    threadgroup float wide_cut[2 * MSA_WIDE_BITS + 1];
+#endif
     uint tg = threadgroup_pos.x;
     if (tg >= uint(num_threadgroups)) {
         return;
@@ -1961,7 +2202,11 @@ kernel void msa_screen(
              color_block_starts, color_block_counts, color_node_indices,
              N, MSA_LANES, num_colors, 1, 0, 1, 0, word.num_betas, init_seed,
              word.seed, 0, word.num_betas - 1, true, false,
-             true, true, 0, tid, gsz, TgSpins{state}, lane_total);
+             true, true, 0, tid, gsz, TgSpins{state}, lane_total
+#ifdef QUIP_MSA_UNIT_WIDE
+             , wide_cut
+#endif
+             );
 }
 
 // Frustration counts of 32 lease models per threadgroup: how many triangles

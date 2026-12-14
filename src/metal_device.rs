@@ -70,6 +70,18 @@ fn msa_spill_only(source: &str) -> String {
     format!("{MSA_SPILL_DEFINE}{source}")
 }
 
+/// Prepended to the binary multi-spin build that accepts a row past
+/// [`crate::sampler::MSA_SPARSE_MAX_DEG`] with the 25-plane wide test.
+const MSA_UNIT_WIDE_DEFINE: &str = "#define QUIP_MSA_UNIT_WIDE 1\n";
+
+fn msa_unit_wide(source: &str) -> String {
+    format!("{MSA_UNIT_WIDE_DEFINE}{MSA_DENSE_DEFINE}{source}")
+}
+
+fn msa_unit_wide_spill(source: &str) -> String {
+    format!("{MSA_SPILL_DEFINE}{MSA_UNIT_WIDE_DEFINE}{MSA_DENSE_DEFINE}{source}")
+}
+
 fn float_spill(source: &str) -> String {
     format!("{MSA_SPILL_DEFINE}{FLOAT_DEFINE}{source}")
 }
@@ -233,6 +245,12 @@ pub(crate) enum PipelineId {
     /// `Msa` for a unit model that is both past one chunk and past
     /// threadgroup memory.
     MsaUnitDenseSpill,
+    /// `Msa` for a binary model whose degree passes
+    /// `sampler::MSA_SPARSE_MAX_DEG` (the `QUIP_MSA_UNIT_WIDE` build).
+    /// Couplings stay `int8_t` signs. Each lane draws its own acceptance.
+    MsaUnitWide,
+    /// `MsaUnitWide` with spin words past `shared_spins` in device memory.
+    MsaUnitWideSpill,
     /// Dense-matrix multi-spin (`kernels/msa_dense.metal`) for a unit model:
     /// a bit matrix and a per-lane geometric threshold capped at the node's
     /// bond count.
@@ -294,7 +312,7 @@ struct Build {
 
 impl PipelineId {
     /// Every pipeline, in discriminant order.
-    pub(crate) const ALL: [Self; 58] = [
+    pub(crate) const ALL: [Self; 60] = [
         Self::Sa,
         Self::SaWide,
         Self::SaFloat,
@@ -333,6 +351,8 @@ impl PipelineId {
         Self::MsaUnitDense,
         Self::MsaUnitSpill,
         Self::MsaUnitDenseSpill,
+        Self::MsaUnitWide,
+        Self::MsaUnitWideSpill,
         Self::MsaMatrixBitsUnit,
         Self::MsaMatrixI8,
         Self::MsaMatrixInt,
@@ -399,6 +419,8 @@ impl PipelineId {
             Self::MsaUnitDense => "msa_unit_dense",
             Self::MsaUnitSpill => "msa_unit_spill",
             Self::MsaUnitDenseSpill => "msa_unit_dense_spill",
+            Self::MsaUnitWide => "msa_unit_wide",
+            Self::MsaUnitWideSpill => "msa_unit_wide_spill",
             Self::MsaMatrixBitsUnit => "msa_matrix_bits_unit",
             Self::MsaMatrixI8 => "msa_matrix_i8",
             Self::MsaMatrixInt => "msa_matrix_int",
@@ -475,6 +497,8 @@ impl PipelineId {
             Self::MsaUnitDense => (msa_dense(MSA_SRC), MSA),
             Self::MsaUnitSpill => (msa_spill_only(MSA_SRC), MSA),
             Self::MsaUnitDenseSpill => (msa_spill(MSA_SRC), MSA),
+            Self::MsaUnitWide => (msa_unit_wide(MSA_SRC), MSA),
+            Self::MsaUnitWideSpill => (msa_unit_wide_spill(MSA_SRC), MSA),
             Self::MsaMatrixBitsUnit => (msa_matrix(MSA_MATRIX_BITS_DEFINE), MSA_MATRIX),
             Self::MsaMatrixI8 => (msa_matrix(&wide_i8_defines), MSA_MATRIX),
             Self::MsaMatrixInt => (msa_matrix(""), MSA_MATRIX),

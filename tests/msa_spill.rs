@@ -16,6 +16,7 @@ use std::io::{self, Write};
 
 use quip_solver_core::quip_protocol::scoring::energy_milli;
 use quip_solver_core::SampleParams;
+use quip_solver_metal::capacity::Storage;
 use quip_solver_metal::metal_device::MetalDevice;
 use quip_solver_metal::sampler::{sample_ising_tuned, Kernel, TunedRun, Tuning};
 use quip_solver_metal::{IsingGraph, SamplerResult};
@@ -378,4 +379,39 @@ fn unit_msa_lockstep_chunk_parity_on_unequal_class() {
         chunked.plan
     );
     assert_eq!(spins(&chunked.reads), spins(&unchunked.reads));
+}
+
+/// A degree-70 unit circulant past the 62-neighbour budget spills past a
+/// 32-word threadgroup prefix without changing a spin. Placement does not
+/// move the RNG stream.
+#[test]
+fn wide_unit_spill_matches_threadgroup() {
+    let dev = MetalDevice::open(0).unwrap();
+    let graph = circulant(120, 70, Path::Unit);
+    let p = params(64, 32, 4, 11);
+    let plain = run(
+        &dev,
+        &graph,
+        &p,
+        Tuning {
+            force_sparse: true,
+            shared_spins_cap: None,
+            ..Tuning::default()
+        },
+    );
+    let spilled = run(
+        &dev,
+        &graph,
+        &p,
+        Tuning {
+            force_sparse: true,
+            shared_spins_cap: Some(32),
+            ..Tuning::default()
+        },
+    );
+    assert_eq!(plain.storage, Storage::Threadgroup);
+    assert_eq!(plain.pipeline, "msa_unit_wide");
+    assert_eq!(spilled.storage, Storage::Spill);
+    assert_eq!(spilled.pipeline, "msa_unit_wide_spill");
+    assert_eq!(spins(&spilled.reads), spins(&plain.reads));
 }
