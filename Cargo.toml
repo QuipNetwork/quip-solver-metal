@@ -42,6 +42,10 @@ name = "quip-metal-dipolar"
 path = "src/bin/quip_metal_dipolar.rs"
 
 [[bin]]
+name = "quip-metal-torus"
+path = "src/bin/quip_metal_torus.rs"
+
+[[bin]]
 name = "quip-metal-bench"
 path = "src/bin/quip_metal_bench.rs"
 

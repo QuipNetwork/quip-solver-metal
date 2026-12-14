@@ -1129,7 +1129,7 @@ fn fallback_sparse_tier(shape: &ModelShape, sparse_tiers: &[Storage]) -> Storage
 /// 5. Otherwise keeps sparse (`Threadgroup` then `Spill`). If `tiers` contains
 ///    no valid tier for `shape` (for example, `tiers` is empty or dense-only
 ///    outside `2..=MSA_DENSE_MAX_NODES`), returns [`Storage::Threadgroup`] as
-///    a default sentinel; fallible callers use [`route`] to reject invalid
+///    a default sentinel; fallible callers use `route` to reject invalid
 ///    tier sets.
 #[must_use]
 pub fn route_msa_storage(

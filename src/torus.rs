@@ -165,7 +165,7 @@ fn torus_footprint(
 /// optionally capped by `--max-nodes`.
 ///
 /// `max_nodes` and `max_edges` are derived from the same checked
-/// [`torus_footprint`] model used by runtime admission at
+/// `torus_footprint` model used by runtime admission at
 /// `TORUS_ADAPT.max_reads` (256) and `max_padded_trials(TORUS_ADAPT.max_reads)`
 /// (280), accounting for every buffer (`angles`, `ghost`, `bisector_energies`,
 /// `colour_offsets`, `h`, and edge arrays) and all valid global-memory
@@ -579,6 +579,12 @@ impl TorusSampler {
             launch_lock: Mutex::new(()),
             limits,
         })
+    }
+
+    /// Name of the underlying Metal device.
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        self.device.device.name()
     }
 
     /// Maximum dynamic threadgroup memory (bytes) available for on-chip angle

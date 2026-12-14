@@ -11,6 +11,7 @@ use quip_solver_metal::torus::{
 };
 use std::collections::BTreeSet;
 use std::io::{self, Write};
+use std::process::{Command, Stdio};
 
 fn make_2d_torus(side: usize, field_mag: f64, seed: u64) -> IsingGraph {
     let n = side * side;
@@ -693,4 +694,113 @@ fn high_degree_star_chunks_stay_under_watchdog_ceiling() {
             );
         }
     }
+}
+
+#[test]
+fn torus_cli_capabilities_check_and_solve() {
+    let bin = env!("CARGO_BIN_EXE_quip-metal-torus");
+
+    // 1. --capabilities (opens no device).
+    let out = Command::new(bin).arg("--capabilities").output().unwrap();
+    assert!(
+        out.status.success(),
+        "quip-metal-torus --capabilities failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let caps: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(caps["backend"], "metal");
+    assert_eq!(caps["algorithm"], "external");
+    assert_eq!(caps["protocolVersion"], 3);
+    assert_eq!(caps["maxDegree"], 0);
+    assert!(
+        caps["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|v| v == "exact-coefficients")),
+        "features missing exact-coefficients: {caps}"
+    );
+    let max_nodes = caps["maxNodes"].as_u64().unwrap();
+    assert!(
+        max_nodes >= 10_000,
+        "expected maxNodes >= 10_000, got {max_nodes}"
+    );
+
+    // 2. --max-nodes 1024 --capabilities.
+    let out = Command::new(bin)
+        .args(["--max-nodes", "1024", "--capabilities"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "quip-metal-torus --max-nodes 1024 --capabilities failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let capped: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(capped["maxNodes"], 1024);
+
+    // 3. --check opens the Metal device and compiles Torus kernels.
+    let status = Command::new(bin)
+        .args(["--check", "--device", "0"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "quip-metal-torus --check failed");
+
+    // 4. --solve on a 6-node weighted model with fields reaches exact ground state.
+    let edges = vec![
+        (0, 1),
+        (1, 2),
+        (2, 0),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 3),
+        (0, 5),
+        (1, 4),
+    ];
+    let j = vec![1.0, 1.0, 1.0, -0.5, 0.75, 1.0, -1.0, 0.25, 0.5];
+    let h = vec![0.3, -0.2, 0.0, 0.1, -0.4, 0.25];
+    let expected_best = (0..1u32 << 6)
+        .map(|m| {
+            let s: Vec<i8> = (0..6)
+                .map(|i| if (m >> i) & 1 == 1 { 1 } else { -1 })
+                .collect();
+            energy_milli(&s, &h, &j, &edges)
+        })
+        .min()
+        .unwrap();
+    let problem = serde_json::json!({
+        "h": h,
+        "j": j,
+        "edges": edges.iter().map(|&(a, b)| [a, b]).collect::<Vec<_>>(),
+        "num_reads": 32,
+        "num_sweeps": 1000,
+        "sweeps_per_beta": 1,
+        "seed": 7,
+    });
+
+    let mut child = Command::new(bin)
+        .arg("--solve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(problem.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "quip-metal-torus --solve failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reads: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reads.len(), 32);
+    let best = reads
+        .iter()
+        .map(|r| r["energy_milli"].as_i64().unwrap())
+        .min();
+    assert_eq!(best, Some(expected_best));
 }

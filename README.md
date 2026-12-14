@@ -4,9 +4,10 @@ Metal Ising miners for the [quip.network](https://gitlab.com/quip.network) v0.3
 mining protocol: simulated annealing (`quip-metal-sa`), multi-spin coded SA
 (`quip-metal-msa`), multi-spin coded SA with host descent
 (`quip-metal-msa-descent`), heat-bath Gibbs (`quip-metal-gibbs`), the Otsuka
-cluster anneal (`quip-metal-otsuka`), and the family solvers
-`quip-metal-flow-loops` and `quip-metal-dipolar`, shipped as separate
-binaries. `quip-metal-bench` times the kernels.
+cluster anneal (`quip-metal-otsuka`), continuous-angle Collective Switched
+Motion (`quip-metal-torus`), and the family solvers `quip-metal-flow-loops` and
+`quip-metal-dipolar`, shipped as separate binaries. `quip-metal-bench` times
+the kernels.
 
 **macOS arm64 only (Apple Silicon).** Metal and IOKit exist on no other
 platform, so this crate does not build anywhere else and offers no stub or CPU
@@ -30,6 +31,7 @@ other kernels, and of graphs with other coefficients.
 | `quip-metal-msa-descent` | `quip-metal-msa` with the ANE off, then the `msa-nat-loop/1` host descent on each job's reads. It rejects coordinator leases |
 | `quip-metal-flow-loops` | constrained loop search for adapted P and F-static revision 1 family jobs |
 | `quip-metal-dipolar` | D-static string and loop search for explicit family instances |
+| `quip-metal-torus` | continuous-angle Collective Switched Motion (arXiv:2605.30355) with threadgroup-memory acceleration up to 8,128 nodes |
 | `quip-metal-bench` | timing tool, not a miner: `quip-metal-bench run` writes CUDA-schema bench records |
 
 The SA, Gibbs, MSA, MSA descent, and Otsuka binaries take a stall watchdog:
@@ -56,6 +58,7 @@ record for each measured repeat. Each record has the GPU time of the load
 - `--nonces 1` measures the latency of one model. One model ranks kernel
   variants differently from a full device. Compare two runs at the same
   `--nonces`.
+- `--kernel` selects the kernel: `sa`, `msa`, `gibbs`, or `torus`.
 - `--msa-path` forces a multi-spin path: `auto`, `weighted-i32`,
   `weighted-f32`, `f32`, or `dense`.
 - `--model FILE.qmodel` benches a real model in place of the synthetic
@@ -169,6 +172,30 @@ the `FamilyBinding` of explicit jobs.
 `tests/cluster_session.rs` checks the routing, the cancellation, the
 refusals, and the job order. `tests/family_compatibility.rs` checks that
 the binary passes the family gate for twisted-ice-dimer revision 1.
+
+## Torus solver (`quip-metal-torus`)
+
+`quip-metal-torus` runs continuous-angle Collective Switched Motion (Zick,
+Shukla, Marakov, arXiv:2605.30355) on one Apple GPU. Each spin maps to an angle
+in `[0, 360)` degrees. A sweep updates every edge in one proper edge-color class
+in parallel and applies a dual-window twist near a random axis every 3 sweeps.
+Readout picks the lowest-energy spin vector across 100 circle bisectors. Local
+fields couple each angle to a per-trial moving ghost angle that steps against
+the net field torque.
+
+When one trial angle row (`4 * N` bytes) fits inside Apple Silicon threadgroup
+memory (`32,512` bytes, up to 8,128 nodes), `torus_anneal_tg` keeps angles on
+chip across every sweep in a command-buffer chunk. Larger models fall back to
+`torus_anneal_global`. The binary advertises `backend: "metal"`,
+`algorithm: "external"`, `maxDegree: 0`, and `exact-coefficients`, and honors
+`--max-nodes` to lower the memory-derived node limit.
+
+The solver ignores `beta_range`, `sweeps_per_beta`, and `schedule` because this
+dynamics has no inverse temperature. Set `QUIP_TORUS_WIDTH` to a 32-thread SIMD
+step that divides the threadgroup limit (`32` through `512` on the threadgroup
+path, or through `1024` on the global path) to override the automatic
+threads-per-trial width. Run `quip-metal-bench run --kernel torus` to time Torus
+alongside the other kernels.
 
 ## Running
 
