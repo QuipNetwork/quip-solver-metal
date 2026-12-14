@@ -694,6 +694,11 @@ fn run_torus(args: &RunArgs, sweeps: &[u64], total_runs: u64) -> Result<Vec<Path
         )));
     }
     if let Some(nonces) = args.nonces {
+        if nonces == 0 {
+            return Err(BenchError::Args(
+                "--nonces must be 1 for the Torus kernel".into(),
+            ));
+        }
         if nonces > 1 {
             return Err(BenchError::Args(format!(
                 "--nonces {nonces} exceeds the Torus bench concurrency of 1"
@@ -1005,13 +1010,11 @@ mod tests {
         assert!(!MsaPath::Sparse.matches_resolved(Storage::Threadgroup, ""));
     }
 
-    #[test]
-    fn torus_bench_rejects_msa_path() {
-        assert_eq!(BenchKernel::Torus.backend(), "metal-torus");
-        let args = RunArgs {
+    fn torus_test_args() -> RunArgs {
+        RunArgs {
             kernel: BenchKernel::Torus,
             device: 0,
-            msa_path: Some(MsaPath::Dense),
+            msa_path: None,
             precision: None,
             model: None,
             reads: 32,
@@ -1026,11 +1029,55 @@ mod tests {
             out: PathBuf::from("."),
             nonce: None,
             topology_hash: None,
-        };
-        let err = run_bench(&BenchAction::Run(args)).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn torus_bench_rejects_invalid_args() {
+        assert_eq!(BenchKernel::Torus.backend(), "metal-torus");
+
+        let msa_path_err = run_bench(&BenchAction::Run(RunArgs {
+            msa_path: Some(MsaPath::Dense),
+            ..torus_test_args()
+        }))
+        .unwrap_err();
         assert!(
-            matches!(err, BenchError::Args(ref m) if m.contains("--msa-path")),
-            "expected --msa-path rejection, got {err:?}"
+            matches!(msa_path_err, BenchError::Args(ref m) if m.contains("--msa-path")),
+            "expected --msa-path rejection, got {msa_path_err:?}"
         );
+
+        let shared_spins_err = run_bench(&BenchAction::Run(RunArgs {
+            msa_shared_spins: Some(64),
+            ..torus_test_args()
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(shared_spins_err, BenchError::Args(ref m) if m.contains("--msa-shared-spins")),
+            "expected --msa-shared-spins rejection, got {shared_spins_err:?}"
+        );
+
+        for reads in [0, 257] {
+            let err = run_bench(&BenchAction::Run(RunArgs {
+                reads,
+                ..torus_test_args()
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(err, BenchError::Args(ref m) if m.contains("--reads")),
+                "expected --reads {reads} rejection, got {err:?}"
+            );
+        }
+
+        for nonces in [0, 2] {
+            let err = run_bench(&BenchAction::Run(RunArgs {
+                nonces: Some(nonces),
+                ..torus_test_args()
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(err, BenchError::Args(ref m) if m.contains("--nonces")),
+                "expected --nonces {nonces} rejection, got {err:?}"
+            );
+        }
     }
 }

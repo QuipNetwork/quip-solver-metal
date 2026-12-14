@@ -177,9 +177,9 @@ the binary passes the family gate for twisted-ice-dimer revision 1.
 
 `quip-metal-torus` runs continuous-angle Collective Switched Motion (Zick,
 Shukla, Marakov, arXiv:2605.30355) on one Apple GPU. Each spin maps to an angle
-in `[0, 360)` degrees. A sweep updates every edge in one proper edge-color class
-in parallel and applies a dual-window twist near a random axis every 3 sweeps.
-Readout picks the lowest-energy spin vector across 100 circle bisectors. Local
+in `[0, 360)` degrees. Each sweep iterates through all proper edge-color classes
+in order, updating edges within each class in parallel. Every 3 sweeps, a
+dual-window twist runs near a random axis. Readout picks the lowest-energy spin vector across 100 circle bisectors. Local
 fields couple each angle to a per-trial moving ghost angle that steps against
 the net field torque.
 
@@ -192,9 +192,15 @@ chip across every sweep in a command-buffer chunk. Larger models fall back to
 
 The solver ignores `beta_range`, `sweeps_per_beta`, and `schedule` because this
 dynamics has no inverse temperature. Set `QUIP_TORUS_WIDTH` to a 32-thread SIMD
-step that divides the threadgroup limit (`32` through `512` on the threadgroup
-path, or through `1024` on the global path) to override the automatic
-threads-per-trial width. Run `quip-metal-bench run --kernel torus` to time Torus
+step that divides the threadgroup limit to override the automatic
+threads-per-trial width. On the threadgroup path, the sampler clamps the
+effective width between `128.min(smem_cap)` and the pipeline's
+`max_total_threads_per_threadgroup` (`128` through `512` on typical Apple Silicon
+hardware, so smaller valid `QUIP_TORUS_WIDTH` overrides clamp upward to `128`).
+On the global path, valid widths from `1` through the device pipeline ceiling
+(powers of two below `32`, or 32-thread steps) run unclamped, packing trials
+into each threadgroup. Run
+`quip-metal-bench run --kernel torus --out bench-results` to time Torus
 alongside the other kernels.
 
 ## Running

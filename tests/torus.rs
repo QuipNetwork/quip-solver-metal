@@ -804,3 +804,34 @@ fn torus_cli_capabilities_check_and_solve() {
         .min();
     assert_eq!(best, Some(expected_best));
 }
+
+#[test]
+fn torus_cli_rejects_invalid_args() {
+    let bin = env!("CARGO_BIN_EXE_quip-metal-torus");
+
+    for max_nodes in ["0", "999999999999"] {
+        let out = Command::new(bin)
+            .args(["--max-nodes", max_nodes, "--capabilities"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(64),
+            "expected exit 64 for --max-nodes {max_nodes}, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let out = Command::new(bin)
+        .args(["--check", "--device", "99999"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(69),
+        "expected exit 69 for --check --device 99999, got {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
