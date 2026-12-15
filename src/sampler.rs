@@ -3594,7 +3594,34 @@ fn admit_shape(
         cores: host_gpu_cores(),
     };
     if footprint.storage == Storage::Dense {
-        admit_dense_sweep(&sweep)?;
+        if let Err(err) = admit_dense_sweep(&sweep) {
+            // Symmetric automatic fallback: when dense sweep/colour-class
+            // admission fails under `DenseMode::Auto`, retry eligible sparse
+            // tiers before rejecting the model. `DenseMode::Forced` never falls
+            // back to sparse.
+            if kernel == Kernel::Msa && dense == DenseMode::Auto && over_budget.is_none() {
+                if let Ok(sparse_fp) = crate::capacity::lane_footprint_in(
+                    kernel,
+                    shape,
+                    msa_lane,
+                    limits,
+                    &[Storage::Threadgroup, Storage::Spill],
+                ) {
+                    if crate::capacity::check_indices(kernel, sparse_fp.storage, shape, problems)
+                        .is_ok()
+                    {
+                        let sparse_sweep = SweepShape {
+                            storage: sparse_fp.storage,
+                            ..sweep
+                        };
+                        if check_one_sweep(&sparse_sweep).is_ok() {
+                            return Ok(sparse_fp);
+                        }
+                    }
+                }
+            }
+            return Err(err);
+        }
         return Ok(footprint);
     }
     if let Err(err) = check_one_sweep(&sweep) {
@@ -8406,12 +8433,9 @@ mod tests {
         );
 
         // 3. MSA model within MSA_DENSE_MAX_NODES whose sparse sweep exceeds 400 ms
-        //    but whose dense matrix exceeds max_buffer_bytes: must reject before
-        //    calling `dense_candidate`.
-        let tight_for_dense = DeviceLimits {
-            memory_bytes: 32 << 30,
-            max_buffer_bytes: 64 << 20,
-        };
+        //    but whose dense matrix exceeds max_buffer_bytes: must pass sparse
+        //    memory/buffer admission, fail sparse sweep-time admission, and reject
+        //    dense retry before calling `dense_candidate`.
         let msa_dense_over_limit = ModelShape {
             nodes: 4_800,
             edges: 4_800 * 840,
@@ -8421,6 +8445,62 @@ mod tests {
             betas: 8,
             reads: 128,
         };
+        let probe_max_buffer = |tiers: &[Storage]| match crate::capacity::lane_footprint_in(
+            Kernel::Msa,
+            &msa_dense_over_limit,
+            MsaLane::I32,
+            &DeviceLimits {
+                memory_bytes: 32 << 30,
+                max_buffer_bytes: 1,
+            },
+            tiers,
+        ) {
+            Err(crate::capacity::CapacityError::Buffer { needed, .. }) => needed,
+            other => panic!("expected Buffer error when probing {tiers:?}, got {other:?}"),
+        };
+        let sparse_buf = probe_max_buffer(&[Storage::Threadgroup, Storage::Spill]);
+        let dense_buf = probe_max_buffer(&[Storage::Dense]);
+        assert!(
+            sparse_buf < dense_buf,
+            "expected tiled sparse buffer ({sparse_buf}) < dense buffer ({dense_buf})"
+        );
+        let tight_for_dense = DeviceLimits {
+            memory_bytes: 32 << 30,
+            max_buffer_bytes: sparse_buf,
+        };
+        let sparse_fp = crate::capacity::lane_footprint_in(
+            Kernel::Msa,
+            &msa_dense_over_limit,
+            MsaLane::I32,
+            &tight_for_dense,
+            &[Storage::Threadgroup, Storage::Spill],
+        )
+        .expect("sparse tier must fit at its exact tiled buffer limit");
+        assert!(
+            crate::capacity::lane_footprint_in(
+                Kernel::Msa,
+                &msa_dense_over_limit,
+                MsaLane::I32,
+                &tight_for_dense,
+                &[Storage::Dense],
+            )
+            .is_err(),
+            "dense tier must exceed tight_for_dense.max_buffer_bytes"
+        );
+        assert!(
+            check_one_sweep(&SweepShape {
+                kernel: Kernel::Msa,
+                storage: sparse_fp.storage,
+                nodes: msa_dense_over_limit.nodes,
+                degree: 2.0 * msa_dense_over_limit.edges as f64 / msa_dense_over_limit.nodes as f64,
+                problems: 1,
+                reads: simd_rounded_reads(msa_dense_over_limit.reads),
+                in_flight: 1,
+                cores: host_gpu_cores(),
+            })
+            .is_err(),
+            "sparse sweep must exceed ONE_PART_MAX_MS to reach dense retry"
+        );
         let calls = Cell::new(0usize);
         let res = admit_shape(
             Kernel::Msa,
@@ -8438,8 +8518,8 @@ mod tests {
             None,
         );
         assert!(
-            matches!(res, Err(SampleError::TooLarge(_))),
-            "MSA model over dense buffer limit should be rejected as TooLarge, got {res:?}"
+            matches!(res, Err(SampleError::TooLarge(ref msg)) if msg.contains("ms")),
+            "MSA model should fail sparse sweep-time admission after skipping over-limit dense retry, got {res:?}"
         );
         assert_eq!(
             calls.get(),
@@ -8449,12 +8529,174 @@ mod tests {
     }
 
     #[test]
+    fn forced_dense_msa_enforces_node_bounds() {
+        let roomy = DeviceLimits {
+            memory_bytes: 64 << 30,
+            max_buffer_bytes: 64 << 30,
+        };
+        let shape_at = |nodes: usize| ModelShape {
+            nodes,
+            edges: usize::from(nodes >= 2),
+            max_degree: usize::from(nodes >= 2),
+            precision: crate::capacity::Precision::Binary,
+            dense_precision: crate::capacity::Precision::Binary,
+            betas: 8,
+            reads: 128,
+        };
+        for nodes in [0, 1, crate::capacity::MSA_DENSE_MAX_NODES + 1] {
+            let res = admit_shape(
+                Kernel::Msa,
+                &shape_at(nodes),
+                MsaLane::I32,
+                &roomy,
+                DenseMode::Forced,
+                || true,
+                None,
+                1,
+                1,
+                None,
+            );
+            assert!(
+                matches!(res, Err(SampleError::TooLarge(_))),
+                "DenseMode::Forced must reject nodes={nodes}, got {res:?}"
+            );
+        }
+        let min_admitted = admit_shape(
+            Kernel::Msa,
+            &shape_at(2),
+            MsaLane::I32,
+            &roomy,
+            DenseMode::Forced,
+            || true,
+            None,
+            1,
+            1,
+            None,
+        )
+        .expect("DenseMode::Forced must admit nodes=2");
+        assert_eq!(min_admitted.storage, Storage::Dense);
+    }
+
+    #[test]
+    fn automatic_msa_retries_sparse_when_dense_color_class_exceeds_chunk_limit() {
+        let big = DeviceLimits {
+            memory_bytes: 32 << 30,
+            max_buffer_bytes: 32 << 30,
+        };
+        let make_bipartite = |a: usize, b: usize| {
+            let n = a + b;
+            let mut edges = Vec::with_capacity(a * b);
+            for u in 0..a {
+                for v in a..n {
+                    edges.push((u, v));
+                }
+            }
+            let j = vec![1.0; edges.len()];
+            IsingGraph::new(vec![0.0; n], j, edges)
+        };
+        let params = SampleParams {
+            num_reads: 1_024,
+            num_sweeps: 32,
+            sweeps_per_beta: 4,
+            seed: 9,
+            ..SampleParams::default()
+        };
+
+        // 1. K(900, 2100) binary (N = 3,000, density = 0.4201 > 0.38 binary
+        //    crossover): initial routing picks Storage::Dense, but the largest
+        //    colour class (2,100 nodes at 1,024 reads -> 420 ms) exceeds the
+        //    400 ms chunk ceiling. DenseMode::Auto must fall back to sparse
+        //    (Threadgroup, ~190 ms < 400 ms), while DenseMode::Forced must reject.
+        let k900_2100 = make_bipartite(900, 2_100);
+        let shape_900 = ModelShape {
+            nodes: 3_000,
+            edges: 900 * 2_100,
+            max_degree: 2_100,
+            precision: crate::capacity::Precision::Binary,
+            dense_precision: crate::capacity::Precision::Binary,
+            betas: 8,
+            reads: 1_024,
+        };
+        assert_eq!(
+            crate::capacity::route_msa_storage(
+                &shape_900,
+                MsaLane::I32,
+                &big,
+                crate::capacity::runnable_storages(Kernel::Msa),
+            ),
+            Storage::Dense,
+            "K(900, 2100) must initially route to Dense to exercise dense->sparse fallback"
+        );
+        let auto_batch = validate_batch_within(
+            &[&k900_2100],
+            &params,
+            Kernel::Msa,
+            &big,
+            I8Storage::batch_path(Kernel::Msa, k900_2100.num_nodes()),
+            None,
+            DenseMode::Auto,
+            1,
+        )
+        .expect("DenseMode::Auto must retry sparse and admit K(900, 2100) at 1,024 reads");
+        assert_eq!(auto_batch.storage, Storage::Threadgroup);
+
+        let forced_err = validate_batch_within(
+            &[&k900_2100],
+            &params,
+            Kernel::Msa,
+            &big,
+            I8Storage::batch_path(Kernel::Msa, k900_2100.num_nodes()),
+            None,
+            DenseMode::Forced,
+            1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(forced_err, SampleError::TooLarge(_)),
+            "DenseMode::Forced must reject K(900, 2100) at 1,024 reads, got {forced_err:?}"
+        );
+
+        // 2. K(250, 2750) binary (N = 3,000, density = 0.1528) at 1,024 reads:
+        //    DenseMode::Auto admits via sparse Threadgroup (~69.1 ms < 400 ms),
+        //    while DenseMode::Forced rejects (largest colour class 550 ms > 400 ms).
+        let k250_2750 = make_bipartite(250, 2_750);
+        let auto_250 = validate_batch_within(
+            &[&k250_2750],
+            &params,
+            Kernel::Msa,
+            &big,
+            I8Storage::batch_path(Kernel::Msa, k250_2750.num_nodes()),
+            None,
+            DenseMode::Auto,
+            1,
+        )
+        .expect("DenseMode::Auto must admit K(250, 2750) at 1,024 reads via sparse");
+        assert_eq!(auto_250.storage, Storage::Threadgroup);
+
+        let forced_250 = validate_batch_within(
+            &[&k250_2750],
+            &params,
+            Kernel::Msa,
+            &big,
+            I8Storage::batch_path(Kernel::Msa, k250_2750.num_nodes()),
+            None,
+            DenseMode::Forced,
+            1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(forced_250, SampleError::TooLarge(_)),
+            "DenseMode::Forced must reject K(250, 2750) at 1,024 reads, got {forced_250:?}"
+        );
+    }
+
+    #[test]
     fn one_sweep_problem_cap_honors_forced_sparse_mode() {
-        // N = 4,000, degree = 600 binary (density = 0.15 > 0.14 binary crossover):
+        // N = 4,000, degree = 1,600 binary (density = 0.4001 > 0.38 binary crossover):
         // DenseMode::Auto routes to Dense and returns None (solo (1, 1));
         // DenseMode::Off (force_sparse) routes to Threadgroup and returns Some(cap >= 1).
         let n = 4_000;
-        let degree = 600;
+        let degree = 1_600;
         let half = degree / 2;
         let mut edges = Vec::with_capacity(n * half);
         for u in 0..n {
@@ -8478,7 +8720,7 @@ mod tests {
         assert_eq!(
             one_sweep_problem_cap_with_mode(&graph, &params, Kernel::Msa, 2, 40, DenseMode::Auto),
             None,
-            "Auto routes binary N=4,000 d=600 to Dense (no concurrent batch cap)"
+            "Auto routes binary N=4,000 d=1,600 to Dense (no concurrent batch cap)"
         );
         let sparse_cap =
             one_sweep_problem_cap_with_mode(&graph, &params, Kernel::Msa, 2, 40, DenseMode::Off);

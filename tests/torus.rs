@@ -835,3 +835,74 @@ fn torus_cli_rejects_invalid_args() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn bisector_multi_chunk_matches_single_launch() {
+    let mut sampler = TorusSampler::open(0).unwrap();
+    let params = SampleParams {
+        num_reads: 37,
+        num_sweeps: 200,
+        seed: 41,
+        ..SampleParams::default()
+    };
+    for (label, graph) in [
+        ("no-fields", make_2d_torus(16, 0.0, 51)),
+        ("with-fields", make_2d_torus(16, 0.25, 52)),
+    ] {
+        for storage in [TorusStorage::Shared, TorusStorage::Global] {
+            sampler.force_storage = Some(storage);
+            let (single, single_timings) = sampler
+                .sample_with_chunks_timings(&graph, &params, None, None)
+                .unwrap();
+            assert_eq!(
+                single_timings.bisect_chunk_gpu_ms.len(),
+                1,
+                "{label} {storage:?}: expected single bisector launch"
+            );
+            for chunk_trials in [1usize, 7] {
+                let (chunked, chunk_timings) = sampler
+                    .sample_with_chunks_timings(&graph, &params, None, Some(chunk_trials))
+                    .unwrap();
+                assert_eq!(
+                    chunk_timings.bisect_chunk_gpu_ms.len(),
+                    params.num_reads.div_ceil(chunk_trials),
+                    "{label} {storage:?} chunk={chunk_trials}: unexpected bisector launch count"
+                );
+                assert_eq!(single.len(), chunked.len());
+                for (i, (a, b)) in single.iter().zip(&chunked).enumerate() {
+                    assert_eq!(
+                        a.energy_milli, b.energy_milli,
+                        "{label} {storage:?} chunk={chunk_trials} read={i}: energy mismatch"
+                    );
+                    assert_eq!(
+                        a.spins, b.spins,
+                        "{label} {storage:?} chunk={chunk_trials} read={i}: spin mismatch"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn oversized_star_rejected_by_watchdog_admission() {
+    let sampler = TorusSampler::open(0).unwrap();
+    // 1,000,000-edge star at 256 reads: ~98.8B work units per sweep (> 32B cap).
+    let huge_star = make_star(1_000_001);
+    let err = sampler
+        .sample(
+            &huge_star,
+            &SampleParams {
+                num_reads: 256,
+                num_sweeps: 1,
+                seed: 1,
+                ..SampleParams::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        SampleError::Capacity,
+        "1M-edge star at 256 reads must fail watchdog admission with Capacity"
+    );
+}

@@ -1274,6 +1274,11 @@ impl ReplayConfig {
     }
 }
 
+fn count_excluded_legacy_blocks(dir: &Path) -> Option<usize> {
+    let text = fs::read_to_string(dir.join("blocks.jsonl")).ok()?;
+    Some(text.lines().filter(|line| !line.trim().is_empty()).count())
+}
+
 fn select_active_splits(
     splits: Vec<DiscoveredSplit>,
     splits_filter: Option<&[String]>,
@@ -1282,9 +1287,13 @@ fn select_active_splits(
     for split in splits {
         match split.kind {
             SplitKind::ExcludedLegacy => {
+                let count_note = match count_excluded_legacy_blocks(&split.dir) {
+                    Some(n) => format!("{n} blocks excluded"),
+                    None => "block count unavailable".to_string(),
+                };
                 let _ = writeln!(
                     io::stderr().lock(),
-                    "WARN: skipping ExcludedLegacy split {} ({})",
+                    "WARN: skipping ExcludedLegacy split {} ({}, {count_note})",
                     split.name,
                     split.dir.display()
                 );
@@ -2207,4 +2216,11 @@ fn validate_output_path_allows_replay_results_in_split_dir_across_restarts() {
         dir_err.contains("directory"),
         "expected directory rejection, got {dir_err}"
     );
+
+    let legacy_dir = tmp.path().join("legacy-python_0417-0521_n4578_e41531");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("blocks.jsonl"), "{}\n\n{}\n{}\n").unwrap();
+    assert_eq!(count_excluded_legacy_blocks(&legacy_dir), Some(3));
+    let missing_dir = tmp.path().join("legacy-missing");
+    assert_eq!(count_excluded_legacy_blocks(&missing_dir), None);
 }

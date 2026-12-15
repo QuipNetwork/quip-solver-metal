@@ -55,32 +55,35 @@ pub const MSA_DENSE_MAX_NODES: usize = 46_340;
 const MIN_DENSE_FOOTPRINT_DENSITY: f64 = 0.05;
 
 /// Graph density (`2 * edges / (N * (N - 1))`) above which dense MSA beats
-/// sparse MSA on an idle Apple M4 Max (`N = 4,000`, `reads = 128`,
-/// `nonces = 1`):
-/// - `Binary`: `0.14` (`d = 512` `0.88x`, `d = 1024` `3.76x`, log-linear
-///   `0.136`).
-/// - `Int8` / `Int8Scaled`: `0.54` (`d = 1024` `0.368x`, `d = 1900` `0.837x`,
-///   log-linear extrapolation `0.543`).
-/// - `Float32`: `0.56` (`d = 1024` `0.353x`, `d = 1900` `0.804x`, log-linear
-///   extrapolation `0.560`).
-/// - `Int32`: `0.58` (`d = 1024` `0.345x`, `d = 1900` `0.776x`, log-linear
-///   extrapolation `0.576`).
+/// sparse MSA under matched full load (`nonces = 80`, `reads = 128`) on an
+/// Apple M4 Max (40 GPU cores). Because sparse MSA runs concurrent batches
+/// (`batch_cap = 5..9`, `in_flight = 2`) while dense MSA serializes
+/// (`batch_cap = 1`, `in_flight = 1`), full-load crossovers sit substantially
+/// higher than single-model (`nonces = 1`) crossovers:
+/// - `Binary`: `0.38` (on `N = 4,000`, sparse beats dense through `d = 1,500`,
+///   density `0.3751`, `30.496` vs `32.501` ms/sw/model = `0.938x`; dense beats
+///   sparse by `d = 1,600`, density `0.4001`, `45.059` vs `32.501` ms/sw/model
+///   = `1.386x`; log-log crossover `0.3792`).
+/// - `Int8` / `Int8Scaled`: `0.80` (full-load sparse still beats dense by
+///   `7.07x` at `N = 4,000, d = 1,900`, density `0.4751`, and `2.85x` at
+///   `N = 2,000, d = 1,400`, density `0.7004`).
+/// - `Float32`: `0.82` (full-load sparse still beats dense by `8.33x` at
+///   `N = 4,000, d = 1,900` and `2.90x` at `N = 2,000, d = 1,400`).
+/// - `Int32`: `0.85` (full-load sparse still beats dense by `7.31x` at
+///   `N = 4,000, d = 1,900` and `2.91x` at `N = 2,000, d = 1,400`).
 ///
-/// Weighted `N = 4,000` sparse sweeps cannot be directly bracketed past
-/// `d = 1,930` (`density = 0.4826`, where sparse still wins at `0.759x`–`0.817x`)
-/// because the conservative 400 ms per-chunk sparse sweep estimate rejects
-/// `d >= 1,932`. Smaller L2-resident graphs (`N = 2,000`) cross over earlier
-/// (`0.41`–`0.42`), while `N = 4,000` uses the extrapolated thresholds so
-/// automatic routing does not switch to slower dense storage on measured
-/// `N = 4,000, d = 1,900` (`Int32`/`Float32`; `Int8Scaled` still switches via
-/// the footprint rule when dense bytes <= CSR bytes).
+/// Weighted `N = 4,000` sparse sweeps cap at `d = 1,930` (`density = 0.4826`)
+/// under the 400 ms per-chunk estimate, so higher-degree `N = 4,000` weighted
+/// graphs still fall through to dense via automatic sweep-time retry, and
+/// complete graphs (`density = 1.0`, `N >= MSA_DENSE_MIN_NODES`) route dense
+/// across all precisions.
 #[must_use]
 pub const fn msa_dense_speed_crossover(precision: Precision) -> f64 {
     match precision {
-        Precision::Binary => 0.14,
-        Precision::Int8 | Precision::Int8Scaled => 0.54,
-        Precision::Float32 => 0.56,
-        Precision::Int32 => 0.58,
+        Precision::Binary => 0.38,
+        Precision::Int8 | Precision::Int8Scaled => 0.80,
+        Precision::Float32 => 0.82,
+        Precision::Int32 => 0.85,
     }
 }
 
@@ -564,7 +567,8 @@ fn admits(kernel: Kernel, storage: Storage, shape: &ModelShape) -> bool {
         }
         Storage::Spill => kernel != Kernel::Msa || shape.max_degree <= msa_sparse_degree(),
         // A dense matrix has no row-length limit, so it admits any degree.
-        Storage::Dense => true,
+        // Multi-spin dense storage requires `2..=MSA_DENSE_MAX_NODES`.
+        Storage::Dense => kernel != Kernel::Msa || (2..=MSA_DENSE_MAX_NODES).contains(&shape.nodes),
     }
 }
 
@@ -1228,7 +1232,7 @@ pub(crate) fn route(
             }
             return lane_footprint_in(kernel, shape, msa_lane, limits, &sparse);
         }
-        if sparse.is_empty() && shape.nodes > MSA_DENSE_MAX_NODES {
+        if sparse.is_empty() && !(2..=MSA_DENSE_MAX_NODES).contains(&shape.nodes) {
             return Err(CapacityError::Nodes {
                 max: MSA_DENSE_MAX_NODES,
             });
@@ -1380,6 +1384,16 @@ pub(crate) fn lane_footprint_in(
             return Ok(footprint);
         };
         first_error.get_or_insert(error);
+    }
+    if first_error.is_none()
+        && kernel == Kernel::Msa
+        && !tiers.is_empty()
+        && tiers.iter().all(|&tier| tier == Storage::Dense)
+        && !(2..=MSA_DENSE_MAX_NODES).contains(&shape.nodes)
+    {
+        return Err(CapacityError::Nodes {
+            max: MSA_DENSE_MAX_NODES,
+        });
     }
     let max_degree = match shape.precision {
         Precision::Int8 => MSA_UNIT_MAX_DEG,
@@ -2899,27 +2913,27 @@ mod tests {
             );
         }
 
-        // High-density graph past speed crossover (N=5,000, deg=3,000, density=0.60 > 0.58).
+        // High-density graph past speed crossover (N=5,000, deg=4,300, density=0.8602 > 0.85).
         for prec in [
             Precision::Binary,
             Precision::Int8Scaled,
             Precision::Int32,
             Precision::Float32,
         ] {
-            let dense_shape = shape_for_prec(Connectivity::Degree(3_000), 5_000, prec);
+            let dense_shape = shape_for_prec(Connectivity::Degree(4_300), 5_000, prec);
             assert_eq!(
                 at_shape(&dense_shape),
                 Storage::Dense,
-                "N=5,000 deg=3,000 {prec:?} should route to Dense"
+                "N=5,000 deg=4,300 {prec:?} should route to Dense"
             );
         }
 
-        // Measured N=4,000 deg=1,900 (density=0.4751): below weighted speed
-        // crossovers (0.54/0.56/0.58) and dense per_instance_bytes exceeds CSR
-        // per_instance_bytes (`col_ind` is shared across the batch), so all
+        // Measured N=4,000 deg=1,900 (density=0.4751): below weighted full-load
+        // speed crossovers (0.80/0.82/0.85) and dense per_instance_bytes exceeds
+        // CSR per_instance_bytes (`col_ind` is shared across the batch), so all
         // three weighted precisions stay sparse (`Threadgroup`), matching the
-        // measured M4 Max data where sparse beats dense on all three. Binary
-        // takes Dense via the 0.14 speed crossover.
+        // measured M4 Max full-load data where sparse beats dense by 7.1x-8.3x.
+        // Binary takes Dense via the 0.38 full-load speed crossover.
         assert_eq!(
             at_shape(&shape_for_prec(
                 Connectivity::Degree(1_900),
@@ -2936,31 +2950,48 @@ mod tests {
             );
         }
 
-        // N=5,000 deg=2,500 (density=0.5001): Binary takes Dense via the 0.14
-        // speed crossover; Int8Scaled, Int32, and Float32 stay sparse
-        // (Threadgroup, since 5,000 <= MSA_MAX_NODES and density 0.5001 <
-        // 0.54/0.56/0.58 and dense > CSR per-instance bytes).
+        // Measured N=2,000 deg=1,400 (density=0.7004): below weighted full-load
+        // speed crossovers (0.80/0.82/0.85), so weighted precisions stay sparse
+        // (`Threadgroup`) where full-load sparse beats dense by 2.85x-2.91x;
+        // Binary takes Dense via the 0.38 speed crossover.
         assert_eq!(
             at_shape(&shape_for_prec(
-                Connectivity::Degree(2_500),
-                5_000,
+                Connectivity::Degree(1_400),
+                2_000,
                 Precision::Binary
             )),
             Storage::Dense
         );
         for prec in [Precision::Int8Scaled, Precision::Int32, Precision::Float32] {
             assert_eq!(
-                at_shape(&shape_for_prec(Connectivity::Degree(2_500), 5_000, prec)),
+                at_shape(&shape_for_prec(Connectivity::Degree(1_400), 2_000, prec)),
                 Storage::Threadgroup,
-                "N=5,000 deg=2,500 {prec:?} stays sparse (Threadgroup)"
+                "N=2,000 deg=1,400 {prec:?} stays sparse (Threadgroup)"
             );
         }
 
-        // Intermediate density (N=4,000, deg=600, density=0.15): above Binary
-        // speed crossover (0.14), below weighted speed crossovers (0.54-0.58).
+        // Intermediate density (N=4,000, deg=600, density=0.15): below Binary
+        // full-load speed crossover (0.38) and below dense-vs-sparse footprint
+        // parity (~0.254), so all four precisions stay sparse (`Threadgroup`),
+        // where full-load sparse binary beats dense by 10.16x.
+        for prec in [
+            Precision::Binary,
+            Precision::Int8Scaled,
+            Precision::Int32,
+            Precision::Float32,
+        ] {
+            assert_eq!(
+                at_shape(&shape_for_prec(Connectivity::Degree(600), 4_000, prec)),
+                Storage::Threadgroup,
+                "N=4,000 deg=600 {prec:?} should stay sparse (Threadgroup)"
+            );
+        }
+
+        // N=4,000 deg=1,600 (density=0.4001 > 0.38 binary full-load crossover):
+        // Binary routes to Dense while weighted precisions stay sparse.
         assert_eq!(
             at_shape(&shape_for_prec(
-                Connectivity::Degree(600),
+                Connectivity::Degree(1_600),
                 4_000,
                 Precision::Binary
             )),
@@ -2968,9 +2999,9 @@ mod tests {
         );
         for prec in [Precision::Int8Scaled, Precision::Int32, Precision::Float32] {
             assert_eq!(
-                at_shape(&shape_for_prec(Connectivity::Degree(600), 4_000, prec)),
+                at_shape(&shape_for_prec(Connectivity::Degree(1_600), 4_000, prec)),
                 Storage::Threadgroup,
-                "N=4,000 deg=600 {prec:?} should stay sparse (Threadgroup)"
+                "N=4,000 deg=1,600 {prec:?} should stay sparse (Threadgroup)"
             );
         }
 
@@ -3151,41 +3182,83 @@ mod tests {
         );
         let _ = route(Kernel::Msa, &normal, MsaLane::I32, &ROOMY, &[], || true).unwrap_err();
 
-        // Dense-only tier slices must reject `nodes < 2` and `nodes > MSA_DENSE_MAX_NODES`.
-        for nodes in [0, 1] {
-            let small = shape_at(nodes, 0, 0);
+        // Dense-only tier slices must reject `nodes < 2` and `nodes > MSA_DENSE_MAX_NODES`
+        // in both `route` and shared `lane_footprint_in` (used by `DenseMode::Forced`).
+        for nodes in [0, 1, MSA_DENSE_MAX_NODES + 1] {
+            let edges = usize::from(nodes > MSA_DENSE_MAX_NODES) * 100;
+            let max_degree = usize::from(nodes > MSA_DENSE_MAX_NODES) * 2;
+            let out_of_bounds = shape_at(nodes, edges, max_degree);
             assert_ne!(
-                route_msa_storage(&small, MsaLane::I32, &ROOMY, &[Storage::Dense]),
+                route_msa_storage(&out_of_bounds, MsaLane::I32, &ROOMY, &[Storage::Dense]),
                 Storage::Dense,
                 "nodes={nodes} must not route to Dense"
             );
-            let _ = route(
-                Kernel::Msa,
-                &small,
-                MsaLane::I32,
-                &ROOMY,
-                &[Storage::Dense],
-                || true,
-            )
-            .unwrap_err();
+            assert_eq!(
+                route(
+                    Kernel::Msa,
+                    &out_of_bounds,
+                    MsaLane::I32,
+                    &ROOMY,
+                    &[Storage::Dense],
+                    || true,
+                ),
+                Err(CapacityError::Nodes {
+                    max: MSA_DENSE_MAX_NODES,
+                }),
+                "route dense-only must reject nodes={nodes}"
+            );
+            assert_eq!(
+                lane_footprint_in(
+                    Kernel::Msa,
+                    &out_of_bounds,
+                    MsaLane::I32,
+                    &ROOMY,
+                    &[Storage::Dense],
+                ),
+                Err(CapacityError::Nodes {
+                    max: MSA_DENSE_MAX_NODES,
+                }),
+                "lane_footprint_in dense-only must reject nodes={nodes}"
+            );
         }
-        let oversized = shape_at(MSA_DENSE_MAX_NODES + 1, 100, 2);
-        assert_ne!(
-            route_msa_storage(&oversized, MsaLane::I32, &ROOMY, &[Storage::Dense]),
+        // Both inclusive boundaries (`2` and `MSA_DENSE_MAX_NODES`) admit under roomy limits.
+        let roomy_dense = DeviceLimits {
+            memory_bytes: 64 << 30,
+            max_buffer_bytes: 64 << 30,
+        };
+        let min_bound = shape_at(2, 1, 1);
+        assert_eq!(
+            lane_footprint_in(
+                Kernel::Msa,
+                &min_bound,
+                MsaLane::I32,
+                &roomy_dense,
+                &[Storage::Dense],
+            )
+            .expect("nodes=2 must admit dense MSA")
+            .storage,
             Storage::Dense
         );
+        let max_bound = ModelShape {
+            nodes: MSA_DENSE_MAX_NODES,
+            edges: MSA_DENSE_MAX_NODES,
+            max_degree: 2,
+            precision: Precision::Binary,
+            dense_precision: Precision::Binary,
+            betas: 8,
+            reads: 128,
+        };
         assert_eq!(
-            route(
+            lane_footprint_in(
                 Kernel::Msa,
-                &oversized,
+                &max_bound,
                 MsaLane::I32,
-                &ROOMY,
+                &roomy_dense,
                 &[Storage::Dense],
-                || true
-            ),
-            Err(CapacityError::Nodes {
-                max: MSA_DENSE_MAX_NODES,
-            })
+            )
+            .expect("nodes=MSA_DENSE_MAX_NODES must admit dense MSA")
+            .storage,
+            Storage::Dense
         );
 
         // `Connectivity::Degree(usize::MAX)` must not overflow in `max_model_in`.

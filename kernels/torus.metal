@@ -62,6 +62,7 @@ struct TorusBisectParams {
     uint has_fields;
     uint bisectors;
     uint trials;
+    uint trial_offset;
 };
 
 static inline uint torus_mix_lowbias32(uint x) {
@@ -342,7 +343,7 @@ kernel void torus_bisect_global(
     if (gid >= p.trials * p.bisectors) {
         return;
     }
-    const uint t = gid / p.bisectors;
+    const uint t = p.trial_offset + (gid / p.bisectors);
     const uint k = gid % p.bisectors;
     const float phi = float(k) * (180.0f / float(p.bisectors));
     const bool ref = torus_wrap360(ghost[t] - phi) < 180.0f;
@@ -361,5 +362,5 @@ kernel void torus_bisect_global(
             f += si ? h[i] : -h[i];
         }
     }
-    E[gid] = e - fabs(f);
+    E[ulong(t) * ulong(p.bisectors) + ulong(k)] = e - fabs(f);
 }

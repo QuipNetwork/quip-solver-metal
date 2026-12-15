@@ -5,8 +5,8 @@ This branch brings `quip-solver-metal` to feature parity with `quip-solver-cuda`
 Measured outcomes on Apple M4 Max:
 
 - **Workstream 1 (sparse multi-spin annealing, MSA).** Reverting lockstep ballot loops kept per-thread exit loops after lockstep slowed unit MSA by 2.70% (1-bit) and 6.94% (2-bit). New 25-plane binary sparse pipelines lift the binary degree cap to 16,777,214. Unified weighted and `Float32` sparse kernels deliver 1.28x to 2.08x speedups at degree 20 and 2.58x to 4.39x speedups at degree 60.
-- **Workstream 2 (dense MSA and routing).** Cooperative 256-thread dense MSA scales to 1,024 reads with per-rung `kt` threshold tables, `F32` weighted lanes, and `max_chunk_us` at or below 90.0 ms (89,972 µs peak) in the dedicated `K_1000` and `K_2000` watchdog test (`dense_msa_watchdog_max_chunk_under_400ms_at_large_reads`). Because `quip-metal-bench` JSONLs record total launch time and command-buffer count rather than per-buffer maxima, the 400 ms per-buffer assertion covers the dedicated GPU watchdog tests alone. Calibrated density and footprint routing replaces the fixed degree-62 cliff (`MSA_DENSE_MIN_NODES = 32`, crossovers 0.14 binary and log-log extrapolated 0.54 to 0.58 weighted) and raises the degree-60 `int8` capacity probe to 4,252,384 spill nodes.
-- **Workstream 3 (`quip-metal-torus`).** The Metal port matches Nvidia IEEE-754 arithmetic (`precise: true`), enforces an 8,128-node threadgroup cap, and runs `O(n + m)` space edge coloring. Dedicated GPU watchdog tests stay below the 400 ms macOS watchdog ceiling on Advantage2 (`long_sweep_chunks_stay_under_watchdog_ceiling`, 191.14 ms peak) and 4,577-node star graphs (133.45 ms shared, 162.27 ms global).
+- **Workstream 2 (dense MSA and routing).** Cooperative 256-thread dense MSA scales to 1,024 reads with per-rung `kt` threshold tables, `F32` weighted lanes, and `max_chunk_us` at or below 90.0 ms (89,972 µs peak) in the dedicated `K_1000` and `K_2000` watchdog test (`dense_msa_watchdog_max_chunk_under_400ms_at_large_reads`). Because `quip-metal-bench` JSONLs record total launch time and command-buffer count rather than per-buffer maxima, the 400 ms per-buffer assertion covers the dedicated GPU watchdog tests alone. Calibrated density and footprint routing replaces the fixed degree-62 cliff (`MSA_DENSE_MIN_NODES = 32`, `MSA_DENSE_MAX_NODES = 46,340`, full-load crossovers 0.38 binary and 0.80 to 0.85 weighted) and raises the degree-60 `int8` capacity probe to 4,252,384 spill nodes. Automatic routing falls back symmetrically between sparse and dense tiers when sweep admission fails.
+- **Workstream 3 (`quip-metal-torus`).** The Metal port matches Nvidia IEEE-754 arithmetic (`precise: true`) and enforces an 8,128-node threadgroup cap with `O(n + m)` space edge coloring. Admission caps single-sweep work (`MAX_SINGLE_SWEEP_WORK`) and chunks bisector scoring across command buffers. Dedicated GPU watchdog tests stay below the 400 ms macOS watchdog ceiling on Advantage2 (`long_sweep_chunks_stay_under_watchdog_ceiling`, 191.14 ms peak) and 4,577-node star graphs (133.45 ms shared, 162.27 ms global).
 - **Workstream 4 (Proton Drive qblocks).** Across all 35,171 active qblocks, `quip-metal-msa` (64 reads, 4,096 sweeps) achieves 4.15x higher throughput than `quip-metal-torus` (58.47 against 14.09 qblocks/s) and wins more often on all five random ±1 splits (which share three distinct binary topology hashes: `6eae38a9`, `e66d3dfa`, `cbec1eb4`). On the `aglais-120` twisted-ice-dimer checkpoint, `quip-metal-torus` (64 reads, 2,000 sweeps) achieves a 1.80x higher winner-beat rate on `909cfee7` (9.93% against 5.51%) and cuts median gap to winner by 10,100 milli on `2d130ce6`.
 
 ## Setup and commits
@@ -189,6 +189,41 @@ do
 done
 ./target/release/quip-metal-msa --probe-capacity --json
 
+# Task 2.2 (final fix wave): matched full-load sparse vs dense crossover check
+for deg in 512 600 1024 1500 1600 1900
+do
+  ./target/release/quip-metal-bench run \
+    --kernel msa --msa-path sparse --precision binary --nodes 4000 --degree "$deg" \
+    --reads 128 --nonces 80 --sweeps 4 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+    --out "$OUT/t2.2-fl-n4000-d${deg}-binary-sparse"
+done
+./target/release/quip-metal-bench run \
+  --kernel msa --msa-path dense --precision binary --nodes 4000 --degree 1024 \
+  --reads 128 --nonces 80 --sweeps 4 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+  --out "$OUT/t2.2-fl-n4000-d1024-binary-dense-n80"
+for prec in int8 int32 float
+do
+  for deg in 1024 1500 1900
+  do
+    ./target/release/quip-metal-bench run \
+      --kernel msa --msa-path sparse --precision "$prec" --nodes 4000 --degree "$deg" \
+      --reads 128 --nonces 80 --sweeps 4 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+      --out "$OUT/t2.2-fl-n4000-d${deg}-$prec-sparse"
+  done
+  ./target/release/quip-metal-bench run \
+    --kernel msa --msa-path dense --precision "$prec" --nodes 4000 --degree 1024 \
+    --reads 128 --nonces 8 --sweeps 4 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+    --out "$OUT/t2.2-fl-n4000-d1024-$prec-dense-n8"
+  ./target/release/quip-metal-bench run \
+    --kernel msa --msa-path sparse --precision "$prec" --nodes 2000 --degree 1400 \
+    --reads 128 --nonces 80 --sweeps 4 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+    --out "$OUT/t2.2-fl-n2000-d1400-$prec-sparse"
+  ./target/release/quip-metal-bench run \
+    --kernel msa --msa-path dense --precision "$prec" --nodes 2000 --degree 1400 \
+    --reads 128 --nonces 8 --sweeps 4 --sweeps-per-beta 4 --repeats 3 --warmup 1 \
+    --out "$OUT/t2.2-fl-n2000-d1400-$prec-dense-n8"
+done
+
 # Task 3.2: synthetic torus benchmarks
 ./target/release/quip-metal-bench run \
   --kernel torus --model "$FIXTURES/torus16x16.qmodel" --reads 64 --sweeps 2000 \
@@ -201,6 +236,7 @@ done
   --nonces 1 --repeats 5 --warmup 1 --out "$OUT/t3.2-n4577-d20"
 
 # Task 4.1 — Proton Drive qblocks full replay (MSA and Torus)
+# Verify archive checksums (MANIFEST.json and SHA256SUMS) under "$DST" before running replay.
 QUIP_QBLOCKS_ROOT="$DST" QUIP_QBLOCKS_OUT="$DST/results/msa-full.jsonl" \
   QUIP_QBLOCKS_SOLVERS=msa \
   cargo test --release --features measurements --test qblocks_replay \
@@ -335,7 +371,9 @@ Real-GPU test `dense_msa_watchdog_max_chunk_under_400ms_at_large_reads` (`tests/
 
 ### Task 2.2 — calibrated sparse-vs-dense routing
 
-Commits `e3474c4`, `84f643c`, and `b5b65f1` replaced the degree-62 dense cliff with calibrated density and footprint routing in `src/capacity.rs` and `src/sampler.rs`. Automatic routing also retries `Storage::Dense` if sparse exceeds the 400 ms per-chunk sweep limit, and `METAL_MSA_LIMITS.max_degree` is now `Some(0)` (unbounded).
+Commits `e3474c4`, `84f643c`, and `b5b65f1`, followed by the final-review fix wave, replaced the degree-62 dense cliff with calibrated density and footprint routing in `src/capacity.rs` and `src/sampler.rs`. Automatic routing falls back symmetrically in both directions when sweep-time admission fails: sparse failures retry `Storage::Dense`, and dense color-class failures retry sparse tiers (`Threadgroup` or `Spill`). Forced dense (`DenseMode::Forced`) never falls back to sparse and enforces the same `2..=46,340` node bounds in shared admission (`admits` and `lane_footprint_in`). `METAL_MSA_LIMITS.max_degree` is now `Some(0)` (unbounded).
+
+Self-loops contribute a spin-independent constant offset (`J_ii * s_i^2 = J_ii`) to every spin configuration. `encode_batch_storage_with_beta` strips self-loops before admission and kernel upload and restores their exact offset in `energy_milli` on readout, verified under both automatic routing and `force_dense` by `msa_self_loops_preserve_exact_energy_under_auto_and_forced_dense` in `tests/msa_dense.rs`.
 
 #### Calibrated routing constants
 
@@ -344,10 +382,10 @@ Commits `e3474c4`, `84f643c`, and `b5b65f1` replaced the degree-62 dense cliff w
 | `MSA_DENSE_MIN_NODES` | 32 | Smallest `K_N` where dense beats sparse on all 4 precisions (1.06x to 9.61x at `K_32`) |
 | `MSA_DENSE_MAX_NODES` | 46,340 | Largest `N` with `N * N <= i32::MAX` (matches CUDA `28a1ce7`) |
 | `MIN_DENSE_FOOTPRINT_DENSITY` | 0.05 | Density floor before footprint comparison alone switches MSA to dense |
-| `msa_dense_speed_crossover(Binary)` | 0.14 | `N = 4,000`: 0.878x at `d = 512`, 3.762x at `d = 1,024` (log-log `log(density)` vs `log(sparse/dense)` gives 0.1362) |
-| `msa_dense_speed_crossover(Int8 \| Int8Scaled)` | 0.54 | Log-log extrapolation (`log(density)` vs `log(sparse/dense)`) from `N = 4,000` `d = 1,024` (0.368x) and `d = 1,900` (0.837x) yields 0.5432 |
-| `msa_dense_speed_crossover(Float32)` | 0.56 | Log-log extrapolation (`log(density)` vs `log(sparse/dense)`) from `N = 4,000` `d = 1,024` (0.353x) and `d = 1,900` (0.804x) yields 0.5598 |
-| `msa_dense_speed_crossover(Int32)` | 0.58 | Log-log extrapolation (`log(density)` vs `log(sparse/dense)`) from `N = 4,000` `d = 1,024` (0.345x) and `d = 1,900` (0.776x) yields 0.5763 |
+| `msa_dense_speed_crossover(Binary)` | 0.38 | Matched full-load (`nonces = 80`) on `N = 4,000`: 0.938x at `d = 1,500` (0.3751), 1.386x at `d = 1,600` (0.4001), log-log crossover 0.3792 |
+| `msa_dense_speed_crossover(Int8 \| Int8Scaled)` | 0.80 | Matched full-load sparse still beats serialized dense by 7.07x at `N = 4,000, d = 1,900` (0.4751) and 2.85x at `N = 2,000, d = 1,400` (0.7004) |
+| `msa_dense_speed_crossover(Float32)` | 0.82 | Matched full-load sparse still beats serialized dense by 8.33x at `N = 4,000, d = 1,900` and 2.90x at `N = 2,000, d = 1,400` |
+| `msa_dense_speed_crossover(Int32)` | 0.85 | Matched full-load sparse still beats serialized dense by 7.31x at `N = 4,000, d = 1,900` and 2.91x at `N = 2,000, d = 1,400` |
 
 #### Small complete graphs `K_16` to `K_256`
 
@@ -410,6 +448,33 @@ Under full 80-model load at `N = 4,000` (128 reads, forced sparse, `in_flight = 
 | 256 | Float32 | 3.1680 | 25.071 | 0.3134 | 10.11x | `10 / 2 / 256` | `msa_float` |
 | 600 | Binary | Not run | 241.661 | 3.0208 | Not run | `8 / 2 / 160` (`s = 16`) | `msa_unit_wide` |
 
+#### Matched full-load sparse against dense crossover
+
+Because `one_sweep_problem_cap_with_mode` returns `None` for `Storage::Dense`, dense MSA serializes at `batch_cap = 1, in_flight = 1`, whereas sparse MSA runs concurrent batches (`batch_cap = 5..9, in_flight = 2`). Single-model (`nonces = 1`) measurements understate sparse throughput under full load. Matched measurements at 128 reads, 4 sweeps, 4 sweeps per rung, and median of 3 repeats after 1 warmup compare per-model ms/sweep (`gpu_ms / (sweeps * nonces)`). Dense weighted baselines ran at `nonces = 8` (`batch_cap = 1, in_flight = 1`), verified against `nonces = 80` on `int8` (`118.607` against `118.745` ms/sweep per model, 0.12% delta):
+
+| Graph | Degree | Density | Precision | Sparse per model (ms/sw, `n = 80`) | Sparse `cap / inf` | Dense per model (ms/sw, `cap = 1, inf = 1`) | Ratio (`sparse / dense`) |
+| --- | ---: | ---: | --- | ---: | --- | ---: | ---: |
+| `N = 4,000` | 512 | 0.1280 | Binary | 2.429 | `9 / 2` | 30.733 (`n = 8`) | 0.079x |
+| `N = 4,000` | 600 | 0.1500 | Binary | 3.200 | `8 / 2` | 32.501 (`n = 80` ref) | 0.098x |
+| `N = 4,000` | 1,024 | 0.2561 | Binary | 17.113 | `5 / 2` | 32.501 (`n = 80`) | 0.527x |
+| `N = 4,000` | 1,500 | 0.3751 | Binary | 30.496 | `5 / 2` | 32.501 (`n = 80` ref) | 0.938x |
+| `N = 4,000` | 1,600 | 0.4001 | Binary | 45.059 | `5 / 2` | 32.501 (`n = 80` ref) | 1.386x |
+| `N = 4,000` | 1,900 | 0.4751 | Binary | 46.913 | `5 / 2` | 33.164 (`n = 8`) | 1.415x |
+| `N = 4,000` | 1,024 | 0.2561 | Int8 | 7.537 | `5 / 2` | 118.607 (`n = 8`, 118.745 at `n = 80`) | 0.064x |
+| `N = 4,000` | 1,500 | 0.3751 | Int8 | 10.831 | `5 / 2` | 118.607 (`n = 8` ref) | 0.091x |
+| `N = 4,000` | 1,900 | 0.4751 | Int8 | 16.776 | `5 / 2` | 118.607 (`n = 8` ref) | 0.141x |
+| `N = 4,000` | 1,024 | 0.2561 | Int32 | 7.674 | `5 / 2` | 119.718 (`n = 8`) | 0.064x |
+| `N = 4,000` | 1,500 | 0.3751 | Int32 | 11.774 | `5 / 2` | 119.718 (`n = 8` ref) | 0.098x |
+| `N = 4,000` | 1,900 | 0.4751 | Int32 | 16.385 | `5 / 2` | 119.718 (`n = 8` ref) | 0.137x |
+| `N = 4,000` | 1,024 | 0.2561 | Float32 | 7.009 | `5 / 2` | 112.814 (`n = 8`) | 0.062x |
+| `N = 4,000` | 1,500 | 0.3751 | Float32 | 9.857 | `5 / 2` | 112.814 (`n = 8` ref) | 0.087x |
+| `N = 4,000` | 1,900 | 0.4751 | Float32 | 13.549 | `5 / 2` | 112.814 (`n = 8` ref) | 0.120x |
+| `N = 2,000` | 1,400 | 0.7004 | Int8 | 10.337 | `6 / 2` | 29.495 (`n = 8`) | 0.350x |
+| `N = 2,000` | 1,400 | 0.7004 | Int32 | 10.861 | `6 / 2` | 31.652 (`n = 8`) | 0.343x |
+| `N = 2,000` | 1,400 | 0.7004 | Float32 | 10.054 | `6 / 2` | 29.115 (`n = 8`) | 0.345x |
+
+Raising `msa_dense_speed_crossover` to 0.38 for binary and 0.80 to 0.85 for weighted precision keeps `N = 4,000, d = 600` binary (10.16x faster sparse) and all sparse-admissible `N = 4,000` and `N = 2,000, d = 1,400` weighted models on concurrent sparse storage, while routing complete graphs (`density = 1.0`) and high-density binary models (`d >= 1,600`) to dense storage.
+
 #### Capacity probe fix and full-load regression check
 
 Commit `84f643c` updated `src/probe.rs` so the MSA `int8` probe column prices `Precision::Int8` as `Precision::Int8Scaled` while preserving the `"int8"` output label. Running `quip-metal-msa --probe-capacity --json` now reports **4,252,384** nodes on `spill` at 1,024 reads (`rung_bytes = 1,280`) for degree-60 `int8`, compared with 36,880 dense nodes before this fix.
@@ -434,9 +499,9 @@ Commits `c36fb2a` through `36de0de` ported `kernels/torus.cu` from CUDA `v0.3.8-
 Key differences and parity invariants:
 
 - **Threadgroup cap.** Apple Silicon limits threadgroup memory to 32,768 bytes. Reserving 256 bytes (`SMEM_STATIC_RESERVE`) leaves 32,512 bytes for runtime-sized `float` angles, capping `torus_anneal_tg` at **8,128 nodes** (against 12,288 nodes on standard CUDA GPUs and 25,344 nodes on Hopper). Graphs with more than 8,128 nodes run on `torus_anneal_global`.
-- **IEEE-754 parity.** All three pipelines (`TorusAnnealTg`, `TorusAnnealGlobal`, `TorusBisectGlobal`) compile with `precise: true` (fast-math off), keeping `floor`, `torus_wrap180`, `torus_wrap360`, `torus_fsign`, and `fabs` aligned with CUDA. Shared and global storage return bit-identical spins across `QUIP_TORUS_WIDTH` values 1, 2, 4, 8, 16, 32, 96, and 256.
+- **IEEE-754 parity.** All three pipelines (`TorusAnnealTg`, `TorusAnnealGlobal`, `TorusBisectGlobal`) compile with `precise: true` (fast-math off), keeping `floor`, `torus_wrap180`, `torus_wrap360`, `torus_fsign`, and `fabs` aligned with CUDA. Shared and global storage return bit-identical spins across programmatic `force_width` values 1, 2, 4, 8, 16, 32, 96, and 256 (while `QUIP_TORUS_WIDTH` validates 32-thread multiples that divide the path cap).
 - **Linear-space edge coloring.** `edge_colouring` uses degree-proportional `UsedColours` and `first_free` in `O(n + m)` space with zero heap allocations for degree-1 leaves (tested on a 50,000-node star).
-- **Watchdog chunking.** `WORK_PER_LAUNCH = 16_000_000_000` and `COLOUR_BARRIER_WORK = 384` bound per-command-buffer GPU time well below the 400 ms macOS watchdog ceiling.
+- **Watchdog chunking and admission caps.** `WORK_PER_LAUNCH = 16_000_000_000` and `COLOUR_BARRIER_WORK = 384` bound per-command-buffer GPU time well below the 400 ms macOS watchdog ceiling. Admission rejects any single anneal sweep or single-trial bisector readout whose estimated work exceeds `MAX_SINGLE_SWEEP_WORK = 32_000_000_000` (`SampleError::Capacity`), and `torus_bisect_global` chunks trials with `trial_offset` so each bisector command buffer stays within `WORK_PER_LAUNCH`.
 
 Initial 1,000-sweep Advantage2 (4,577 nodes, 41,515 edges) calibration probes (3 warmed runs each) established `WORK_PER_LAUNCH`:
 
@@ -471,7 +536,7 @@ On `16x16 2D torus`, GPU clocks ramped from cold during the first three repeats 
 
 ### Dataset inventory and provenance
 
-Commits `595e1a3`, `41b8078`, and `def2d3b` added the resumable replay driver `tests/qblocks_replay.rs` with zero new Cargo dependencies (pure-Rust RFC 7693 BLAKE2b and SS58 decoding verified against golden vectors and all 15,180 Rust-testnet blocks). Every archive file matched its published Secure Hash Algorithm 256 (SHA-256) manifest before replay (`qblocks-v1/MANIFEST.json` 10/10, `export/MANIFEST.json` 10/10, `qblocks-aglais-120-checkpoint-20261201/SHA256SUMS` 11/11).
+Commits `595e1a3`, `41b8078`, and `def2d3b` added the resumable replay driver `tests/qblocks_replay.rs` with zero new Cargo dependencies (pure-Rust RFC 7693 BLAKE2b and SS58 decoding verified against golden vectors and all 15,180 Rust-testnet blocks). `tests/qblocks_replay.rs` does not check archive manifests at runtime, so operators must verify every staged archive against its published Secure Hash Algorithm 256 (SHA-256) manifest before replay (`qblocks-v1/MANIFEST.json` 10/10, `export/MANIFEST.json` 10/10, `qblocks-aglais-120-checkpoint-20261201/SHA256SUMS` 11/11). At runtime, `select_active_splits` counts and logs the excluded `legacy-python` block count (2,044 blocks) when skipping that split.
 
 | Split | Archive | Active qblocks | Nodes | Edges | Instance family | Status |
 | --- | --- | ---: | ---: | ---: | --- | --- |

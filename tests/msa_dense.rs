@@ -2139,6 +2139,17 @@ fn dense_i32_kt_table_matches_exact_neglog() {
                     plan.kt_last <= u32::try_from(plan.field_max).unwrap(),
                     "{label}: expected kt_last <= field_max (plan={plan:?})"
                 );
+                match label {
+                    "i8-sentinel" => {
+                        assert_eq!(plan.g_lim, 7, "{label}: expected g_lim == 7");
+                        assert_eq!(plan.kt_last, 8, "{label}: expected kt_last == 8");
+                    }
+                    "i32-sentinel" => {
+                        assert_eq!(plan.g_lim, 981, "{label}: expected g_lim == 981");
+                        assert_eq!(plan.kt_last, 982, "{label}: expected kt_last == 982");
+                    }
+                    _ => {}
+                }
             }
         } else {
             assert_eq!(
@@ -2410,6 +2421,75 @@ fn msa_routes_sparse_hub_and_dense_complete_and_duplicate_fallback() {
         ),
         "forced dense on repeated-coupler K_64 must return TooLarge, got {forced_err:?}"
     );
+}
+
+/// Self-loops add a spin-independent constant offset (`J_ii * s_i^2 = J_ii`)
+/// to every configuration. Both automatic routing and `force_dense` strip
+/// self-loops before kernel upload and fold their constant offset back into
+/// `energy_milli` on readout.
+#[test]
+fn msa_self_loops_preserve_exact_energy_under_auto_and_forced_dense() {
+    let dev = MetalDevice::open(0).unwrap();
+    let n = 32usize;
+    let mut base_edges = Vec::new();
+    let mut base_j = Vec::new();
+    for u in 0..n {
+        for v in (u + 1)..n {
+            base_edges.push((u, v));
+            base_j.push(if (u + v) % 2 == 0 { 1.0 } else { -1.0 });
+        }
+    }
+    let h: Vec<f64> = (0..n)
+        .map(|i| if i % 3 == 0 { 0.5 } else { -0.25 })
+        .collect();
+    let clean = IsingGraph::new(h.clone(), base_j.clone(), base_edges.clone());
+
+    let mut loop_edges = base_edges;
+    let mut loop_j = base_j;
+    loop_edges.push((0, 0));
+    loop_j.push(2.5);
+    loop_edges.push((7, 7));
+    loop_j.push(-1.25);
+    let with_loops = IsingGraph::new(h, loop_j, loop_edges);
+
+    let p = SampleParams {
+        num_reads: 64,
+        num_sweeps: 16,
+        sweeps_per_beta: 4,
+        seed: 29,
+        ..SampleParams::default()
+    };
+
+    for (label, tuning) in [
+        ("auto", Tuning::default()),
+        ("forced-dense", dense(Tuning::default())),
+    ] {
+        let out_clean = run(&dev, &clean, &p, tuning);
+        let out_loops = run(&dev, &with_loops, &p, tuning);
+        assert_eq!(out_loops.storage, Storage::Dense, "{label}: expected Dense");
+        assert_eq!(out_clean.reads.len(), out_loops.reads.len());
+        for (idx, (r_clean, r_loop)) in out_clean.reads.iter().zip(&out_loops.reads).enumerate() {
+            assert_eq!(
+                r_loop.energy_milli,
+                quip_solver_core::quip_protocol::scoring::energy_milli(
+                    &r_loop.spins,
+                    &with_loops.h,
+                    &with_loops.j,
+                    &with_loops.edges,
+                ),
+                "{label} read {idx}: energy_milli must match exact host scoring with self-loops"
+            );
+            assert_eq!(
+                r_loop.spins, r_clean.spins,
+                "{label} read {idx}: self-loop stripping must preserve spin trajectories"
+            );
+            assert_eq!(
+                r_loop.energy_milli - r_clean.energy_milli,
+                1_250,
+                "{label} read {idx}: self-loop constant offset must equal (+2.5 - 1.25) * 1000"
+            );
+        }
+    }
 }
 
 /// Historical 256-read count used by the dense rate measurement and

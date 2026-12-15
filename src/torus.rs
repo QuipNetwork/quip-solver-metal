@@ -46,6 +46,12 @@ pub const BISECTORS: u32 = 100;
 /// - `Global`, 64 reads: 39.29–42.87 ms/1k sweeps (~232 ms per chunk)
 /// - `Global`, 256 reads: 131.43–135.19 ms/1k sweeps (~183 ms per chunk)
 pub const WORK_PER_LAUNCH: usize = 16_000_000_000;
+/// Maximum estimated work units permitted in a single anneal sweep or in one
+/// trial of bisector scoring. `WORK_PER_LAUNCH` targets ~130–230 ms on Apple
+/// M4 Max (strictly below the 400 ms macOS GPU watchdog ceiling); capping one
+/// sweep or one bisector trial at `2 * WORK_PER_LAUNCH` rejects oversized
+/// single-launch workloads before allocating GPU buffers.
+pub const MAX_SINGLE_SWEEP_WORK: usize = WORK_PER_LAUNCH * 2;
 /// Equivalent edge/node work units charged per edge-colour class barrier
 /// (`threadgroup_barrier` inside the colour loop) when sizing launch chunks.
 ///
@@ -283,15 +289,66 @@ pub fn chunk_sweeps(reads: usize, n: usize, m: usize) -> usize {
     chunk_sweeps_for_colours(reads, n, m, 0)
 }
 
+/// Estimated work units of one anneal sweep across `padded_trials` trials on a
+/// graph with `n` nodes, `m` edges, and `colours` sequential colour-class
+/// barriers.
+#[must_use]
+pub const fn sweep_work(padded_trials: usize, n: usize, m: usize, colours: usize) -> usize {
+    let work = n
+        .saturating_add(m)
+        .saturating_add(colours.saturating_mul(COLOUR_BARRIER_WORK));
+    let trials = if padded_trials == 0 { 1 } else { padded_trials };
+    trials.saturating_mul(work)
+}
+
+/// Estimated work units of bisector readout for one trial (`BISECTORS` circle
+/// bisectors scanning `n` nodes and `m` edges).
+#[must_use]
+pub const fn bisect_trial_work(n: usize, m: usize) -> usize {
+    (BISECTORS as usize).saturating_mul(n.saturating_add(m))
+}
+
+/// Trials per bisector command-buffer launch so each bisector dispatch stays
+/// within [`WORK_PER_LAUNCH`].
+#[must_use]
+pub const fn bisect_chunk_trials(reads: usize, n: usize, m: usize) -> usize {
+    if reads == 0 {
+        return 0;
+    }
+    let per_trial = bisect_trial_work(n, m);
+    let per_trial = if per_trial == 0 { 1 } else { per_trial };
+    let chunk = WORK_PER_LAUNCH / per_trial;
+    let chunk = if chunk == 0 { 1 } else { chunk };
+    if chunk > reads {
+        reads
+    } else {
+        chunk
+    }
+}
+
+/// Reject single-sweep or single-trial bisector workloads whose estimated work
+/// exceeds [`MAX_SINGLE_SWEEP_WORK`].
+pub(crate) const fn check_watchdog_budget(
+    padded_trials: usize,
+    n: usize,
+    m: usize,
+    colours: usize,
+) -> Result<(), SampleError> {
+    if sweep_work(padded_trials, n, m, colours) > MAX_SINGLE_SWEEP_WORK {
+        return Err(SampleError::Capacity);
+    }
+    if bisect_trial_work(n, m) > MAX_SINGLE_SWEEP_WORK {
+        return Err(SampleError::Capacity);
+    }
+    Ok(())
+}
+
 /// Sweeps per command-buffer launch accounting for `colours` sequential
 /// colour-class barriers per sweep.
 #[doc(hidden)]
 #[must_use]
 pub fn chunk_sweeps_for_colours(reads: usize, n: usize, m: usize, colours: usize) -> usize {
-    let work = n
-        .saturating_add(m)
-        .saturating_add(colours.saturating_mul(COLOUR_BARRIER_WORK));
-    let per_sweep = reads.max(1).saturating_mul(work).max(1);
+    let per_sweep = sweep_work(reads, n, m, colours).max(1);
     (WORK_PER_LAUNCH / per_sweep).clamp(1, 10_000)
 }
 
@@ -440,8 +497,10 @@ pub enum TorusStorage {
 pub struct TorusChunkTimings {
     /// GPU milliseconds of each annealing chunk command buffer, in order.
     pub anneal_gpu_ms: Vec<f64>,
-    /// GPU milliseconds of the final bisector-scoring command buffer.
+    /// Total GPU milliseconds across all bisector-scoring command buffers.
     pub bisect_gpu_ms: f64,
+    /// GPU milliseconds of each bisector-scoring command buffer, in order.
+    pub bisect_chunk_gpu_ms: Vec<f64>,
 }
 
 /// Scalar parameters passed at `buffer(7)` to `torus_anneal_tg` and
@@ -473,6 +532,7 @@ struct TorusBisectParams {
     has_fields: u32,
     bisectors: u32,
     trials: u32,
+    trial_offset: u32,
 }
 
 /// Metal Torus sampler bound to one Apple GPU ordinal.
@@ -640,6 +700,23 @@ impl TorusSampler {
         params: &SampleParams,
         chunk_override: Option<usize>,
     ) -> Result<(Vec<SamplerResult>, TorusChunkTimings), SampleError> {
+        self.sample_with_chunks_timings(graph, params, chunk_override, None)
+    }
+
+    /// Like [`Self::sample_with_chunk_timings`], allowing tests to also
+    /// override the per-launch bisector trial chunk size.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Self::sample_with_chunk`].
+    #[doc(hidden)]
+    pub fn sample_with_chunks_timings(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+        chunk_override: Option<usize>,
+        bisect_chunk_override: Option<usize>,
+    ) -> Result<(Vec<SamplerResult>, TorusChunkTimings), SampleError> {
         let n = graph.num_nodes();
         let m = graph.edges.len();
         let reads = params.num_reads;
@@ -685,11 +762,23 @@ impl TorusSampler {
         }
 
         // Preliminary admission before allocating colouring workspaces so
-        // oversized graphs are rejected in O(1) space.
+        // oversized graphs are rejected before colouring.
         if reads > 0 && n > 0 {
             let min_colours = usize::from(m > 0);
             let _ = torus_footprint(n, m, reads, reads, min_colours, &self.limits)
                 .ok_or(SampleError::Capacity)?;
+            check_watchdog_budget(reads, n, m, min_colours)?;
+            if m > 0 {
+                // Any proper edge colouring requires at least `max_deg` colour classes.
+                let mut deg = vec![0usize; n];
+                let mut max_deg = 0usize;
+                for &(u, v) in graph.edges.iter() {
+                    deg[u] += 1;
+                    deg[v] += 1;
+                    max_deg = max_deg.max(deg[u]).max(deg[v]);
+                }
+                check_watchdog_budget(reads, n, m, max_deg)?;
+            }
         }
 
         if reads == 0 {
@@ -818,8 +907,12 @@ impl TorusSampler {
         let n_u32 = to_u32(n)?;
         let colours_u32 = to_u32(colours)?;
         let sweeps_u32 = to_u32(sweeps)?;
-        let trials_u32 = to_u32(reads)?;
+        let _ = to_u32(reads)?;
         let _ = to_u32(pairs)?;
+
+        // Enforce the single-sweep and single-trial bisector watchdog ceilings
+        // before allocating any Metal buffer.
+        check_watchdog_budget(padded_trials, n, m, colours)?;
 
         // Check every individual buffer size and total footprint via the
         // shared admission helper before allocating any Metal buffer.
@@ -935,40 +1028,54 @@ impl TorusSampler {
 
         let bisect_threads =
             (bisect_pipeline.max_total_threads_per_threadgroup() as usize).clamp(1, 256);
-        let bisect_groups = pairs.div_ceil(bisect_threads);
-        let bisect_params = TorusBisectParams {
-            n: n_u32,
-            colours: colours_u32,
-            has_fields,
-            bisectors: BISECTORS,
-            trials: trials_u32,
-        };
-        let cmd = self.queue.new_command_buffer();
-        let enc = cmd.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(bisect_pipeline);
-        enc.set_buffer(0, Some(&d_x), 0);
-        enc.set_buffer(1, Some(&d_src), 0);
-        enc.set_buffer(2, Some(&d_dst), 0);
-        enc.set_buffer(3, Some(&d_weight), 0);
-        enc.set_buffer(4, Some(&d_cstart), 0);
-        enc.set_buffer(5, Some(&d_h), 0);
-        enc.set_buffer(6, Some(&d_e), 0);
-        enc.set_buffer(7, Some(&d_ghost), 0);
-        set_value(enc, 8, &bisect_params);
-        enc.dispatch_thread_groups(
-            MTLSize::new(bisect_groups as u64, 1, 1),
-            MTLSize::new(bisect_threads as u64, 1, 1),
-        );
-        enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
-        let status = cmd.status();
-        if status != MTLCommandBufferStatus::Completed {
-            return Err(SampleError::DeviceFault(format!(
-                "torus bisect command buffer ended with status {status:?}"
-            )));
+        let bisect_chunk = bisect_chunk_override
+            .unwrap_or_else(|| bisect_chunk_trials(reads, n, m))
+            .clamp(1, reads);
+        let mut trial_offset = 0usize;
+        while trial_offset < reads {
+            let chunk_trials = (reads - trial_offset).min(bisect_chunk);
+            let chunk_pairs = chunk_trials
+                .checked_mul(BISECTORS as usize)
+                .ok_or(SampleError::Capacity)?;
+            let bisect_groups = chunk_pairs.div_ceil(bisect_threads);
+            let bisect_params = TorusBisectParams {
+                n: n_u32,
+                colours: colours_u32,
+                has_fields,
+                bisectors: BISECTORS,
+                trials: to_u32(chunk_trials)?,
+                trial_offset: to_u32(trial_offset)?,
+            };
+            let cmd = self.queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(bisect_pipeline);
+            enc.set_buffer(0, Some(&d_x), 0);
+            enc.set_buffer(1, Some(&d_src), 0);
+            enc.set_buffer(2, Some(&d_dst), 0);
+            enc.set_buffer(3, Some(&d_weight), 0);
+            enc.set_buffer(4, Some(&d_cstart), 0);
+            enc.set_buffer(5, Some(&d_h), 0);
+            enc.set_buffer(6, Some(&d_e), 0);
+            enc.set_buffer(7, Some(&d_ghost), 0);
+            set_value(enc, 8, &bisect_params);
+            enc.dispatch_thread_groups(
+                MTLSize::new(bisect_groups as u64, 1, 1),
+                MTLSize::new(bisect_threads as u64, 1, 1),
+            );
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+            let status = cmd.status();
+            if status != MTLCommandBufferStatus::Completed {
+                return Err(SampleError::DeviceFault(format!(
+                    "torus bisect command buffer ended with status {status:?}"
+                )));
+            }
+            let gpu_ms = crate::sampler::gpu_time_us(cmd) as f64 / 1000.0;
+            timings.bisect_gpu_ms += gpu_ms;
+            timings.bisect_chunk_gpu_ms.push(gpu_ms);
+            trial_offset += chunk_trials;
         }
-        timings.bisect_gpu_ms = crate::sampler::gpu_time_us(cmd) as f64 / 1000.0;
 
         let xs = read_slice_f32(&d_x, reads * n);
         let es = read_slice_f32(&d_e, pairs);
@@ -1157,6 +1264,37 @@ mod tests {
             star_with_barriers < star_without_barriers,
             "high colour count must reduce chunk sweeps ({star_with_barriers} vs {star_without_barriers})"
         );
+    }
+
+    #[test]
+    fn watchdog_budget_rejects_oversized_star_dense_and_bisector_shapes() {
+        // 1,000,000-edge star at 256 reads (~98.8B work units vs 32B cap).
+        assert_eq!(
+            check_watchdog_budget(256, 1_000_001, 1_000_000, 1_000_000),
+            Err(SampleError::Capacity)
+        );
+        // Oversized dense graph (K_16000 at 256 reads: ~34.3B work units > 32B cap).
+        assert_eq!(
+            check_watchdog_budget(256, 16_000, 16_000 * 15_999 / 2, 15_999),
+            Err(SampleError::Capacity)
+        );
+        // Single-trial bisector exceeding MAX_SINGLE_SWEEP_WORK.
+        assert_eq!(
+            check_watchdog_budget(1, 1_000_000, 320_000_000, 1),
+            Err(SampleError::Capacity)
+        );
+        // Calibrated Advantage2 (4,577 nodes, 41,515 edges, 26 colours) and
+        // 4,577-node star (64 reads) remain well within the watchdog budget.
+        assert_eq!(check_watchdog_budget(256, 4_577, 41_515, 26), Ok(()));
+        assert_eq!(check_watchdog_budget(64, 4_577, 4_576, 4_576), Ok(()));
+        // Bisector chunking keeps normal graphs in one launch and subdivides large graphs.
+        assert_eq!(bisect_chunk_trials(256, 4_577, 41_515), 256);
+        let chunk = bisect_chunk_trials(256, 10_000, 10_000_000);
+        assert!(
+            (1..256).contains(&chunk),
+            "expected chunked bisector, got {chunk}"
+        );
+        assert!(chunk.saturating_mul(bisect_trial_work(10_000, 10_000_000)) <= WORK_PER_LAUNCH);
     }
 
     #[test]
