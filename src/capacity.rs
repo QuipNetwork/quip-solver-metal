@@ -50,10 +50,6 @@ pub const MSA_DENSE_MIN_NODES: usize = 32;
 /// Largest node count whose dense `N * N` matrix index fits `i32::MAX`.
 pub const MSA_DENSE_MAX_NODES: usize = 46_340;
 
-/// Minimum graph density before MSA switches to dense storage on a memory
-/// footprint comparison alone.
-const MIN_DENSE_FOOTPRINT_DENSITY: f64 = 0.05;
-
 /// Graph density (`2 * edges / (N * (N - 1))`) above which dense MSA beats
 /// sparse MSA under matched full load (`nonces = 80`, `reads = 128`) on an
 /// Apple M4 Max (40 GPU cores). Because sparse MSA runs concurrent batches
@@ -1126,15 +1122,12 @@ fn fallback_sparse_tier(shape: &ModelShape, sparse_tiers: &[Storage]) -> Storage
 ///    `density >= msa_dense_speed_crossover(shape.dense_precision)` and dense
 ///    fits memory, buffer, and index limits (falling back to sparse when dense
 ///    does not fit).
-/// 4. Otherwise, when `density >= MIN_DENSE_FOOTPRINT_DENSITY`, compares dense
-///    against the cheapest admitted sparse tier and picks [`Storage::Dense`]
-///    when `dense.per_instance_bytes <= sparse.per_instance_bytes` (or when
-///    dense fits and sparse does not).
-/// 5. Otherwise keeps sparse (`Threadgroup` then `Spill`). If `tiers` contains
-///    no valid tier for `shape` (for example, `tiers` is empty or dense-only
-///    outside `2..=MSA_DENSE_MAX_NODES`), returns [`Storage::Threadgroup`] as
-///    a default sentinel; fallible callers use `route` to reject invalid
-///    tier sets.
+/// 4. Otherwise keeps sparse (`Threadgroup` then `Spill`), falling back to
+///    [`Storage::Dense`] only when dense fits and no sparse tier fits. If
+///    `tiers` contains no valid tier for `shape` (for example, `tiers` is empty
+///    or dense-only outside `2..=MSA_DENSE_MAX_NODES`), returns
+///    [`Storage::Threadgroup`] as a default sentinel; fallible callers use
+///    `route` to reject invalid tier sets.
 #[must_use]
 pub fn route_msa_storage(
     shape: &ModelShape,
@@ -1185,14 +1178,8 @@ pub fn route_msa_storage(
         }
         return sparse_choice();
     }
-    if density >= MIN_DENSE_FOOTPRINT_DENSITY {
-        match (&dense_fp, &sparse_fp) {
-            (Ok(dense), Ok(sparse)) if dense.per_instance_bytes <= sparse.per_instance_bytes => {
-                return Storage::Dense;
-            }
-            (Ok(_), Err(_)) => return Storage::Dense,
-            _ => {}
-        }
+    if dense_fp.is_ok() && sparse_fp.is_err() {
+        return Storage::Dense;
     }
     sparse_choice()
 }
@@ -3005,15 +2992,73 @@ mod tests {
             );
         }
 
-        // Footprint-only band (0.05 <= density < speed_crossover): mixed
-        // (Int32 CSR, Int8Scaled dense) at N=2,000 deg=600 (density=0.30) has
-        // dense per_instance_bytes <= sparse per_instance_bytes, so it takes Dense.
+        // Measured N=4,000 binary below the 0.38 full-load speed crossover
+        // (deg=1,024 density=0.2561 and deg=1,500 density=0.3751) must stay
+        // sparse (`Threadgroup`) even though dense per-instance bytes are
+        // smaller, because full-load sparse beats serialized dense by 1.90x at
+        // deg=1,024. Small rings (N=16, N=32) also stay sparse so stream
+        // batching stays enabled.
+        for deg in [1_024, 1_500] {
+            assert_eq!(
+                at_shape(&shape_for_prec(
+                    Connectivity::Degree(deg),
+                    4_000,
+                    Precision::Binary
+                )),
+                Storage::Threadgroup,
+                "N=4,000 deg={deg} Binary must stay sparse below 0.38 crossover"
+            );
+        }
+        for n in [16, 32] {
+            assert_eq!(
+                at_shape(&shape_for_prec(
+                    Connectivity::Degree(2),
+                    n,
+                    Precision::Binary
+                )),
+                Storage::Threadgroup,
+                "N={n} ring must stay sparse for multi-job stream batching"
+            );
+        }
+
+        // Below the speed crossover, when sparse CSR exceeds memory limits but
+        // dense fits, routing still falls back to Dense.
         let mixed_i8 = ModelShape {
             precision: Precision::Int32,
             dense_precision: Precision::Int8Scaled,
             ..shape_for_prec(Connectivity::Degree(600), 2_000, Precision::Int32)
         };
-        assert_eq!(at_shape(&mixed_i8), Storage::Dense);
+        let in_flight = instances(Kernel::Msa, mixed_i8.reads);
+        let batches = batches_in_flight(Kernel::Msa);
+        let dense_bytes = lane_footprint_in(
+            Kernel::Msa,
+            &mixed_i8,
+            MsaLane::I32,
+            &ROOMY,
+            &[Storage::Dense],
+        )
+        .unwrap()
+        .total(in_flight, batches);
+        let sparse_bytes = lane_footprint_in(
+            Kernel::Msa,
+            &mixed_i8,
+            MsaLane::I32,
+            &ROOMY,
+            &[Storage::Threadgroup],
+        )
+        .unwrap()
+        .total(in_flight, batches);
+        assert!(dense_bytes < sparse_bytes);
+        // `usable_bytes` reserves 20% headroom, so place the usable budget
+        // strictly between `dense_bytes` and `sparse_bytes`.
+        let tight_sparse = DeviceLimits {
+            memory_bytes: (dense_bytes + (sparse_bytes - dense_bytes) / 2) * 5 / 4,
+            max_buffer_bytes: ROOMY.max_buffer_bytes,
+        };
+        assert_eq!(
+            route_msa_storage(&mixed_i8, MsaLane::I32, &tight_sparse, tiers),
+            Storage::Dense
+        );
 
         // Complete graph at N = MSA_DENSE_MIN_NODES routes to Dense for all precisions;
         // N = 20 weighted stays Threadgroup; N = 50,000 (> MSA_DENSE_MAX_NODES) routes to Spill.

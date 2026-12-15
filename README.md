@@ -397,8 +397,8 @@ spilling past 6,016 nodes. Weighted integer (`Int8Scaled`, `Int32`) and
 (`MSA_WEIGHTED_TILE = 4`) and have no CSR degree cap. Automatic routing
 selects dense-matrix storage for graphs of 32 to 46,340 nodes when density
 meets the calibrated full-load crossover (0.38 binary, 0.80 `Int8`/`Int8Scaled`,
-0.82 `Float32`, 0.85 `Int32`), when dense storage uses fewer per-instance
-bytes at density at least 0.05, or when sparse exceeds the 400 ms per-chunk
+0.82 `Float32`, 0.85 `Int32`), when sparse CSR does not fit memory or buffer
+limits while dense does, or when sparse exceeds the 400 ms per-chunk
 sweep limit. If dense sweep admission fails under automatic routing, MSA
 retries eligible sparse tiers before refusing the model as over capacity.
 

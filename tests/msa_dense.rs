@@ -2283,6 +2283,10 @@ fn dense_i32_kt_table_matches_exact_neglog() {
 /// weighted models at 320, 768, and 1,024 reads, including a `K_2000` case
 /// whose sweep splits into colour-class parts.
 #[test]
+#[cfg_attr(
+    not(feature = "long-tests"),
+    ignore = "over 30 s in a debug build: run with --features long-tests"
+)]
 fn dense_msa_watchdog_max_chunk_under_400ms_at_large_reads() {
     let dev = MetalDevice::open(0).unwrap();
     let cases = [

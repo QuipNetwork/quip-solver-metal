@@ -217,7 +217,9 @@ fn every_read_is_valid_and_scored_exactly() {
     // and the wide ring, taken before that change on `PINNED_GPU`. The MSA
     // unit value was taken again when each unit MSA replica got its own draw.
     // The MSA wide value was taken again when sparse weighted flat moves
-    // accepted 61,440 of 65,536 draws and every node was visited. The SA
+    // accepted 61,440 of 65,536 draws and every node was visited, and again
+    // when sparse weighted draws switched to nonlinear `msa_mix32` to eliminate
+    // cross-word/cross-rung collisions. The SA
     // values were taken again when each SA read got its own xoshiro128++
     // stream.
     // Another GPU may round the float acceptance tests differently, so it
@@ -235,7 +237,7 @@ fn every_read_is_valid_and_scored_exactly() {
         (
             Kernel::Msa,
             16_515_902_271_904_283_283,
-            15_359_705_872_343_673_799,
+            7_581_449_335_854_931_913,
         ),
         (
             Kernel::Gibbs,

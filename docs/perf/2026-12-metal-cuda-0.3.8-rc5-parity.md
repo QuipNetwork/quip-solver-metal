@@ -381,8 +381,7 @@ Self-loops contribute a spin-independent constant offset (`J_ii * s_i^2 = J_ii`)
 | --- | ---: | --- |
 | `MSA_DENSE_MIN_NODES` | 32 | Smallest `K_N` where dense beats sparse on all 4 precisions (1.06x to 9.61x at `K_32`) |
 | `MSA_DENSE_MAX_NODES` | 46,340 | Largest `N` with `N * N <= i32::MAX` (matches CUDA `28a1ce7`) |
-| `MIN_DENSE_FOOTPRINT_DENSITY` | 0.05 | Density floor before footprint comparison alone switches MSA to dense |
-| `msa_dense_speed_crossover(Binary)` | 0.38 | Matched full-load (`nonces = 80`) on `N = 4,000`: 0.938x at `d = 1,500` (0.3751), 1.386x at `d = 1,600` (0.4001), log-log crossover 0.3792 |
+| `msa_dense_speed_crossover(Binary)` | 0.38 | Matched full-load (`nonces = 80`) on `N = 4,000`: 0.938x at `d = 1,500` (0.3751), 1.386x at `d = 1,600` (0.4001), log-log crossover 0.3791 |
 | `msa_dense_speed_crossover(Int8 \| Int8Scaled)` | 0.80 | Matched full-load sparse still beats serialized dense by 7.07x at `N = 4,000, d = 1,900` (0.4751) and 2.85x at `N = 2,000, d = 1,400` (0.7004) |
 | `msa_dense_speed_crossover(Float32)` | 0.82 | Matched full-load sparse still beats serialized dense by 8.33x at `N = 4,000, d = 1,900` and 2.90x at `N = 2,000, d = 1,400` |
 | `msa_dense_speed_crossover(Int32)` | 0.85 | Matched full-load sparse still beats serialized dense by 7.31x at `N = 4,000, d = 1,900` and 2.91x at `N = 2,000, d = 1,400` |

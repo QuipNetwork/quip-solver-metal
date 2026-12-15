@@ -8602,50 +8602,57 @@ mod tests {
             ..SampleParams::default()
         };
 
-        // 1. K(900, 2100) binary (N = 3,000, density = 0.4201 > 0.38 binary
-        //    crossover): initial routing picks Storage::Dense, but the largest
-        //    colour class (2,100 nodes at 1,024 reads -> 420 ms) exceeds the
-        //    400 ms chunk ceiling. DenseMode::Auto must fall back to sparse
-        //    (Threadgroup, ~190 ms < 400 ms), while DenseMode::Forced must reject.
-        let k900_2100 = make_bipartite(900, 2_100);
-        let shape_900 = ModelShape {
-            nodes: 3_000,
-            edges: 900 * 2_100,
-            max_degree: 2_100,
+        // 1. K(1050, 3000) binary (N = 4,050, density = 0.3842 > 0.38 binary
+        //    crossover) at 288 reads (2 cooperative dense passes): initial
+        //    routing picks Storage::Dense, but the largest colour class
+        //    (3,000 nodes -> 405 ms) exceeds the 400 ms chunk ceiling.
+        //    At 288 reads, sparse Threadgroup fits within 400 ms on every
+        //    Apple Silicon GPU (>= 8 cores, including the 10-core fallback),
+        //    so DenseMode::Auto falls back to sparse while DenseMode::Forced
+        //    rejects.
+        let params_288 = SampleParams {
+            num_reads: 288,
+            ..params.clone()
+        };
+        let k1050_3000 = make_bipartite(1_050, 3_000);
+        let shape_1050 = ModelShape {
+            nodes: 4_050,
+            edges: 1_050 * 3_000,
+            max_degree: 3_000,
             precision: crate::capacity::Precision::Binary,
             dense_precision: crate::capacity::Precision::Binary,
             betas: 8,
-            reads: 1_024,
+            reads: 288,
         };
         assert_eq!(
             crate::capacity::route_msa_storage(
-                &shape_900,
+                &shape_1050,
                 MsaLane::I32,
                 &big,
                 crate::capacity::runnable_storages(Kernel::Msa),
             ),
             Storage::Dense,
-            "K(900, 2100) must initially route to Dense to exercise dense->sparse fallback"
+            "K(1050, 3000) must initially route to Dense to exercise dense->sparse fallback"
         );
         let auto_batch = validate_batch_within(
-            &[&k900_2100],
-            &params,
+            &[&k1050_3000],
+            &params_288,
             Kernel::Msa,
             &big,
-            I8Storage::batch_path(Kernel::Msa, k900_2100.num_nodes()),
+            I8Storage::batch_path(Kernel::Msa, k1050_3000.num_nodes()),
             None,
             DenseMode::Auto,
             1,
         )
-        .expect("DenseMode::Auto must retry sparse and admit K(900, 2100) at 1,024 reads");
+        .expect("DenseMode::Auto must retry sparse and admit K(1050, 3000) at 288 reads");
         assert_eq!(auto_batch.storage, Storage::Threadgroup);
 
         let forced_err = validate_batch_within(
-            &[&k900_2100],
-            &params,
+            &[&k1050_3000],
+            &params_288,
             Kernel::Msa,
             &big,
-            I8Storage::batch_path(Kernel::Msa, k900_2100.num_nodes()),
+            I8Storage::batch_path(Kernel::Msa, k1050_3000.num_nodes()),
             None,
             DenseMode::Forced,
             1,
@@ -8653,7 +8660,7 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(forced_err, SampleError::TooLarge(_)),
-            "DenseMode::Forced must reject K(900, 2100) at 1,024 reads, got {forced_err:?}"
+            "DenseMode::Forced must reject K(1050, 3000) at 288 reads, got {forced_err:?}"
         );
 
         // 2. K(250, 2750) binary (N = 3,000, density = 0.1528) at 1,024 reads:
