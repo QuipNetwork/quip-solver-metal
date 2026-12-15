@@ -273,14 +273,14 @@ async fn every_kernel_passes_session_conformance() {
 
 #[test]
 fn capabilities_and_version_and_check() {
-    // Per binary: algorithm and advertised model limits.
-    for (bin, algo, supports_leases) in [
-        ("quip-metal-sa", "sa", true),
-        ("quip-metal-msa", "msa", true),
-        ("quip-metal-msa-descent", "msa", false),
-        ("quip-metal-gibbs", "gibbs", true),
+    // Per binary: algorithm, lease support, and advertised degree limit.
+    for (bin, algo, supports_leases, degree) in [
+        ("quip-metal-sa", "sa", true, MSA_SPARSE_MAX_DEG),
+        ("quip-metal-msa", "msa", true, 0),
+        ("quip-metal-msa-descent", "msa", false, 0),
+        ("quip-metal-gibbs", "gibbs", true, MSA_SPARSE_MAX_DEG),
     ] {
-        let (degree, field, resolution) = (MSA_SPARSE_MAX_DEG, 268_435_000, 1);
+        let (field, resolution) = (268_435_000, 1);
         let path = bin_path(bin);
 
         let out = Command::new(path).arg("--capabilities").output().unwrap();

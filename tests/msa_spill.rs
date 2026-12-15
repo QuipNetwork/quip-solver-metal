@@ -16,8 +16,9 @@ use std::io::{self, Write};
 
 use quip_solver_core::quip_protocol::scoring::energy_milli;
 use quip_solver_core::SampleParams;
+use quip_solver_metal::capacity::Storage;
 use quip_solver_metal::metal_device::MetalDevice;
-use quip_solver_metal::sampler::{sample_ising_tuned, Kernel, TunedRun, Tuning};
+use quip_solver_metal::sampler::{sample_ising_tuned, Kernel, ReplicaSplit, TunedRun, Tuning};
 use quip_solver_metal::{IsingGraph, SamplerResult};
 
 /// Coefficient paths of the weighted lane.
@@ -342,4 +343,250 @@ fn the_largest_admitted_spill_sweep_stays_under_400_ms() {
         format!("{err:?}").contains("past the 400 ms limit of one chunk"),
         "{err:?}"
     );
+}
+
+/// Lockstep Bernoulli and Metropolis walks must keep each thread's own RNG
+/// stream when a colour class is not a multiple of the SIMD width. A 73-node
+/// unit circulant is not a multiple of 32. One command buffer and a
+/// sweep-windowed run of the same seed return the same spins.
+#[test]
+fn unit_msa_lockstep_chunk_parity_on_unequal_class() {
+    let dev = MetalDevice::open(0).unwrap();
+    let graph = circulant(73, 20, Path::Unit);
+    let p = params(64, 64, 4, 17);
+    let unchunked = run(
+        &dev,
+        &graph,
+        &p,
+        Tuning {
+            planning_rate: Some(ONE_CHUNK),
+            ..Tuning::default()
+        },
+    );
+    let chunked = run(
+        &dev,
+        &graph,
+        &p,
+        Tuning {
+            planning_rate: Some(1.0),
+            ..Tuning::default()
+        },
+    );
+    assert_eq!(unchunked.plan.len(), 1, "{:?}", unchunked.plan);
+    assert!(
+        chunked.plan.len() > 1,
+        "expected several chunks, got {:?}",
+        chunked.plan
+    );
+    assert_eq!(spins(&chunked.reads), spins(&unchunked.reads));
+}
+
+/// A degree-70 unit circulant past the 62-neighbour budget spills past a
+/// 32-word threadgroup prefix without changing a spin. Placement does not
+/// move the RNG stream.
+#[test]
+fn wide_unit_spill_matches_threadgroup() {
+    let dev = MetalDevice::open(0).unwrap();
+    let graph = circulant(120, 70, Path::Unit);
+    let p = params(64, 32, 4, 11);
+    let plain = run(
+        &dev,
+        &graph,
+        &p,
+        Tuning {
+            force_sparse: true,
+            shared_spins_cap: None,
+            ..Tuning::default()
+        },
+    );
+    let spilled = run(
+        &dev,
+        &graph,
+        &p,
+        Tuning {
+            force_sparse: true,
+            shared_spins_cap: Some(32),
+            ..Tuning::default()
+        },
+    );
+    assert_eq!(plain.storage, Storage::Threadgroup);
+    assert_eq!(plain.pipeline, "msa_unit_wide");
+    assert_eq!(spilled.storage, Storage::Spill);
+    assert_eq!(spilled.pipeline, "msa_unit_wide_spill");
+    assert_eq!(spins(&spilled.reads), spins(&plain.reads));
+}
+
+/// `K_1050` needs 1,050 colour classes. That is past the old 4,096-byte
+/// `set_bytes` layout (1,020 classes). Couplings of 1 and 2 keep the weighted
+/// `int8` lane, and `force_sparse` keeps the rows on CSR.
+#[test]
+fn weighted_sparse_admits_over_1020_colour_classes() {
+    let dev = MetalDevice::open(0).unwrap();
+    let n = 1_050;
+    let mut edges = Vec::with_capacity(n * (n - 1) / 2);
+    let mut j = Vec::with_capacity(n * (n - 1) / 2);
+    for u in 0..n {
+        for v in (u + 1)..n {
+            edges.push((u, v));
+            j.push(if (u + v).is_multiple_of(2) { 1.0 } else { 2.0 });
+        }
+    }
+    let graph = IsingGraph::new(vec![0.0; n], j, edges);
+    let p = params(32, 4, 1, 3);
+    let out = sample_ising_tuned(
+        &dev,
+        &graph,
+        &p,
+        Kernel::Msa,
+        Tuning {
+            force_sparse: true,
+            ..Tuning::default()
+        },
+    )
+    .expect("1,050 colour classes");
+    assert_eq!(out.storage, Storage::Threadgroup);
+    let classes = out
+        .weighted_layout
+        .as_ref()
+        .expect("weighted layout")
+        .splits
+        .len();
+    assert!(
+        classes > 1_020,
+        "{classes} colour classes still fit the old 4 KB layout"
+    );
+    for read in &out.reads {
+        assert_eq!(
+            read.energy_milli,
+            energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges)
+        );
+    }
+}
+
+/// Float32 sparse MSA must return identical ordered reads across threadgroup
+/// storage, forced spill, and sweep-windowed dispatches on the same seed,
+/// including graphs past degree 62 with nonzero couplings across every 4-entry
+/// tile and across `Lanes`, `Bytes(1)`, and `Bytes(4)` colour-class splits.
+#[test]
+fn float_spill_and_sweep_windows_match_threadgroup() {
+    let dev = MetalDevice::open(0).unwrap();
+    let p = params(64, 16, 4, 13);
+
+    let with_extra_uncoupled = |base: &IsingGraph, extra: usize| {
+        let mut h = base.h.to_vec();
+        let start = h.len();
+        h.extend((0..extra).map(|k| coefficient(Path::Float, start + k, true)));
+        IsingGraph::new(h, base.j.to_vec(), base.edges.to_vec())
+    };
+
+    let deg70 = circulant(120, 70, Path::Float);
+    // Every node in `deg70` has 70 nonzero couplings (18 tiles of 4), well past
+    // degree 62 and past the first tile.
+    assert!(
+        deg70.j.iter().all(|&w| w != 0.0),
+        "expected all nonzero couplings in degree-70 Float32 circulant"
+    );
+    let cases = [
+        ("deg70 lanes", deg70.clone(), ReplicaSplit::Lanes),
+        (
+            "deg70 one byte",
+            with_extra_uncoupled(&deg70, 60),
+            ReplicaSplit::Bytes(1),
+        ),
+        (
+            "deg70 four bytes",
+            with_extra_uncoupled(&deg70, 600),
+            ReplicaSplit::Bytes(4),
+        ),
+    ];
+
+    for (label, graph, expected_split) in &cases {
+        let threadgroup = run(
+            &dev,
+            graph,
+            &p,
+            Tuning {
+                force_sparse: true,
+                shared_spins_cap: None,
+                planning_rate: Some(ONE_CHUNK),
+                ..Tuning::default()
+            },
+        );
+        assert_eq!(threadgroup.storage, Storage::Threadgroup, "{label}");
+        assert_eq!(threadgroup.pipeline, "msa_float", "{label}");
+        assert_eq!(threadgroup.plan.len(), 1, "{label}");
+        let layout = threadgroup
+            .weighted_layout
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: missing weighted_layout"));
+        assert!(
+            layout.splits.contains(expected_split),
+            "{label}: splits {:?} missing {expected_split:?}",
+            layout.splits
+        );
+        for read in &threadgroup.reads {
+            assert_eq!(
+                read.energy_milli,
+                energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges),
+                "{label}"
+            );
+        }
+
+        let spilled = run(
+            &dev,
+            graph,
+            &p,
+            Tuning {
+                force_sparse: true,
+                shared_spins_cap: Some(32),
+                planning_rate: Some(ONE_CHUNK),
+                ..Tuning::default()
+            },
+        );
+        assert_eq!(spilled.storage, Storage::Spill, "{label}");
+        assert_eq!(spilled.pipeline, "msa_float_spill", "{label}");
+        assert_eq!(spilled.plan.len(), 1, "{label}");
+        assert_eq!(
+            spilled.reads, threadgroup.reads,
+            "{label}: forced spill reads diverged from threadgroup"
+        );
+
+        let windowed_tg = run(
+            &dev,
+            graph,
+            &p,
+            Tuning {
+                force_sparse: true,
+                shared_spins_cap: None,
+                planning_rate: Some(1.0),
+                ..Tuning::default()
+            },
+        );
+        assert_eq!(windowed_tg.storage, Storage::Threadgroup, "{label}");
+        assert_eq!(windowed_tg.pipeline, "msa_float", "{label}");
+        assert_eq!(windowed_tg.plan.len(), p.num_sweeps, "{label}");
+        assert_eq!(
+            windowed_tg.reads, threadgroup.reads,
+            "{label}: sweep-windowed threadgroup reads diverged from single-chunk"
+        );
+
+        let windowed_spill = run(
+            &dev,
+            graph,
+            &p,
+            Tuning {
+                force_sparse: true,
+                shared_spins_cap: Some(32),
+                planning_rate: Some(1.0),
+                ..Tuning::default()
+            },
+        );
+        assert_eq!(windowed_spill.storage, Storage::Spill, "{label}");
+        assert_eq!(windowed_spill.pipeline, "msa_float_spill", "{label}");
+        assert_eq!(windowed_spill.plan.len(), p.num_sweeps, "{label}");
+        assert_eq!(
+            windowed_spill.reads, threadgroup.reads,
+            "{label}: sweep-windowed spill reads diverged from threadgroup"
+        );
+    }
 }

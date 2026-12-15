@@ -4,9 +4,10 @@ Metal Ising miners for the [quip.network](https://gitlab.com/quip.network) v0.3
 mining protocol: simulated annealing (`quip-metal-sa`), multi-spin coded SA
 (`quip-metal-msa`), multi-spin coded SA with host descent
 (`quip-metal-msa-descent`), heat-bath Gibbs (`quip-metal-gibbs`), the Otsuka
-cluster anneal (`quip-metal-otsuka`), and the family solvers
-`quip-metal-flow-loops` and `quip-metal-dipolar`, shipped as separate
-binaries. `quip-metal-bench` times the kernels.
+cluster anneal (`quip-metal-otsuka`), continuous-angle Collective Switched
+Motion (`quip-metal-torus`), and the family solvers `quip-metal-flow-loops` and
+`quip-metal-dipolar`, shipped as separate binaries. `quip-metal-bench` times
+the kernels.
 
 **macOS arm64 only (Apple Silicon).** Metal and IOKit exist on no other
 platform, so this crate does not build anywhere else and offers no stub or CPU
@@ -30,6 +31,7 @@ other kernels, and of graphs with other coefficients.
 | `quip-metal-msa-descent` | `quip-metal-msa` with the ANE off, then the `msa-nat-loop/1` host descent on each job's reads. It rejects coordinator leases |
 | `quip-metal-flow-loops` | constrained loop search for adapted P and F-static revision 1 family jobs |
 | `quip-metal-dipolar` | D-static string and loop search for explicit family instances |
+| `quip-metal-torus` | continuous-angle Collective Switched Motion (arXiv:2605.30355) with threadgroup-memory acceleration up to 8,128 nodes |
 | `quip-metal-bench` | timing tool, not a miner: `quip-metal-bench run` writes CUDA-schema bench records |
 
 The SA, Gibbs, MSA, MSA descent, and Otsuka binaries take a stall watchdog:
@@ -56,7 +58,8 @@ record for each measured repeat. Each record has the GPU time of the load
 - `--nonces 1` measures the latency of one model. One model ranks kernel
   variants differently from a full device. Compare two runs at the same
   `--nonces`.
-- `--msa-path` forces a multi-spin path: `auto`, `weighted-i32`,
+- `--kernel` selects the kernel: `sa`, `msa`, `gibbs`, or `torus`.
+- `--msa-path` forces a multi-spin path: `auto`, `sparse`, `weighted-i32`,
   `weighted-f32`, `f32`, or `dense`.
 - `--model FILE.qmodel` benches a real model in place of the synthetic
   circulant graph (`--nodes`, `--degree`, `--precision`).
@@ -170,6 +173,41 @@ the `FamilyBinding` of explicit jobs.
 refusals, and the job order. `tests/family_compatibility.rs` checks that
 the binary passes the family gate for twisted-ice-dimer revision 1.
 
+## Torus solver (`quip-metal-torus`)
+
+`quip-metal-torus` runs continuous-angle Collective Switched Motion (Zick,
+Shukla, Marakov, arXiv:2605.30355) on one Apple GPU. Each spin maps to an angle
+in `[0, 360)` degrees. Each sweep iterates through all proper edge-color classes
+in order, updating edges within each class in parallel. Every 3 sweeps, a
+dual-window twist runs near a random axis. Readout picks the lowest-energy spin vector across 100 circle bisectors. Local
+fields couple each angle to a per-trial moving ghost angle that steps against
+the net field torque.
+
+When one trial angle row (`4 * N` bytes) fits inside Apple Silicon threadgroup
+memory (`32,512` bytes, up to 8,128 nodes), `torus_anneal_tg` keeps angles on
+chip across every sweep in a command-buffer chunk. Larger models fall back to
+`torus_anneal_global`. The binary advertises `backend: "metal"`,
+`algorithm: "external"`, `maxDegree: 0`, and `exact-coefficients`, and honors
+`--max-nodes` to lower the memory-derived node limit.
+
+The solver ignores `beta_range`, `sweeps_per_beta`, and `schedule` because this
+dynamics has no inverse temperature. Set `QUIP_TORUS_WIDTH` to a positive
+integer divisible by `32` that also divides the path cap to override the
+automatic threads-per-trial width. The path cap is `min(512, aligned_cap)` on
+the threadgroup path or `aligned_cap` on the global path. Here `aligned_cap` is
+the pipeline's `max_total_threads_per_threadgroup` rounded down to a `32`-thread
+boundary. Out-of-range, non-numeric, or non-dividing values fall back to
+automatic sizing.
+
+On the threadgroup path (`n <= 8,128`), the sampler clamps the effective width
+upward to `128.min(smem_cap)` and caps it at `min(512, aligned_cap)`. Valid
+overrides of `32` or `64` become `128`, giving effective widths `128..=512` on
+typical Apple Silicon hardware. On the global path (`n > 8,128`), valid
+`QUIP_TORUS_WIDTH` values up to `aligned_cap` run unclamped, packing trials
+into each threadgroup. Run
+`quip-metal-bench run --kernel torus --out bench-results` to time Torus
+alongside the other kernels.
+
 ## Running
 
 **Connect to a coordinator** (production):
@@ -209,8 +247,9 @@ admission applies the same capacity model and the same one-sweep rule, so
   `2 * maxEdges / maxNodes`.
 - Both corners hold at every read count from 32 to 256, at 64 betas, and on
   every coefficient layout that the kernel runs.
-- The SA, Gibbs and MSA binaries advertise `maxDegree` 62, the sparse degree
-  limit of the weighted multi-spin kernel (`sampler::MSA_SPARSE_MAX_DEG`).
+- The SA and Gibbs binaries advertise `maxDegree` 62 (`sampler::MSA_SPARSE_MAX_DEG`).
+  The MSA binaries (`quip-metal-msa` and `quip-metal-msa-descent`) and
+  `quip-metal-torus` advertise `maxDegree` 0 (unlimited degree).
 - `quip-metal-otsuka` advertises `maxDegree` 128. Its plain jobs run on SA.
   The SA one-sweep limit refuses some models with the SA `maxEdges` and a
   mean degree between 62 and 128. For that reason, the Otsuka `maxEdges` is
@@ -227,41 +266,44 @@ memory, the limits are:
 |---|---:|---:|---:|---:|
 | `quip-metal-sa` | 41,647 | 998,991 | 48.0 | 62 |
 | `quip-metal-gibbs` | 5,684,919 | 1,398,628 | 0.49 | 62 |
-| `quip-metal-msa` | 13,724,198 | 11,992,753 | 1.75 | 62 |
+| `quip-metal-msa` | 11,322,463 | 11,992,753 | 2.12 | 0 |
 | `quip-metal-otsuka` | 60,743 | 952,896 | 31.4 | 128 |
+| `quip-metal-torus` | 24,455,283 | 1,717,983,735 | 140.5 | 0 |
 
-The session admits every model inside `maxNodes`, `maxEdges` and
-`maxDegree`. For the SA, Gibbs, and MSA
-binaries, the harness refuses a model with a node past degree 62, which
-removes two kinds of refusal from inside the box:
+For SA and Gibbs, the session admits every model inside `maxNodes`, `maxEdges`,
+and `maxDegree` 62. Refusing nodes past degree 62 removes two kinds of refusal
+from inside the box:
 
-- A model past degree 62 runs only on dense-matrix storage. The one-sweep
-  limit holds a dense model to 1,414 nodes on SA, 1,673 on Gibbs and 4,898
-  on MSA, so the session refused a larger model past that degree.
+- On SA and Gibbs, a dense-matrix sweep hits the 400 ms per-chunk limit at
+  1,414 nodes on SA and 1,673 nodes on Gibbs.
 - The SA CSR one-sweep estimate refuses high mean degrees well below the
   dense size: it refuses 7,025 nodes at a mean degree of 284.
 
-The memory model can still refuse a job at a corner while the multi-spin
-slot pools hold memory. That refusal is a non-fatal `Capacity` reject with
-one refund.
+For MSA, sparse CSR supports arbitrary degree, and automatic routing selects
+between sparse CSR and dense-matrix storage by calibrated density, memory
+footprint, and the 400 ms per-chunk limit (`MSA_DENSE_MIN_NODES = 32`,
+`MSA_DENSE_MAX_NODES = 46,340`). The memory model can still refuse a job at a
+corner while the multi-spin slot pools hold memory. That refusal is a
+non-fatal `Capacity` reject with one refund.
 
-The complete models that set `maxEdges` pass degree 62. They run only
-through the library API (`sample_ising`), not through a session.
+The complete models that set `maxEdges` on SA and Gibbs pass degree 62. On SA
+and Gibbs they run through the library API (`sample_ising`), not through a
+session.
 
-This table gives the largest admitted node count at a fixed regular degree.
-The capacity model computed it in 1 percent steps for an Apple M4 Max with a
-40-core GPU and 128 GB:
+Current Apple M4 Max (40-core GPU, 128 GB unified memory) capacity probe
+figures for `quip-metal-msa` at 1,024 reads
+(`quip-metal-msa --probe-capacity --json`, 54.98 GB usable planning memory):
 
-| Binary | Degree 4 | Degree 20 | Degree 62 | Degree 200 |
-|---|---:|---:|---:|---:|
-| `quip-metal-sa` | 101,532 | 88,572 | 32,906 | 9,322 |
-| `quip-metal-gibbs` | 5,684,919 | 978,887 | 358,494 | 91,959 |
-| `quip-metal-msa` | 13,724,198 | 6,932,120 | 1,433,223 | 4,898 (dense) |
+| Connectivity | Binary | `int8` | `int32` | `float32` | Tier |
+|---|---:|---:|---:|---:|---|
+| Regular degree 20 | 4,920,704 | 4,922,529 | 4,016,280 | 4,016,320 | `spill` |
+| Regular degree 60 | 4,250,806 | 4,252,384 | 2,715,073 | 2,715,102 | `spill` |
+| Complete (`K_N`) | 46,340 | 36,880 | 18,487 | 18,487 | `dense` |
 
-The degree-200 column passes `maxDegree`, so it applies to the library API
-only. The Gibbs and MSA node limits extrapolate from the degree-4 points of
-the sweep-time tables. No measurement exists at 5,684,919 or 13,724,198
-nodes.
+The SA and Gibbs advertised node limits come from the same capacity model on
+this host (41,647 nodes on SA and 5,684,919 nodes on Gibbs). The large sparse
+node figures extrapolate from the degree-4 points of the sweep-time tables. No
+measurement exists at 5,684,919 or 11,322,463 nodes.
 
 The sweep-time tables come from that one GPU
 (`docs/perf/2026-11-metal-capacity.md`). On another chip, the limits scale
@@ -324,16 +366,15 @@ or `off` (case-insensitive) to force the greedy coloring. One threadgroup
 anneals one 32-replica word of one problem in
 threadgroup memory. A 128-read job dispatches four threadgroups per problem.
 
-A multi-spin job on CSR storage gets the read count that it asks for, up to
-1,024 reads (`sampler::MSA_JOB_MAX_READS`). The limit is 16 logical 64-lane
-words, as in the CUDA miner (`MSA_SESSION_MAX_WORDS`). At 1,024 reads, a job
-runs 32 threadgroups of 32-bit words per problem. A multi-spin job on
-dense-matrix storage, and every SA and Gibbs job, gets at most 256 reads. The
-capacity model refuses a job that asks for more reads than its storage
-serves, or whose buffers do not fit the memory at its read count. That
-refusal is a `Capacity` reject that returns no reads. The adapt envelope of
-the multi-spin identity stays at 64 reads, and the advertised limits hold at
-every read count from 32 to 256.
+A multi-spin job on any storage tier (CSR threadgroup, CSR spill, or
+dense-matrix) serves up to 1,024 reads (`sampler::MSA_JOB_MAX_READS`),
+matching the 16 logical 64-lane words of the CUDA miner
+(`MSA_SESSION_MAX_WORDS`). At 1,024 reads, a CSR job runs 32 threadgroups of
+32-bit words per problem, and a dense-matrix job uses cooperative 256-thread
+dispatch across 1 to 4 passes per problem. SA and Gibbs jobs support at most
+256 reads. Jobs past their tier's read cap or memory budget receive a
+`Capacity` reject with no reads. The multi-spin adapt envelope stays at 64
+reads, and the advertised limits hold from 32 to 256 reads.
 
 The CUDA kernel packs 64 replicas per `u64` in 99 KB of shared memory. Apple
 GPUs cap threadgroup memory at 32 KB per threadgroup, which one 64-bit word
@@ -348,11 +389,18 @@ milli values run on the weighted MSA kernel, and the host scores every read.
 The weighted kernel holds coefficients in units of their greatest common
 divisor and a local field of at most 268,435,000 of those units. When every
 coupling fits in `int8` units, spilled and dense-row models store their
-couplings as `int8`. The CSR degree must be at most 62. On the bit-sliced
-unit kernel, a model past 6,016 nodes spills its spin words to device memory,
-and the kernel walks a row past 20 neighbors in chunks of 20. A model
-past degree 62 goes to dense-matrix storage. The miner rejects a model that
-fits no storage as over capacity so the coordinator routes it elsewhere.
+couplings as `int8`. Binary CSR models with degree up to 62 run on the fast
+bit-sliced unit kernel (`msa`), and binary models with degree from 63 up to
+16,777,214 run on the 25-plane `MsaUnitWide` kernel (`msa_unit_wide`), both
+spilling past 6,016 nodes. Weighted integer (`Int8Scaled`, `Int32`) and
+`Float32` CSR models share `WeightedLayout` with 4-entry row tiles
+(`MSA_WEIGHTED_TILE = 4`) and have no CSR degree cap. Automatic routing
+selects dense-matrix storage for graphs of 32 to 46,340 nodes when density
+meets the calibrated full-load crossover (0.38 binary, 0.80 `Int8`/`Int8Scaled`,
+0.82 `Float32`, 0.85 `Int32`), when sparse CSR does not fit memory or buffer
+limits while dense does, or when sparse exceeds the 400 ms per-chunk
+sweep limit. If dense sweep admission fails under automatic routing, MSA
+retries eligible sparse tiers before refusing the model as over capacity.
 
 On sparse CSR storage, the weighted kernel selects its acceptance arithmetic
 from the largest local field. It uses float acceptance when twice the largest field, in coefficient
@@ -371,9 +419,11 @@ a flip of negative cost.
   `beta_fixed` and `cut` stored for each rung. It accepts a flat move when
   `k < 61,440`. The ladder has no rung cap.
 
-The weighted dense-matrix kernel uses the integer test for a positive cost.
-It accepts a flat move without a draw and leaves one node out on every sweep
-but the last.
+The weighted dense-matrix kernel matches sparse lane selection. It runs float
+acceptance (`msa_matrix_i8_f32`, `msa_matrix_int_f32`) when twice the largest
+local field fits in `float`, and integer acceptance with a per-rung `kt`
+threshold table (`msa_matrix_i8`, `msa_matrix_int`) otherwise. Dense sweeps
+leave one node out on every sweep except the last.
 
 The direct Float32 path stores real coefficients and stays separate.
 

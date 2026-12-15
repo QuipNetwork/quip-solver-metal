@@ -70,6 +70,18 @@ fn msa_spill_only(source: &str) -> String {
     format!("{MSA_SPILL_DEFINE}{source}")
 }
 
+/// Prepended to the binary multi-spin build that accepts a row past
+/// [`crate::sampler::MSA_SPARSE_MAX_DEG`] with the 25-plane wide test.
+const MSA_UNIT_WIDE_DEFINE: &str = "#define QUIP_MSA_UNIT_WIDE 1\n";
+
+fn msa_unit_wide(source: &str) -> String {
+    format!("{MSA_UNIT_WIDE_DEFINE}{MSA_DENSE_DEFINE}{source}")
+}
+
+fn msa_unit_wide_spill(source: &str) -> String {
+    format!("{MSA_SPILL_DEFINE}{MSA_UNIT_WIDE_DEFINE}{MSA_DENSE_DEFINE}{source}")
+}
+
 fn float_spill(source: &str) -> String {
     format!("{MSA_SPILL_DEFINE}{FLOAT_DEFINE}{source}")
 }
@@ -139,6 +151,9 @@ const DIPOLAR_SRC: &str = include_str!("../kernels/dipolar.metal");
 
 /// The Otsuka cluster anneal kernel.
 const CLUSTER_SRC: &str = include_str!("../kernels/cluster.metal");
+
+/// The Torus continuous-angle solver kernels.
+const TORUS_SRC: &str = include_str!("../kernels/torus.metal");
 
 /// Every compute pipeline a [`MetalDevice`] builds, one per kernel build.
 /// [`MetalDevice::pipeline`] compiles each on first use.
@@ -233,14 +248,23 @@ pub(crate) enum PipelineId {
     /// `Msa` for a unit model that is both past one chunk and past
     /// threadgroup memory.
     MsaUnitDenseSpill,
+    /// `Msa` for a binary model whose degree passes
+    /// `sampler::MSA_SPARSE_MAX_DEG` (the `QUIP_MSA_UNIT_WIDE` build).
+    /// Couplings stay `int8_t` signs. Each lane draws its own acceptance.
+    MsaUnitWide,
+    /// `MsaUnitWide` with spin words past `shared_spins` in device memory.
+    MsaUnitWideSpill,
     /// Dense-matrix multi-spin (`kernels/msa_dense.metal`) for a unit model:
-    /// a bit matrix and a per-lane geometric threshold capped at the node's
-    /// bond count.
+    /// a bit matrix and per-lane acceptance.
     MsaMatrixBitsUnit,
     /// Dense-matrix multi-spin with an `int8_t` matrix in scale units.
     MsaMatrixI8,
+    /// `MsaMatrixI8` with float acceptance (`QUIP_MSA_LANE_F32`).
+    MsaMatrixI8F32,
     /// Dense-matrix multi-spin with an `int` matrix in scale units.
     MsaMatrixInt,
+    /// `MsaMatrixInt` with float acceptance (`QUIP_MSA_LANE_F32`).
+    MsaMatrixIntF32,
     /// Dense-matrix multi-spin with a `float` matrix and the float lane's
     /// acceptance.
     MsaMatrixFloat,
@@ -281,6 +305,12 @@ pub(crate) enum PipelineId {
     /// The Otsuka cluster anneal with spins and parents in threadgroup
     /// memory, fast math off.
     ClusterTg,
+    /// Torus annealing with angles in threadgroup memory, fast math off.
+    TorusAnnealTg,
+    /// Torus annealing with angles in global device memory, fast math off.
+    TorusAnnealGlobal,
+    /// Torus circle-bisector readout scoring, fast math off.
+    TorusBisectGlobal,
 }
 
 /// The source, entry point, and fast-math setting of one pipeline.
@@ -294,7 +324,7 @@ struct Build {
 
 impl PipelineId {
     /// Every pipeline, in discriminant order.
-    pub(crate) const ALL: [Self; 58] = [
+    pub(crate) const ALL: [Self; 65] = [
         Self::Sa,
         Self::SaWide,
         Self::SaFloat,
@@ -333,9 +363,13 @@ impl PipelineId {
         Self::MsaUnitDense,
         Self::MsaUnitSpill,
         Self::MsaUnitDenseSpill,
+        Self::MsaUnitWide,
+        Self::MsaUnitWideSpill,
         Self::MsaMatrixBitsUnit,
         Self::MsaMatrixI8,
+        Self::MsaMatrixI8F32,
         Self::MsaMatrixInt,
+        Self::MsaMatrixIntF32,
         Self::MsaMatrixFloat,
         Self::SaMatrixI8,
         Self::SaMatrixWideI8,
@@ -353,6 +387,9 @@ impl PipelineId {
         Self::Dipolar,
         Self::Cluster,
         Self::ClusterTg,
+        Self::TorusAnnealTg,
+        Self::TorusAnnealGlobal,
+        Self::TorusBisectGlobal,
     ];
 
     /// Number of pipelines.
@@ -399,9 +436,13 @@ impl PipelineId {
             Self::MsaUnitDense => "msa_unit_dense",
             Self::MsaUnitSpill => "msa_unit_spill",
             Self::MsaUnitDenseSpill => "msa_unit_dense_spill",
+            Self::MsaUnitWide => "msa_unit_wide",
+            Self::MsaUnitWideSpill => "msa_unit_wide_spill",
             Self::MsaMatrixBitsUnit => "msa_matrix_bits_unit",
             Self::MsaMatrixI8 => "msa_matrix_i8",
+            Self::MsaMatrixI8F32 => "msa_matrix_i8_f32",
             Self::MsaMatrixInt => "msa_matrix_int",
+            Self::MsaMatrixIntF32 => "msa_matrix_int_f32",
             Self::MsaMatrixFloat => "msa_matrix_float",
             Self::SaMatrixI8 => "sa_matrix_i8",
             Self::SaMatrixWideI8 => "sa_matrix_wide_i8",
@@ -419,6 +460,9 @@ impl PipelineId {
             Self::Dipolar => "dipolar",
             Self::Cluster => "cluster",
             Self::ClusterTg => "cluster_tg",
+            Self::TorusAnnealTg => "torus_anneal_tg",
+            Self::TorusAnnealGlobal => "torus_anneal_global",
+            Self::TorusBisectGlobal => "torus_bisect_global",
         }
     }
 
@@ -475,9 +519,16 @@ impl PipelineId {
             Self::MsaUnitDense => (msa_dense(MSA_SRC), MSA),
             Self::MsaUnitSpill => (msa_spill_only(MSA_SRC), MSA),
             Self::MsaUnitDenseSpill => (msa_spill(MSA_SRC), MSA),
+            Self::MsaUnitWide => (msa_unit_wide(MSA_SRC), MSA),
+            Self::MsaUnitWideSpill => (msa_unit_wide_spill(MSA_SRC), MSA),
             Self::MsaMatrixBitsUnit => (msa_matrix(MSA_MATRIX_BITS_DEFINE), MSA_MATRIX),
             Self::MsaMatrixI8 => (msa_matrix(&wide_i8_defines), MSA_MATRIX),
+            Self::MsaMatrixI8F32 => (
+                msa_matrix(&format!("{wide_i8_defines}{MSA_LANE_F32_DEFINE}")),
+                MSA_MATRIX,
+            ),
             Self::MsaMatrixInt => (msa_matrix(""), MSA_MATRIX),
+            Self::MsaMatrixIntF32 => (msa_matrix(MSA_LANE_F32_DEFINE), MSA_MATRIX),
             Self::MsaMatrixFloat => (msa_matrix(FLOAT_DEFINE), MSA_MATRIX),
             Self::SaMatrixI8 => (sa_matrix(""), SA_MATRIX),
             Self::SaMatrixWideI8 => (sa_matrix(&wide_i8_defines), SA_MATRIX),
@@ -495,11 +546,22 @@ impl PipelineId {
             Self::Dipolar => (DIPOLAR_SRC.to_owned(), "dipolar"),
             Self::Cluster => (CLUSTER_SRC.to_owned(), "cluster_anneal"),
             Self::ClusterTg => (CLUSTER_SRC.to_owned(), "cluster_anneal_tg"),
+            Self::TorusAnnealTg => (TORUS_SRC.to_owned(), "torus_anneal_tg"),
+            Self::TorusAnnealGlobal => (TORUS_SRC.to_owned(), "torus_anneal_global"),
+            Self::TorusBisectGlobal => (TORUS_SRC.to_owned(), "torus_bisect_global"),
         };
         Build {
             source,
             entry,
-            precise: matches!(self, Self::Dipolar | Self::Cluster | Self::ClusterTg),
+            precise: matches!(
+                self,
+                Self::Dipolar
+                    | Self::Cluster
+                    | Self::ClusterTg
+                    | Self::TorusAnnealTg
+                    | Self::TorusAnnealGlobal
+                    | Self::TorusBisectGlobal
+            ),
         }
     }
 }
@@ -620,10 +682,24 @@ impl MetalDevice {
             (PipelineId::GibbsParallelWideI8Spill, 128),
             (PipelineId::GibbsMatrixWideI8, 128),
             (PipelineId::GibbsMatrixInt, 128),
-            (PipelineId::MsaMatrixBitsUnit, crate::sampler::MSA_LANES),
-            (PipelineId::MsaMatrixI8, crate::sampler::MSA_LANES),
-            (PipelineId::MsaMatrixInt, crate::sampler::MSA_LANES),
-            (PipelineId::MsaMatrixFloat, crate::sampler::MSA_LANES),
+            (
+                PipelineId::MsaMatrixBitsUnit,
+                crate::sampler::MSA_MATRIX_THREADS,
+            ),
+            (PipelineId::MsaMatrixI8, crate::sampler::MSA_MATRIX_THREADS),
+            (
+                PipelineId::MsaMatrixI8F32,
+                crate::sampler::MSA_MATRIX_THREADS,
+            ),
+            (PipelineId::MsaMatrixInt, crate::sampler::MSA_MATRIX_THREADS),
+            (
+                PipelineId::MsaMatrixIntF32,
+                crate::sampler::MSA_MATRIX_THREADS,
+            ),
+            (
+                PipelineId::MsaMatrixFloat,
+                crate::sampler::MSA_MATRIX_THREADS,
+            ),
             (
                 PipelineId::GibbsMatrixI8,
                 threads(PipelineId::GibbsParallel)?.clamp(1, 256),
@@ -929,7 +1005,7 @@ mod tests {
     }
 
     /// The pipelines `open` reads for a fixed dispatch width.
-    const FIXED_WIDTH: [PipelineId; 20] = [
+    const FIXED_WIDTH: [PipelineId; 22] = [
         PipelineId::Sa,
         PipelineId::SaGlobal,
         PipelineId::SaMatrixI8,
@@ -946,7 +1022,9 @@ mod tests {
         PipelineId::GibbsMatrixFloat,
         PipelineId::MsaMatrixBitsUnit,
         PipelineId::MsaMatrixI8,
+        PipelineId::MsaMatrixI8F32,
         PipelineId::MsaMatrixInt,
+        PipelineId::MsaMatrixIntF32,
         PipelineId::MsaMatrixFloat,
         PipelineId::MsaFrustrationDraw,
         PipelineId::MsaFrustrationCount,

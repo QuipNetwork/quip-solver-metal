@@ -62,9 +62,12 @@ fn splitmix32(z: &mut u32) -> u32 {
     r ^ (r >> 16)
 }
 
-fn lane_hash(draw: u32, lane: u32) -> u32 {
-    let mut z = draw ^ lane;
+fn msa_mix32(mut z: u32) -> u32 {
     splitmix32(&mut z)
+}
+
+fn lane_hash(draw: u32, lane: u32) -> u32 {
+    msa_mix32(draw.wrapping_add(lane.wrapping_mul(0x27d4_eb2d)))
 }
 
 /// Weighted integer flat moves accept `k < MSA_ZERO_ACCEPT` of 65,536.
@@ -72,14 +75,14 @@ fn lane_hash(draw: u32, lane: u32) -> u32 {
 const MSA_ZERO_ACCEPT: u32 = 61_440;
 
 /// Keyed draw for one weighted integer update: word seed, anneal-relative
-/// rung, sweep within the rung, and spin. The constants are the ones
-/// `sit_out_node` uses for seed, rung, and sweep, plus the next splitmix
-/// constant for the spin.
+/// rung, sweep within the rung, and spin. Each coordinate is mixed nonlinearly
+/// with `msa_mix32` before folding in the next, mirroring `msa_draw_base` in
+/// `kernels/msa.metal`.
 fn msa_draw_base(word_seed: u32, rung: u32, sweep: u32, spin: u32) -> u32 {
-    word_seed
-        ^ rung.wrapping_mul(0x9e37_79b9)
-        ^ sweep.wrapping_mul(0x85eb_ca6b)
-        ^ spin.wrapping_mul(0xc2b2_ae35)
+    let h = msa_mix32(word_seed);
+    let h = msa_mix32(h.wrapping_add(rung.wrapping_mul(0x9e37_79b9)));
+    let h = msa_mix32(h.wrapping_add(sweep.wrapping_mul(0x85eb_ca6b)));
+    msa_mix32(h.wrapping_add(spin.wrapping_mul(0xc2b2_ae35)))
 }
 
 fn weighted_flat_accepts(h: u32) -> bool {

@@ -131,6 +131,7 @@ build-macos-arm64:
     - cp target/release/quip-metal-msa-descent dist/quip-metal-msa-descent-darwin-arm64
     - cp target/release/quip-metal-flow-loops dist/quip-metal-flow-loops-darwin-arm64
     - cp target/release/quip-metal-dipolar dist/quip-metal-dipolar-darwin-arm64
+    - cp target/release/quip-metal-torus dist/quip-metal-torus-darwin-arm64
     - cp target/release/quip-metal-bench dist/quip-metal-bench-darwin-arm64
 
 # On a tag: upload the built binaries to the generic package registry, then cut
@@ -177,4 +178,5 @@ release:
         --assets-link "{\"name\":\"quip-metal-msa-descent-darwin-arm64\",\"url\":\"${base}/quip-metal-msa-descent-darwin-arm64\"}" \
         --assets-link "{\"name\":\"quip-metal-flow-loops-darwin-arm64\",\"url\":\"${base}/quip-metal-flow-loops-darwin-arm64\"}" \
         --assets-link "{\"name\":\"quip-metal-dipolar-darwin-arm64\",\"url\":\"${base}/quip-metal-dipolar-darwin-arm64\"}" \
+        --assets-link "{\"name\":\"quip-metal-torus-darwin-arm64\",\"url\":\"${base}/quip-metal-torus-darwin-arm64\"}" \
         --assets-link "{\"name\":\"quip-metal-bench-darwin-arm64\",\"url\":\"${base}/quip-metal-bench-darwin-arm64\"}"

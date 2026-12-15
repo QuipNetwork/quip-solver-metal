@@ -61,6 +61,7 @@ pub mod descent;
 pub mod families;
 pub mod probe;
 pub mod sampler;
+pub mod torus;
 
 mod cascade;
 mod combined;
@@ -218,19 +219,25 @@ pub const METAL_SA_LIMITS: quip_solver_core::ModelLimits = quip_solver_core::Mod
 /// Gibbs's model limits, the same wide bound as [`METAL_SA_LIMITS`].
 pub const METAL_GIBBS_LIMITS: quip_solver_core::ModelLimits = METAL_SA_LIMITS;
 
-/// MSA's model limits, the same as [`METAL_SA_LIMITS`]. A unit model runs on
-/// the unit kernel up to `sampler::MSA_SPARSE_MAX_DEG` neighbours. The
-/// resident slots and the ANE keep the one-chunk cap,
-/// `sampler::MSA_UNIT_MAX_DEG`. Any other model runs on the weighted kernel
-/// up to `sampler::MSA_SPARSE_MAX_DEG`.
-pub const METAL_MSA_LIMITS: quip_solver_core::ModelLimits = METAL_SA_LIMITS;
+/// MSA's model limits: same field and exact-resolution bounds as
+/// [`METAL_SA_LIMITS`], with unlimited degree (`Some(0)`), matching CUDA
+/// `v0.3.8-rc4` / `v0.3.8-rc5`. Multi-spin routes sparse CSR vs dense-matrix
+/// storage by calibrated density and per-instance footprint
+/// ([`capacity::route_msa_storage`]).
+pub const METAL_MSA_LIMITS: quip_solver_core::ModelLimits = quip_solver_core::ModelLimits {
+    max_degree: Some(0),
+    ..METAL_SA_LIMITS
+};
 
-/// The degree bound every identity advertises: the weighted multi-spin
-/// kernel's sparse limit, `sampler::MSA_SPARSE_MAX_DEG`. Under it the
-/// session admits every shape inside `max_nodes` and `max_edges`. The
-/// advertised couplers are the largest complete model whose whole sweep fits
-/// one chunk. A larger complete runs on dense-matrix storage through
-/// `sample_ising` when one part of a sweep fits one chunk.
+/// The degree bound SA and Gibbs identities advertise: the binary sparse
+/// multi-spin pipeline transition (`sampler::MSA_SPARSE_MAX_DEG`), which also
+/// caps SA and Gibbs advertised shapes (`METAL_SA_LIMITS`,
+/// `METAL_GIBBS_LIMITS`). MSA advertises unlimited degree (`Some(0)` in
+/// [`METAL_MSA_LIMITS`]). Under this bound SA and Gibbs sessions admit every
+/// shape inside `max_nodes` and `max_edges`. The advertised couplers are the
+/// largest complete model whose whole sweep fits one chunk; larger completes
+/// run on dense-matrix storage through `sample_ising` when one part of a sweep
+/// fits one chunk.
 const ADVERTISED_MAX_DEGREE: u32 = {
     assert!(crate::sampler::MSA_SPARSE_MAX_DEG <= u32::MAX as usize);
     crate::sampler::MSA_SPARSE_MAX_DEG as u32
@@ -435,7 +442,7 @@ pub fn host_msa_descent_identity(cap: Option<usize>) -> Result<BackendIdentity, 
 
 /// The identity, or the configuration exit code after
 /// [`config_message`] on standard error.
-fn config_exit(
+pub(crate) fn config_exit(
     identity: Result<BackendIdentity, CapacityError>,
     binary: &str,
     cap: Option<usize>,
@@ -1391,12 +1398,18 @@ mod tests {
     #[test]
     fn identities_advertise_linear_schedule_and_their_limits() {
         use quip_solver_core::ModelLimits;
-        let limits = ModelLimits {
-            max_degree: Some(crate::sampler::MSA_SPARSE_MAX_DEG as u32),
-            max_local_field_milli: Some(268_435_000),
-            exact_resolution_milli: Some(1),
-        };
         for (kernel, identity) in host_identities() {
+            let expected_degree = match kernel {
+                crate::Kernel::Msa => 0,
+                crate::Kernel::Sa | crate::Kernel::Gibbs => {
+                    crate::sampler::MSA_SPARSE_MAX_DEG as u32
+                }
+            };
+            let limits = ModelLimits {
+                max_degree: Some(expected_degree),
+                max_local_field_milli: Some(268_435_000),
+                exact_resolution_milli: Some(1),
+            };
             for feature in [
                 quip_solver_core::LINEAR_SCHEDULE_FEATURE,
                 quip_solver_core::EXACT_COEFFICIENTS_FEATURE,

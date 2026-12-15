@@ -15,6 +15,7 @@
 use crate::capacity::MsaLane;
 use crate::metal_device::MetalDevice;
 use crate::sampler::{kernel_max_reads, sample_load_tuned, Kernel, Tuning};
+use crate::torus::{TorusSampler, TorusStorage, TORUS_ADAPT};
 use crate::{IsingGraph, SampleParams};
 use clap::{Args, Subcommand, ValueEnum};
 use quip_solver_core::ising_generators::rng::ChaCha8Rng;
@@ -41,14 +42,17 @@ pub enum BenchKernel {
     Msa,
     /// Heat-bath Gibbs.
     Gibbs,
+    /// Continuous-angle Collective Switched Motion (Torus).
+    Torus,
 }
 
 impl BenchKernel {
-    const fn kernel(self) -> Kernel {
+    const fn kernel(self) -> Option<Kernel> {
         match self {
-            Self::Sa => Kernel::Sa,
-            Self::Msa => Kernel::Msa,
-            Self::Gibbs => Kernel::Gibbs,
+            Self::Sa => Some(Kernel::Sa),
+            Self::Msa => Some(Kernel::Msa),
+            Self::Gibbs => Some(Kernel::Gibbs),
+            Self::Torus => None,
         }
     }
 
@@ -57,6 +61,7 @@ impl BenchKernel {
             Self::Sa => "metal-sa",
             Self::Msa => "metal-msa",
             Self::Gibbs => "metal-gibbs",
+            Self::Torus => "metal-torus",
         }
     }
 }
@@ -66,6 +71,8 @@ impl BenchKernel {
 pub enum MsaPath {
     /// Plan normally, using the default lane for weighted jobs.
     Auto,
+    /// Force sparse CSR storage (`Threadgroup` or `Spill`).
+    Sparse,
     /// Force the weighted integer lane, including for unit models.
     WeightedI32,
     /// Force the weighted floating-point lane, including for unit models.
@@ -80,6 +87,7 @@ impl MsaPath {
     const fn cli_name(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Sparse => "sparse",
             Self::WeightedI32 => "weighted-i32",
             Self::WeightedF32 => "weighted-f32",
             Self::F32 => "f32",
@@ -94,6 +102,7 @@ impl MsaPath {
         };
         match self {
             Self::Auto => {}
+            Self::Sparse => tuning.force_sparse = true,
             Self::WeightedI32 => {
                 tuning.msa_weighted_lane = Some(MsaLane::I32);
                 tuning.force_sparse = true;
@@ -113,7 +122,7 @@ impl MsaPath {
     /// runs later inside device preflight after sweep and memory admission.
     fn check_compatible(self, graph: &IsingGraph) -> Result<(), BenchError> {
         match self {
-            Self::Auto | Self::F32 | Self::Dense => Ok(()),
+            Self::Auto | Self::Sparse | Self::F32 | Self::Dense => Ok(()),
             Self::WeightedI32 | Self::WeightedF32 => {
                 let name = self.cli_name();
                 let rep = crate::sampler::kernel_representation(graph, Kernel::Msa)
@@ -122,14 +131,6 @@ impl MsaPath {
                     return Err(BenchError::Args(format!(
                         "--msa-path {name} requires exact milli or unit coefficients; \
                          this model uses Float32"
-                    )));
-                }
-                let deg = crate::sampler::max_csr_degree(&crate::sampler::physical_graph(graph));
-                if deg > crate::sampler::MSA_SPARSE_MAX_DEG {
-                    return Err(BenchError::Args(format!(
-                        "--msa-path {name} requires CSR degree at most {}; \
-                         this model has max degree {deg}",
-                        crate::sampler::MSA_SPARSE_MAX_DEG
                     )));
                 }
                 Ok(())
@@ -144,6 +145,7 @@ impl MsaPath {
         }
         match self {
             Self::Auto => true,
+            Self::Sparse => storage != crate::capacity::Storage::Dense,
             Self::WeightedI32 => {
                 storage != crate::capacity::Storage::Dense
                     && pipeline.starts_with("msa_weighted")
@@ -194,7 +196,7 @@ pub struct RunArgs {
     /// Real-valued `.qmodel` file to bench instead of the synthetic graph.
     #[arg(long, conflicts_with_all = ["degree", "precision"])]
     pub model: Option<PathBuf>,
-    /// Reads per model: 1..=1024 for msa, 1..=256 for sa and gibbs.
+    /// Reads per model: 1..=1024 for msa, 1..=256 for sa, gibbs, and torus.
     #[arg(long, default_value_t = 8)]
     pub reads: u64,
     /// `num_sweeps` to bench at; repeat the flag for a multi-point grid.
@@ -598,8 +600,9 @@ pub fn run_bench(action: &BenchAction) -> Result<Vec<PathBuf>, BenchError> {
 }
 
 fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
-    let kernel = args.kernel.kernel();
-    if kernel != Kernel::Msa && (args.msa_path.is_some() || args.msa_shared_spins.is_some()) {
+    if args.kernel != BenchKernel::Msa
+        && (args.msa_path.is_some() || args.msa_shared_spins.is_some())
+    {
         return Err(BenchError::Args(
             "--msa-path and --msa-shared-spins require the msa kernel".into(),
         ));
@@ -611,12 +614,15 @@ fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
         .warmup
         .checked_add(args.repeats)
         .ok_or_else(|| BenchError::Args("--warmup + --repeats overflows u64".into()))?;
-    check_reads(kernel, args.reads)?;
     let sweeps = if args.sweeps.is_empty() {
         vec![1024]
     } else {
         args.sweeps.clone()
     };
+    let Some(kernel) = args.kernel.kernel() else {
+        return run_torus(args, &sweeps, total_runs);
+    };
+    check_reads(kernel, args.reads)?;
     let sweeps_per_beta = usize::try_from(args.sweeps_per_beta.max(1)).unwrap_or(1);
     let num_reads = usize::try_from(args.reads).unwrap_or(usize::MAX);
     for &num_sweeps in &sweeps {
@@ -666,6 +672,7 @@ fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
     }
     std::fs::create_dir_all(&args.out).map_err(|e| BenchError::Io(e.to_string()))?;
     let load = Load {
+        kernel,
         tuning,
         nonces,
         msa_path,
@@ -677,10 +684,167 @@ fn run_run(args: &RunArgs) -> Result<Vec<PathBuf>, BenchError> {
         .collect()
 }
 
+/// Run the Torus bench grid, timing one model at a time through [`TorusSampler`].
+fn run_torus(args: &RunArgs, sweeps: &[u64], total_runs: u64) -> Result<Vec<PathBuf>, BenchError> {
+    let max_reads = TORUS_ADAPT.max_reads as usize;
+    if !usize::try_from(args.reads).is_ok_and(|reads| (1..=max_reads).contains(&reads)) {
+        return Err(BenchError::Args(format!(
+            "--reads {} is outside 1..={max_reads} for the Torus kernel",
+            args.reads
+        )));
+    }
+    if let Some(nonces) = args.nonces {
+        if nonces == 0 {
+            return Err(BenchError::Args(
+                "--nonces must be 1 for the Torus kernel".into(),
+            ));
+        }
+        if nonces > 1 {
+            return Err(BenchError::Args(format!(
+                "--nonces {nonces} exceeds the Torus bench concurrency of 1"
+            )));
+        }
+    }
+    for &num_sweeps in sweeps {
+        if num_sweeps == 0 || usize::try_from(num_sweeps).is_err() {
+            return Err(BenchError::Args(format!(
+                "--sweeps {num_sweeps} must be at least 1"
+            )));
+        }
+    }
+    let model = load_model(args)?;
+    if model.graph.num_nodes() == 0 {
+        return Err(BenchError::Args(
+            "benchmark model must have at least 1 node".into(),
+        ));
+    }
+    let sampler = TorusSampler::open(args.device).map_err(|e| BenchError::Device(e.0))?;
+    let device_name = sampler.device_name().to_owned();
+    std::fs::create_dir_all(&args.out).map_err(|e| BenchError::Io(e.to_string()))?;
+    sweeps
+        .iter()
+        .map(|&num_sweeps| {
+            run_torus_cell(&sampler, &device_name, args, &model, num_sweeps, total_runs)
+        })
+        .collect()
+}
+
+/// Warm up, then measure `args.repeats` Torus runs of `model` at `num_sweeps`.
+fn run_torus_cell(
+    sampler: &TorusSampler,
+    device_name: &str,
+    args: &RunArgs,
+    model: &BenchModel,
+    num_sweeps: u64,
+    total_runs: u64,
+) -> Result<PathBuf, BenchError> {
+    let graph = &model.graph;
+    let params = SampleParams {
+        num_reads: usize::try_from(args.reads).unwrap_or(usize::MAX),
+        num_sweeps: usize::try_from(num_sweeps).unwrap_or(usize::MAX),
+        sweeps_per_beta: 1,
+        ..SampleParams::default()
+    };
+    let cfg = CellConfig {
+        reads: args.reads,
+        num_sweeps,
+        sweeps_per_beta: 1,
+        num_betas: num_sweeps.max(1),
+        nodes: u64::try_from(graph.num_nodes()).unwrap_or(u64::MAX),
+        edges: u64::try_from(graph.edges.len()).unwrap_or(u64::MAX),
+    };
+    let backend = args.kernel.backend();
+    let pipeline = match sampler.storage_for(graph.num_nodes()) {
+        TorusStorage::Shared => "torus_anneal_tg",
+        TorusStorage::Global => "torus_anneal_global",
+    };
+    let path = args
+        .out
+        .join(format!("{backend}_n{}_s{num_sweeps}.jsonl", cfg.nodes));
+    let io = |e: std::io::Error| BenchError::Io(e.to_string());
+    let prefix = format!(".{backend}_n{}_s{num_sweeps}.", cfg.nodes);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(".jsonl.partial");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder.tempfile_in(&args.out).map_err(io)?;
+    for i in 0..total_runs {
+        let start = Instant::now();
+        let (reads, timings) = sampler
+            .sample_with_chunk_timings(graph, &params, None)
+            .map_err(|e| BenchError::Device(e.to_string()))?;
+        let model_total_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if i < args.warmup {
+            continue;
+        }
+        let gpu_ms: f64 = timings.anneal_gpu_ms.iter().sum::<f64>() + timings.bisect_gpu_ms;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "gpu_ms is non-negative and bounded far below u64::MAX ns"
+        )]
+        let gpu_ns = (gpu_ms.max(0.0) * 1_000_000.0).round() as u64;
+        let command_buffers = u64::try_from(timings.anneal_gpu_ms.len() + 1).unwrap_or(u64::MAX);
+        tracing::info!(
+            pipeline,
+            num_sweeps,
+            nonces = 1usize,
+            command_buffers,
+            gpu_us = gpu_ns / 1000,
+            "bench repeat"
+        );
+        let mut record = assemble_record(
+            backend,
+            device_name,
+            model,
+            &cfg,
+            gpu_ns,
+            command_buffers,
+            model_total_ns,
+        );
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "milli energies and sample counts stay far below 2^53"
+        )]
+        {
+            if let Some(best) = reads.iter().map(|r| r.energy_milli).min() {
+                record.metrics.push(Metric::new(
+                    "best_energy",
+                    best as f64 / 1000.0 + model.offset,
+                    "energy",
+                    Source::CounterDerived,
+                ));
+            }
+            record.metrics.push(Metric::new(
+                "samples",
+                reads.len() as f64,
+                "count",
+                Source::CounterDerived,
+            ));
+            record.metrics.push(Metric::new(
+                "concurrent_models",
+                1.0,
+                "count",
+                Source::Tracing,
+            ));
+            record
+                .metrics
+                .push(Metric::new("pipeline", 1.0, pipeline, Source::Tracing));
+        }
+        let line = serde_json::to_string(&record).map_err(|e| BenchError::Io(e.to_string()))?;
+        writeln!(file, "{line}").map_err(io)?;
+    }
+    file.persist(&path).map_err(|e| io(e.error))?;
+    Ok(path)
+}
+
 /// How a cell runs its model: the batch kernels' tuning and the copies
 /// annealed at once.
 #[derive(Clone, Copy)]
 struct Load {
+    kernel: Kernel,
     tuning: Tuning,
     nonces: usize,
     msa_path: MsaPath,
@@ -737,7 +901,7 @@ fn run_cell(
             device,
             graph,
             &params,
-            args.kernel.kernel(),
+            load.kernel,
             load.tuning,
             load.nonces,
         )
@@ -767,6 +931,8 @@ fn run_cell(
             layout = ?run.weighted_layout,
             num_sweeps,
             nonces = load.nonces,
+            batch_cap = run.batch_cap,
+            in_flight = run.in_flight,
             gpu_us = run.gpu_busy_us,
             "bench repeat"
         );
@@ -804,6 +970,18 @@ fn run_cell(
                 "count",
                 Source::Tracing,
             ));
+            record.metrics.push(Metric::new(
+                "batch_cap",
+                run.batch_cap as f64,
+                "count",
+                Source::Tracing,
+            ));
+            record.metrics.push(Metric::new(
+                "in_flight",
+                run.in_flight as f64,
+                "count",
+                Source::Tracing,
+            ));
             record
                 .metrics
                 .push(Metric::new("pipeline", 1.0, run.pipeline, Source::Tracing));
@@ -813,4 +991,93 @@ fn run_cell(
     }
     file.persist(&path).map_err(|e| io(e.error))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capacity::Storage;
+
+    #[test]
+    fn msa_path_sparse_forces_sparse_and_matches_non_dense_pipelines() {
+        assert_eq!(MsaPath::Sparse.cli_name(), "sparse");
+        let tuning = MsaPath::Sparse.tuning(None);
+        assert!(tuning.force_sparse);
+        assert!(!tuning.force_dense);
+        assert!(MsaPath::Sparse.matches_resolved(Storage::Threadgroup, "msa_unit_wide"));
+        assert!(MsaPath::Sparse.matches_resolved(Storage::Spill, "msa_weighted_spill_f32"));
+        assert!(!MsaPath::Sparse.matches_resolved(Storage::Dense, "msa_matrix_bits_unit"));
+        assert!(!MsaPath::Sparse.matches_resolved(Storage::Threadgroup, ""));
+    }
+
+    fn torus_test_args() -> RunArgs {
+        RunArgs {
+            kernel: BenchKernel::Torus,
+            device: 0,
+            msa_path: None,
+            precision: None,
+            model: None,
+            reads: 32,
+            sweeps: vec![100],
+            sweeps_per_beta: 1,
+            nodes: 64,
+            degree: 4,
+            msa_shared_spins: None,
+            nonces: None,
+            repeats: 1,
+            warmup: 0,
+            out: PathBuf::from("."),
+            nonce: None,
+            topology_hash: None,
+        }
+    }
+
+    #[test]
+    fn torus_bench_rejects_invalid_args() {
+        assert_eq!(BenchKernel::Torus.backend(), "metal-torus");
+
+        let msa_path_err = run_bench(&BenchAction::Run(RunArgs {
+            msa_path: Some(MsaPath::Dense),
+            ..torus_test_args()
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(msa_path_err, BenchError::Args(ref m) if m.contains("--msa-path")),
+            "expected --msa-path rejection, got {msa_path_err:?}"
+        );
+
+        let shared_spins_err = run_bench(&BenchAction::Run(RunArgs {
+            msa_shared_spins: Some(64),
+            ..torus_test_args()
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(shared_spins_err, BenchError::Args(ref m) if m.contains("--msa-shared-spins")),
+            "expected --msa-shared-spins rejection, got {shared_spins_err:?}"
+        );
+
+        for reads in [0, 257] {
+            let err = run_bench(&BenchAction::Run(RunArgs {
+                reads,
+                ..torus_test_args()
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(err, BenchError::Args(ref m) if m.contains("--reads")),
+                "expected --reads {reads} rejection, got {err:?}"
+            );
+        }
+
+        for nonces in [0, 2] {
+            let err = run_bench(&BenchAction::Run(RunArgs {
+                nonces: Some(nonces),
+                ..torus_test_args()
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(err, BenchError::Args(ref m) if m.contains("--nonces")),
+                "expected --nonces {nonces} rejection, got {err:?}"
+            );
+        }
+    }
 }

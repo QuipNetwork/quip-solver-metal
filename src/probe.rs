@@ -17,7 +17,7 @@ use crate::capacity::{
 };
 use crate::sampler::{
     kernel_max_nodes, max_storage_reads, time_one_sweep, update_ns, Kernel, MAX_READS,
-    MSA_SPARSE_MAX_DEG, ONE_PART_MAX_MS,
+    ONE_PART_MAX_MS,
 };
 use quip_solver_core::quip_protocol::session::ExitCode as SessionExit;
 use quip_solver_core::BackendIdentity;
@@ -158,16 +158,13 @@ const fn kernel_name(kernel: Kernel) -> &'static str {
     }
 }
 
-/// Whether `storage` runs a model of mean degree `degree` on `kernel`: the
-/// multi-spin kernel walks CSR rows through `MSA_SPARSE_MAX_DEG` and takes
-/// the matrix only past it, and a threadgroup model holds at most the
-/// kernel's node cap.
+/// Whether `storage` runs a model of mean degree `degree` on `kernel`: a
+/// threadgroup model holds at most the kernel's node cap, while spill and
+/// dense-matrix storage run all probed degrees.
 fn tier_runs(kernel: Kernel, storage: Storage, degree: usize) -> bool {
-    match (kernel, storage) {
-        (Kernel::Msa, Storage::Dense) => degree > MSA_SPARSE_MAX_DEG,
-        (Kernel::Msa, _) => degree <= MSA_SPARSE_MAX_DEG,
-        (_, Storage::Threadgroup) => degree < kernel_max_nodes(kernel),
-        (_, Storage::Spill | Storage::Dense) => true,
+    match storage {
+        Storage::Threadgroup => degree < kernel_max_nodes(kernel),
+        Storage::Spill | Storage::Dense => true,
     }
 }
 
@@ -209,10 +206,9 @@ pub fn slowdown_curves(kernel: Kernel) -> Vec<TierCurve> {
 /// The largest model of `connectivity` and `precision` that the runtime
 /// runs, with each storage tier searched at the most reads it serves
 /// (`sampler::max_storage_reads`). SA and Gibbs serve one read count on
-/// every tier and take the cheapest. A multi-spin model runs on CSR storage
-/// through degree `sampler::MSA_SPARSE_MAX_DEG` and on dense-matrix storage
-/// only past it (`capacity::route`), so a dense result at or under that
-/// degree is not runnable and is dropped. The larger runnable model wins.
+/// every tier and take the cheapest. Multi-spin compares sparse CSR tiers
+/// against dense-matrix storage at 1,024 reads (`max_storage_reads`) and
+/// picks the larger runnable model.
 fn largest_model(
     kernel: Kernel,
     connectivity: Connectivity,
@@ -225,17 +221,30 @@ fn largest_model(
         debug_assert_eq!(csr_reads, dense_reads);
         return max_model(kernel, connectivity, precision, limits, csr_reads);
     }
+    // Weighted MSA models with one-byte coefficients use `Int8Scaled`
+    // (unlimited sparse degree); `Precision::Int8` is the non-MSA layout.
+    // The caller preserves the external `int8` column label in `ProbeCell`.
+    let priced_precision = match precision {
+        Precision::Int8 => Precision::Int8Scaled,
+        other => other,
+    };
     let csr = [Storage::Threadgroup, Storage::Spill];
-    let sparse = max_model_in(kernel, connectivity, precision, limits, csr_reads, &csr);
+    let sparse = max_model_in(
+        kernel,
+        connectivity,
+        priced_precision,
+        limits,
+        csr_reads,
+        &csr,
+    );
     let dense = max_model_in(
         kernel,
         connectivity,
-        precision,
+        priced_precision,
         limits,
         dense_reads,
         &[Storage::Dense],
-    )
-    .filter(|(shape, _)| shape.max_degree > MSA_SPARSE_MAX_DEG);
+    );
     match (sparse, dense) {
         (Some(sparse), Some(dense)) if dense.0.nodes > sparse.0.nodes => Some(dense),
         (None, dense) => dense,
@@ -464,4 +473,110 @@ fn render_probe(
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msa_curves_cover_all_degrees_without_degree_62_cliff() {
+        let curves = slowdown_curves(Kernel::Msa);
+        assert_eq!(curves.len(), 3);
+        assert_eq!(curves[0].tier, "shared");
+        assert_eq!(curves[1].tier, "spill");
+        assert_eq!(curves[2].tier, "dense");
+        for curve in &curves {
+            assert_eq!(curve.reads, 1_024, "{}", curve.tier);
+            let degrees: Vec<usize> = curve.slowdown.iter().map(|p| p.degree).collect();
+            assert_eq!(degrees, CURVE_DEGREES, "{}", curve.tier);
+        }
+        assert!(tier_runs(
+            Kernel::Msa,
+            Storage::Threadgroup,
+            kernel_max_nodes(Kernel::Msa) - 1
+        ));
+        assert!(!tier_runs(
+            Kernel::Msa,
+            Storage::Threadgroup,
+            kernel_max_nodes(Kernel::Msa)
+        ));
+        assert!(tier_runs(
+            Kernel::Msa,
+            Storage::Spill,
+            kernel_max_nodes(Kernel::Msa)
+        ));
+        assert!(tier_runs(Kernel::Msa, Storage::Dense, BASELINE_DEGREE));
+    }
+
+    #[test]
+    fn msa_probe_largest_model_runs_1024_reads_and_admits_high_degree_sparse() {
+        let limits = DeviceLimits {
+            memory_bytes: 32 << 30,
+            max_buffer_bytes: 16 << 30,
+        };
+        let (shape, fp) = largest_model(
+            Kernel::Msa,
+            Connectivity::Degree(64),
+            Precision::Binary,
+            &limits,
+        )
+        .expect("MSA degree-64 binary should fit");
+        assert_eq!(shape.reads, 1_024);
+        assert_eq!(fp.storage, Storage::Spill);
+        assert!(shape.nodes > crate::capacity::MSA_DENSE_MAX_NODES);
+
+        let (complete_shape, complete_fp) = largest_model(
+            Kernel::Msa,
+            Connectivity::Complete,
+            Precision::Binary,
+            &limits,
+        )
+        .expect("MSA complete binary should fit");
+        assert_eq!(complete_shape.reads, 1_024);
+        assert_eq!(complete_fp.storage, Storage::Dense);
+        assert!(complete_shape.nodes <= crate::capacity::MSA_DENSE_MAX_NODES);
+    }
+
+    #[test]
+    fn msa_probe_degree_60_int8_uses_int8_scaled_spill_past_dense_cap() {
+        let limits = DeviceLimits {
+            memory_bytes: 32 << 30,
+            max_buffer_bytes: 16 << 30,
+        };
+        let cells = probe(Kernel::Msa, &limits);
+        let d60_int8 = cells
+            .iter()
+            .find(|c| c.connectivity == "degree-60" && c.precision == Precision::Int8)
+            .expect("degree-60 int8 cell");
+        let d60_binary = cells
+            .iter()
+            .find(|c| c.connectivity == "degree-60" && c.precision == Precision::Binary)
+            .expect("degree-60 binary cell");
+        let d60_int32 = cells
+            .iter()
+            .find(|c| c.connectivity == "degree-60" && c.precision == Precision::Int32)
+            .expect("degree-60 int32 cell");
+        assert_eq!(d60_int8.tier, "spill");
+        assert_eq!(d60_int8.reads, 1_024);
+        assert!(
+            d60_int8.nodes > crate::capacity::MSA_DENSE_MAX_NODES,
+            "MSA degree-60 int8 should exceed dense cap 46,340, got {}",
+            d60_int8.nodes
+        );
+        assert!(
+            d60_int8.nodes >= d60_int32.nodes,
+            "1-byte Int8Scaled CSR should fit at least as many nodes as 4-byte Int32 ({} vs {})",
+            d60_int8.nodes,
+            d60_int32.nodes
+        );
+        // Weighted Int8Scaled ladder charges accept_rungs beyond the binary beta ladder.
+        assert!(
+            d60_int8.rung_bytes > d60_binary.rung_bytes,
+            "Int8Scaled rung_bytes ({}) should exceed Binary rung_bytes ({})",
+            d60_int8.rung_bytes,
+            d60_binary.rung_bytes
+        );
+        assert_eq!(d60_int8.rung_bytes, d60_int32.rung_bytes);
+    }
 }
