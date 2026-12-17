@@ -94,15 +94,15 @@ test:
   script:
     - rustup component add clippy rustfmt
     - cargo fmt --check
-    - cargo clippy --all-targets --all-features -- -D warnings
-    - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+    - cargo clippy --locked --all-targets --all-features -- -D warnings
+    - RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
     # The integration tests launch the debug binaries through
     # `CARGO_BIN_EXE_*`. The build job reads the release binaries from this
     # job's cache.
-    - cargo build --bins
-    - cargo build --release --bins
-    - cargo test -- --test-threads=1 -Z unstable-options --ensure-time
-    - cargo test --manifest-path crates/ane-miner/Cargo.toml -- --test-threads=1 -Z unstable-options --ensure-time
+    - cargo build --locked --bins
+    - cargo build --locked --release --bins
+    - cargo test --locked -- --test-threads=1 -Z unstable-options --ensure-time
+    - cargo test --locked --manifest-path crates/ane-miner/Cargo.toml -- --test-threads=1 -Z unstable-options --ensure-time
 
 .build:
   stage: build
@@ -122,7 +122,7 @@ build-macos-arm64:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH
   script:
-    - cargo build --release --bins
+    - cargo build --locked --release --bins
     - mkdir -p dist
     - cp target/release/quip-metal-sa dist/quip-metal-sa-darwin-arm64
     - cp target/release/quip-metal-gibbs dist/quip-metal-gibbs-darwin-arm64
