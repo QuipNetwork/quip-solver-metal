@@ -68,8 +68,8 @@ fn color_of_nodes(n: usize, colors: &ColorBlocks) -> Result<Vec<i32>, TestCaseEr
         let start_u = start as usize;
         let end_u = (start + count) as usize;
         prop_assert!(end_u <= colors.nodes.len());
-        for i in start_u..end_u {
-            let node = colors.nodes[i] as usize;
+        for &node in &colors.nodes[start_u..end_u] {
+            let node = node as usize;
             prop_assert!(node < n, "color node index out of range: {}", node);
             prop_assert_eq!(color_of[node], -1, "node {} colored more than once", node);
             color_of[node] = c as i32;
