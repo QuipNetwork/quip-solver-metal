@@ -93,7 +93,7 @@ cargo build --release
 ```
 
 The solver contract (`quip-proto`, `quip-protocol`, `quip-solver-core`) comes
-from crates.io at version 0.0.18-rc2, published from
+from crates.io at version 0.0.18, published from
 [quip-solver-core](https://gitlab.com/quip.network/quip-solver-core). It
 speaks protocol version 3. A miner refuses a coordinator that answers with
 version 2, so update the coordinator before you deploy the miners.
