@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  # A pull request covers its branch, so a push builds main and tags only.
+  push:
+    branches:
+      - main
+    tags:
+      - "**"
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: test
+    # One Metal device. Queue test jobs instead of sharing the card.
+    concurrency:
+      group: metal-card
+      cancel-in-progress: false
+    if: >-
+      github.ref_type != 'tag' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, macOS, arm64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RUSTC_BOOTSTRAP: "1"
+      RUST_TEST_TIME_UNIT: "10000,30000"
+      RUST_TEST_TIME_INTEGRATION: "10000,30000"
+      RUST_TEST_TIME_DOCTEST: "10000,30000"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: false
+
+      # The runner keeps its disk, so the build folders stay for the next job.
+      # A release starts from an empty tree.
+      - name: Clean the work folder
+        run: |
+          set -euo pipefail
+          keep=(-e target)
+          used=$(du -sgc target crates/ane-miner/target 2>/dev/null | awk 'END {print $1}') || true
+          echo "kept from earlier jobs: ${used:-0} GiB"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] || [ "${used:-0}" -gt 40 ]; then
+            keep=()
+          fi
+          git clean -ffdxq ${keep[@]+"${keep[@]}"}
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.97.1
+          components: clippy, rustfmt
+
+      - name: Lint, document, build, and test
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets --all-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+          cargo build --bins
+          cargo build --release --bins
+          cargo test -- --test-threads=1 -Z unstable-options --ensure-time
+          cargo test --manifest-path crates/ane-miner/Cargo.toml -- --test-threads=1 -Z unstable-options --ensure-time
+
+  tag-on-main:
+    name: tag is on main
+    if: >-
+      github.ref_type == 'tag' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, macOS, arm64]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Require the tag commit on main
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+
+  build:
+    name: build macos arm64
+    needs: [tag-on-main]
+    if: >-
+      always() &&
+      (needs.tag-on-main.result == 'success' || needs.tag-on-main.result == 'skipped') &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, macOS, arm64]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: false
+
+      # The runner keeps its disk, so the build folders stay for the next job.
+      # A release starts from an empty tree.
+      - name: Clean the work folder
+        run: |
+          set -euo pipefail
+          keep=(-e target)
+          used=$(du -sgc target crates/ane-miner/target 2>/dev/null | awk 'END {print $1}') || true
+          echo "kept from earlier jobs: ${used:-0} GiB"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] || [ "${used:-0}" -gt 40 ]; then
+            keep=()
+          fi
+          git clean -ffdxq ${keep[@]+"${keep[@]}"}
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.97.1
+
+      - name: Package release binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --bins
+          mkdir -p dist
+          cp target/release/quip-metal-sa dist/quip-metal-sa-darwin-arm64
+          cp target/release/quip-metal-gibbs dist/quip-metal-gibbs-darwin-arm64
+          cp target/release/quip-metal-msa dist/quip-metal-msa-darwin-arm64
+          cp target/release/quip-metal-otsuka dist/quip-metal-otsuka-darwin-arm64
+          cp target/release/quip-metal-msa-descent dist/quip-metal-msa-descent-darwin-arm64
+          cp target/release/quip-metal-flow-loops dist/quip-metal-flow-loops-darwin-arm64
+          cp target/release/quip-metal-dipolar dist/quip-metal-dipolar-darwin-arm64
+          cp target/release/quip-metal-torus dist/quip-metal-torus-darwin-arm64
+          cp target/release/quip-metal-bench dist/quip-metal-bench-darwin-arm64
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: darwin-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub release
+    needs: [build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: darwin-arm64
+          path: dist
+
+      - name: Require binaries
+        run: |
+          set -euo pipefail
+          count=$(find dist -type f | wc -l | tr -d ' ')
+          if [ "$count" -lt 1 ]; then
+            echo "no binaries in dist — build did not produce artifacts" >&2
+            exit 1
+          fi
+
+      - name: Publish release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          name: quip-solver-metal ${{ github.ref_name }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

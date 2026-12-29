@@ -7,7 +7,7 @@ over its local RPC port. Warp sync reaches head in about two minutes:
     docker run -d --name quip-qblock-reader \\
       -v "$PWD/node-data:/data" -v "$PWD/aglais-network.json:/etc/quip/chain-spec.json:ro" \\
       -p 127.0.0.1:9944:9944 \\
-      registry.gitlab.com/quip.network/quip-validator/quip-network-node:latest \\
+      ghcr.io/quipnetwork/quip-validator/quip-network-node:latest \\
       --chain=/etc/quip/chain-spec.json --base-path=/data --name=qblock-reader \\
       --sync=warp --rpc-port=9944 --unsafe-rpc-external --rpc-cors=all \\
       --rpc-methods=safe --no-mdns --no-prometheus --unsafe-force-node-key-generation
