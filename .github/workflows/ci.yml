@@ -1,7 +1,12 @@
 name: CI
 
 on:
+  # A pull request covers its branch, so a push builds main and tags only.
   push:
+    branches:
+      - main
+    tags:
+      - "**"
   pull_request:
 
 permissions: {}
