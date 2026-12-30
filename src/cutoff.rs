@@ -110,8 +110,8 @@ impl P2 {
         } else {
             (0..4).find(|&i| x < self.q[i + 1]).unwrap_or(3)
         };
-        for i in (k + 1)..5 {
-            self.pos[i] += 1.0;
+        for pos in &mut self.pos[k + 1..] {
+            *pos += 1.0;
         }
         for i in 0..5 {
             self.want[i] += self.step[i];

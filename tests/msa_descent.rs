@@ -42,8 +42,7 @@ use quip_solver_metal::{MsaTag, TaggedSampler};
 /// target owns the test of the shared session module.
 #[test]
 fn a_failed_bind_keeps_the_other_listeners_socket() {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
-    std::fs::create_dir_all(root).unwrap();
+    let root = std::path::Path::new("/tmp");
     let path = root.join(format!("taken-{}.sock", std::process::id()));
     let (_first, _first_guard) = local_session::bind_socket(root, &path).unwrap();
     local_session::bind_socket(root, &path).unwrap_err();

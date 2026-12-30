@@ -188,7 +188,7 @@ fn msa_descent() -> Bin {
     }
 }
 
-/// A coordinator socket under `CARGO_TARGET_TMPDIR`. The name drops the
+/// A coordinator socket under `/tmp`. The name drops the
 /// `quip-metal-` prefix to stay under the `sun_path` limit.
 fn socket(name: &str) -> String {
     let short = match name {

@@ -208,12 +208,12 @@ fn bin_path(bin: &str) -> &'static str {
 /// `sun_path` holds 104 bytes on macOS, including the terminating NUL.
 const MAX_SOCKET_PATH: usize = 103;
 
-/// A coordinator socket under `CARGO_TARGET_TMPDIR`, unique to this process,
-/// binary and script. The name drops the `quip-metal-` prefix to stay under
-/// the `sun_path` limit, and a stale file from an earlier run is removed.
+/// A coordinator socket under `/tmp`, unique to this process, binary and
+/// script. `CARGO_TARGET_TMPDIR` sits under the build directory, which on a CI
+/// runner is long enough to pass the `sun_path` limit. The name drops the
+/// `quip-metal-` prefix, and a stale file from an earlier run is removed.
 fn socket(bin: &str, script: &str) -> String {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
-    std::fs::create_dir_all(root).unwrap();
+    let root = std::path::Path::new("/tmp");
     let short = match bin {
         "quip-metal-msa-descent" => "msad",
         other => other.strip_prefix("quip-metal-").unwrap_or(other),

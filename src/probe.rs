@@ -334,7 +334,6 @@ fn measure(kernel: Kernel, device: usize) -> Result<Vec<MeasuredSweep>, String> 
 ///
 /// Returns success, or `EnvIncompatible` (69) when the device does not open
 /// or a timed sweep fails.
-#[must_use]
 pub fn print_probe(
     kernel: Kernel,
     identity: &BackendIdentity,

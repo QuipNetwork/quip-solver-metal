@@ -258,13 +258,13 @@ fn ladder_runs_match_across_chunking_and_a_constant_schedule() {
                 betas: vec![1.1],
                 sweeps_per_beta: 4,
             }),
-            ..ladder.clone()
+            ..ladder
         };
         let constant = ClusterParams {
             beta_min: 1.1,
             beta_max: 1.1,
             ladder: None,
-            ..one_rung.clone()
+            ..one_rung
         };
         let a = trace(&one_rung, 1e18);
         let b = trace(&constant, 1e18);
@@ -276,7 +276,7 @@ fn ladder_runs_match_across_chunking_and_a_constant_schedule() {
                 betas: vec![2.5, 1.1, 0.4],
                 sweeps_per_beta: 4,
             }),
-            ..ladder.clone()
+            ..ladder
         };
         assert_ne!(trace(&reversed, 1e18).rng, per_rung.rng);
     }

@@ -7,9 +7,10 @@
 //! The session reads its token from `QUIP_SESSION_TOKEN`. So that a test
 //! neither reads nor changes a developer's token, each test that runs a
 //! session runs in a child copy of its test binary whose environment holds
-//! only the local test token ([`in_child`]). The socket lives under
-//! `CARGO_TARGET_TMPDIR`. [`scratch_socket`] gives a path there to a driver
-//! that binds its own socket. `tests/msa_descent.rs` owns the bind test.
+//! only the local test token ([`in_child`]). The socket lives under `/tmp`,
+//! because `CARGO_TARGET_TMPDIR` sits under the build directory, which on a CI
+//! runner is long enough to pass the `sun_path` limit. [`scratch_socket`]
+//! gives a path there to a driver that binds its own socket. `tests/msa_descent.rs` owns the bind test.
 
 use quip_solver_core::quip_proto::v1::{
     coord_msg, miner_msg,
@@ -156,14 +157,13 @@ pub(super) fn bind_socket(
     Ok((listener, guard))
 }
 
-/// A coordinator socket address under `CARGO_TARGET_TMPDIR` for a driver
+/// A coordinator socket address under `/tmp` for a driver
 /// that binds the socket itself. The name holds `name`, the process, and a
 /// call count, so concurrent tests never share a path. A stale file from an
 /// earlier run is removed.
 pub(super) fn scratch_socket(name: &str) -> String {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    std::fs::create_dir_all(root).unwrap();
+    let root = Path::new("/tmp");
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
     let path = root.join(format!("{name}-{}-{call}.sock", std::process::id()));
     assert!(
@@ -220,8 +220,7 @@ pub(super) fn serve<S: Sampler>(
         .build()
         .unwrap();
     rt.block_on(async {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        std::fs::create_dir_all(root).unwrap();
+        let root = Path::new("/tmp");
         let directory = tempfile::tempdir_in(root).unwrap();
         let path = socket_path(root, directory.path());
         let (listener, _fallback) = bind_socket(root, &path).unwrap();

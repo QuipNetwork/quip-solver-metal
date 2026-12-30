@@ -562,9 +562,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "ising-generators"
-version = "0.0.18-rc2"
+version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fe7982963a5a0c934db4f68d2952316622347627f120c6078cb7f0da5c58ada"
+checksum = "8997dc2be0bec191cdb9a14090860a7721dcf13541c9b6a2d6a3b308058704bb"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -752,9 +752,9 @@ dependencies = [
 
 [[package]]
 name = "quip-proto"
-version = "0.0.18-rc2"
+version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0778de642a5a7d77ca947f4b5a3d7b36f136af69bb7d4076d03873451b25af4"
+checksum = "a5d8abf84b4a0ac0fbd5faa5ae840061a14df222012f5e9d00e41c4288506de5"
 dependencies = [
  "prost",
  "tonic",
@@ -762,9 +762,9 @@ dependencies = [
 
 [[package]]
 name = "quip-protocol"
-version = "0.0.18-rc2"
+version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9829261dccad41bfe8d12ffff0e00cb219f8a2e7208ab3ada5c8dbea30222848"
+checksum = "a72c6f005031cb1fd4516fcca651ea7f79c5d4359fa93bdaea92dfee527232ad"
 dependencies = [
  "ising-generators",
  "quip-proto",
@@ -791,9 +791,9 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-conformance"
-version = "0.0.18-rc2"
+version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b103fd4187853aaa495280905900c42ce9bc8de8bce19222de416502ad251301"
+checksum = "e2a19748bfa0d33d5901960603ac7da2481f3065ab30ee0e7ecab2a39eb8443c"
 dependencies = [
  "hyper-util",
  "ising-generators",
@@ -810,9 +810,9 @@ dependencies = [
 
 [[package]]
 name = "quip-solver-core"
-version = "0.0.18-rc2"
+version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f871c165d2606b656cc3bff6af1e46d3d941a2d3a0bcd4348e64cb913afd5827"
+checksum = "44e996998b18fe44a8f6ffaea7eb09b9a739ff5ac23cec710df8e1ffe34c5549"
 dependencies = [
  "base64",
  "clap",

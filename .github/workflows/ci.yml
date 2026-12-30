@@ -65,12 +65,12 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --check
-          cargo clippy --all-targets --all-features -- -D warnings
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
-          cargo build --bins
-          cargo build --release --bins
-          cargo test -- --test-threads=1 -Z unstable-options --ensure-time
-          cargo test --manifest-path crates/ane-miner/Cargo.toml -- --test-threads=1 -Z unstable-options --ensure-time
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+          cargo build --locked --bins
+          cargo build --locked --release --bins
+          cargo test --locked -- --test-threads=1 -Z unstable-options --ensure-time
+          cargo test --locked --manifest-path crates/ane-miner/Cargo.toml -- --test-threads=1 -Z unstable-options --ensure-time
 
   tag-on-main:
     name: tag is on main
@@ -135,7 +135,7 @@ jobs:
       - name: Package release binaries
         run: |
           set -euo pipefail
-          cargo build --release --bins
+          cargo build --locked --release --bins
           mkdir -p dist
           cp target/release/quip-metal-sa dist/quip-metal-sa-darwin-arm64
           cp target/release/quip-metal-gibbs dist/quip-metal-gibbs-darwin-arm64
