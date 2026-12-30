@@ -1,6 +1,6 @@
 # quip-solver-metal
 
-Metal Ising miners for the [quip.network](https://gitlab.com/quip.network) v0.3
+Metal Ising miners for the [quip.network](https://github.com/QuipNetwork) v0.3
 mining protocol: simulated annealing (`quip-metal-sa`), multi-spin coded SA
 (`quip-metal-msa`), multi-spin coded SA with host descent
 (`quip-metal-msa-descent`), heat-bath Gibbs (`quip-metal-gibbs`), the Otsuka
@@ -65,7 +65,7 @@ record for each measured repeat. Each record has the GPU time of the load
   circulant graph (`--nodes`, `--degree`, `--precision`).
 
 Each
-[Release](https://gitlab.com/quip.network/quip-solver-metal/-/releases)
+[Release](https://github.com/QuipNetwork/quip-solver-metal/-/releases)
 has prebuilt `arm64` binaries. A macOS CI runner builds them best-effort
 (see [`.gitlab-ci.yml`](.gitlab-ci.yml)).
 
@@ -94,7 +94,7 @@ cargo build --release
 
 The solver contract (`quip-proto`, `quip-protocol`, `quip-solver-core`) comes
 from crates.io at version 0.0.18-rc2, published from
-[quip-solver-core](https://gitlab.com/quip.network/quip-solver-core). It
+[quip-solver-core](https://github.com/QuipNetwork/quip-solver-core). It
 speaks protocol version 3. A miner refuses a coordinator that answers with
 version 2, so update the coordinator before you deploy the miners.
 
@@ -444,7 +444,7 @@ Their largest `max_chunk_ms` was 261. The sweep-range runs peaked at 258 ms.
 Commit `44a4126` removed `tests/msa_bench.rs`, the benchmark that made these
 runs. Its module comment holds the commands to repeat each run, at
 the last revision that holds the file:
-[`tests/msa_bench.rs` at `802af94`](https://gitlab.com/quip.network/quip-solver-metal/-/blob/802af944573e43b1f20ada2ec454cd0f6f3bc374/tests/msa_bench.rs).
+[`tests/msa_bench.rs` at `802af94`](https://github.com/QuipNetwork/quip-solver-metal/-/blob/802af944573e43b1f20ada2ec454cd0f6f3bc374/tests/msa_bench.rs).
 Print it with `git show 802af94:tests/msa_bench.rs`.
 
 ## Tests
