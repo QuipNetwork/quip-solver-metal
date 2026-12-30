@@ -7,7 +7,7 @@ edition = "2021"
 rust-version = "1.97"
 description = "Metal Ising miners: simulated annealing, multi-spin coded SA, heat-bath Gibbs and Otsuka cluster annealing (v0.3, Apple Silicon)"
 license = "AGPL-3.0-or-later"
-repository = "https://gitlab.com/quip.network/quip-solver-metal"
+repository = "https://github.com/QuipNetwork/quip-solver-metal"
 
 [lib]
 name = "quip_solver_metal"
